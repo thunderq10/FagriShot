@@ -1,0 +1,116 @@
+/* Layout only: where things sit. Colours, fonts, radii and spacing come from theme.css. */
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body { height: 100%; margin: 0; }
+
+body {
+  font-family: var(--font-ui);
+  font-size: var(--font-size-md);
+  line-height: var(--line-height);
+  color: var(--color-text);
+  background: var(--color-bg);
+  overflow: hidden;
+}
+
+#bg {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background-image: var(--bg-image);
+  background-size: var(--bg-size);
+  background-position: var(--bg-position);
+}
+#bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--bg-overlay);
+}
+#bg-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+
+#app {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  height: 100%;
+}
+
+#nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-5) var(--space-3);
+  border-right: 1px solid var(--color-border);
+}
+#nav .brand { padding: 0 var(--space-3) var(--space-5); }
+#nav .spacer { flex: 1; }
+
+#view {
+  overflow-y: auto;
+  padding: var(--space-6) var(--space-6) var(--space-7);
+}
+.page { max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: var(--space-5); }
+
+.row { display: flex; align-items: center; gap: var(--space-3); }
+.row > input[type="text"], .row > input[type="number"], .row > select { flex: 1 1 auto; width: auto; min-width: 0; }
+/* a button keeps its own width whatever the row holds: a translated label must not be squeezed into a column of single characters */
+.row > .btn, .control > .btn { flex: 0 0 auto; }
+.row.wrap { flex-wrap: wrap; }
+.row.between { justify-content: space-between; }
+.stack { display: flex; flex-direction: column; gap: var(--space-3); }
+
+.field {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) minmax(0, 1.4fr);
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-3) 0;
+}
+.field + .field { border-top: 1px solid var(--color-border); }
+.field .control { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+.field .control > input[type="text"] { flex: 1; min-width: 0; }
+
+.savebar {
+  position: sticky;
+  bottom: calc(var(--space-6) * -1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+#toast {
+  position: fixed;
+  right: var(--space-5);
+  bottom: var(--space-5);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+@media (max-width: 900px) {
+  #app { grid-template-columns: 72px 1fr; }
+  #nav .label, #nav .brand .name { display: none; }
+  .field { grid-template-columns: 1fr; gap: var(--space-2); }
+}
+
+/* settings: the tab bar stays at the top of the view while the page scrolls under it (as .savebar does at the bottom) */
+.tabbar {
+  position: sticky;
+  top: calc(var(--space-6) * -1);
+  z-index: 2;
+  margin: calc(var(--space-2) * -1) 0;
+  padding: var(--space-2) 0;
+}
+.tabs { display: flex; gap: var(--space-1); overflow-x: auto; scrollbar-width: none; }
+.tab { position: relative; flex: 1 0 auto; display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); }
+.tabpanel { display: flex; flex-direction: column; gap: var(--space-5); }
+.tabpanel[hidden] { display: none; }
+
+@media (max-width: 900px) {
+  .tab span:not(.dot) { display: none; }
+}
