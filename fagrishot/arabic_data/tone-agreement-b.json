@@ -626,7 +626,7 @@
     },
     "MID_LGV_Scout_Negotiation_SP_OK_Tob_m01_006": {
       "parts": [
-        "ماذا؟ أنا قلق عليها؟ هاهاها! ولم أقلق؟!"
+        "ماذا؟ أنا قلق عليها؟ هاهاها! ولماذا أقلق؟!"
       ],
       "source_sha256": "5af81a5d76c3cf5ab83b2fbb8f0ab9b4ef4b09898bddea85f908987a7b2fd4f7"
     },
@@ -794,7 +794,7 @@
   "SE_Gol_Lor_CBA.msbt.zst": {
     "MID_SE_Gol_Lor_B_023": {
       "parts": [
-        "أجل... شكرا. أنا سعيد أنني أفدتكم بشيء."
+        "أجل... شكرا. أنا سعيد أنني أفدتك بشيء."
       ],
       "source_sha256": "7caad71c736cfad4b2e54bc08a4c72bd39af4681953c69df1dedada9d7abe694"
     },
