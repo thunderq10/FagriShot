@@ -2585,7 +2585,7 @@
     "MID_Shop_Legion": {
       "source_sha256": "28e7ee1a11ac585de1c40b7b1c5ca566b07fdd6fd9d4cfa786617fc84be02e20",
       "parts": [
-        "رئيس النقل"
+        "رئيسة النقل"
       ]
     },
     "MID_Shop_Trader": {
@@ -2759,7 +2759,7 @@
     "MID_Map_Facility_LegionShop": {
       "source_sha256": "28e7ee1a11ac585de1c40b7b1c5ca566b07fdd6fd9d4cfa786617fc84be02e20",
       "parts": [
-        "رئيس النقل"
+        "رئيسة النقل"
       ]
     },
     "MID_Map_Facility_Blacksmith": {
