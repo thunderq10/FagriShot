@@ -611,13 +611,13 @@
     "MPID_Armorer": {
       "source_sha256": "4235994acee5d4732861b36da3e55ec2b30319d75f3d48acf4ef6ec728435985",
       "parts": [
-        "صانع الدروع"
+        "بائع الأسلحة"
       ]
     },
     "MPID_Armorer_F": {
       "source_sha256": "4235994acee5d4732861b36da3e55ec2b30319d75f3d48acf4ef6ec728435985",
       "parts": [
-        "صانعة الدروع"
+        "بائعة الأسلحة"
       ]
     },
     "MPID_Blacksmith": {
@@ -781,7 +781,7 @@
     "MSQID_Client_TUT_WeaponShop": {
       "source_sha256": "4235994acee5d4732861b36da3e55ec2b30319d75f3d48acf4ef6ec728435985",
       "parts": [
-        "صانعة الدروع"
+        "بائعة الأسلحة"
       ]
     },
     "MSQID_Client_TUT_Blacksmith": {
