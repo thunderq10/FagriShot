@@ -168,9 +168,21 @@ _BREAK = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)*")
 # A function word left at the end of a line is separated from the word it governs.
 _LEADING_WORDS = frozenset(
     "و ف ثم أو أم بل لكن في من عن إلى على مع عند بين حتى منذ قبل بعد دون غير أن إن لأن كأن لا ما لم لن قد هل يا كل أي "
-    "هذا هذه ذلك تلك الذي التي إذا لو كي".split())
+    "هذا هذه ذلك تلك الذي التي الذين إذا لو كي إلا حين حيث كما كيف ليس أليس بعض مثل نحو فوق تحت حول ضمن ضد أمام خلف خلال "
+    "أثناء طوال عبر سوى لدى بلا بما مما فيما عما بأن بكل بهذا بهذه أيها أيتها أما إما لعل ليت لما".split())
 # The first letter of a stutter, as in «ح... حسنا», stays with the word it repeats.
 _STUTTER = re.compile("[«\"(]?[\u0621-\u064a]\\.\\.\\.")
+_SENTENCE_END, _PAUSE = re.compile("[.!?؟…][»\")]*$"), re.compile("[.!?؟…،؛:][»\")]*$")
+
+
+def leads(word, before=""):
+    """Whether a word belongs to what follows it.
+
+    It does as a function word, also with «و» or «ف» before it, as in «ولا», and as the first word of a
+    sentence or clause that goes on.
+    """
+    return (word in _LEADING_WORDS or word[:1] in ("و", "ف") and word[1:] in _LEADING_WORDS
+            or any(end.search(before) and not end.search(word) for end in (_SENTENCE_END, _PAUSE)))
 
 
 def _flatten(source_parts, texts, advances, visual):
@@ -324,8 +336,9 @@ def wrap_message(source_parts, texts, advances, visual, floor=0):
             for n, at in enumerate(breaks):
                 previous = breaks[n - 1] if n else 0
                 following = breaks[n + 1] if n + 1 < len(breaks) else len(sizes)
-                # Carry stranded particles down, as both words of «ما من», when the next line can hold them.
-                while at - 1 > previous and single[at - 1] in _LEADING_WORDS and (
+                # Carry stranded words down, as both words of «ما من», when the next line can hold them.
+                while at - 1 > previous and single[at - 1] and leads(
+                        single[at - 1], words[firsts[at - 1] - 1].group()) and (
                         sum(sizes[at - 1:following]) + sum(spaces[at - 1:following - 1]) <= budget):
                     at -= 1
                 breaks[n] = at
