@@ -220,6 +220,8 @@ class ArabicPreviewTests(unittest.TestCase):
         self.assertEqual(arabic.wrap_message(("aaaaaaaa\nbb ", arg), ["اااا بب جج "], advances, same), ["اااا بب\nجج "])
         self.assertEqual(arabic.wrap_message(("aaaaaaaaaa\nbbbbbbbbbb",), ["اااا ببب في جججج"], advances, same),
                          ["اااا ببب\nفي جججج"])
+        self.assertEqual(arabic.wrap_message(("aaaaaaaaaa\nbbbbbbbbbb",), ["اااا ما من جججج"], advances, same),
+                         ["اااا\nما من جججج"])
 
     def test_stutter_stays_with_its_word(self):
         advances = {"?": 1}
