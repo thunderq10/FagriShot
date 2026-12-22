@@ -2763,7 +2763,7 @@
     "MID_BtlMenu_Warning_TurnEnd": {
       "source_sha256": "b72495c934c4336ef961019c3abed04d6d33344437ad902e42086bf039ab0eee",
       "parts": [
-        "لا يمكن استخدامه مجددا في هذا الدور."
+        "لا يمكن الاستخدام مجددا في هذا الدور."
       ]
     },
     "MID_RewindMenu_Help": {
