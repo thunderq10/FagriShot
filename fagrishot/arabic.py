@@ -324,10 +324,11 @@ def wrap_message(source_parts, texts, advances, visual, floor=0):
             for n, at in enumerate(breaks):
                 previous = breaks[n - 1] if n else 0
                 following = breaks[n + 1] if n + 1 < len(breaks) else len(sizes)
-                moved = sum(sizes[at - 1:following]) + sum(spaces[at - 1:following - 1])
-                # Carry a stranded particle down when the next line can hold it.
-                if at - 1 > previous and single[at - 1] in _LEADING_WORDS and moved <= budget:
-                    breaks[n] = at - 1
+                # Carry stranded particles down, as both words of «ما من», when the next line can hold them.
+                while at - 1 > previous and single[at - 1] in _LEADING_WORDS and (
+                        sum(sizes[at - 1:following]) + sum(spaces[at - 1:following - 1]) <= budget):
+                    at -= 1
+                breaks[n] = at
         chosen = {firsts[group] for group in breaks}
         for i, (a, b) in enumerate(zip(words, words[1:]), 1):
             if i in chosen:
