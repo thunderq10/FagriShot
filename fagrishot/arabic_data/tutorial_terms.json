@@ -1547,7 +1547,7 @@
     "MID_Roster_Like_Noc_001": {
       "source_sha256": "b1bf8ec6fc868332d01f2df4142001192744b4fc77b7264493f776353e68332b",
       "parts": [
-        "المدينة وأهلها في خضم شجار."
+        "المدينة وأهلها، العراك."
       ]
     }
   },
@@ -3937,7 +3937,7 @@
     "MID_Stage_Cast_ComedyC_02": {
       "source_sha256": "5f0539b5db83f82f165b910df4ea6953ecfa318315d649d3ad9fd7066e57c09f",
       "parts": [
-        "مالك حانة"
+        "مالك الحانة"
       ]
     },
     "MID_Stage_Cast_SpecialA_03": {
