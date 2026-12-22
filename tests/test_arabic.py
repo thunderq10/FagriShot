@@ -207,9 +207,11 @@ class ArabicPreviewTests(unittest.TestCase):
         same = lambda value: value
         arg = bytes.fromhex("0e010000000000")
         self.assertEqual(arabic.wrap_message(("Name ", arg), ["اسم طويل جدا "], advances, same), ["اسم طويل جدا "])
-        # An English line break is not kept. A blank line is.
-        self.assertEqual(arabic.wrap_message(("aaaa bbbb\ncc\n\nddddd\nee",), ["اا\nبب جج\n\nدد هه وو"], advances, same),
+        # An English line break has no say. A blank line is kept, and so is a row the translation starts itself.
+        self.assertEqual(arabic.wrap_message(("aaaa bbbb\ncc\n\nddddd\nee",), ["اا بب جج\n\nدد هه وو"], advances, same),
                          ["اا بب جج\n\nدد هه\nوو"])
+        self.assertEqual(arabic.wrap_message(("aaaa bbbb\ncc\n\nddddd\nee",), ["اا\nبب جج دد هه\n\nدد"], advances, same),
+                         ["اا\nبب جج\nدد هه\n\nدد"])
         with self.assertRaisesRegex(ValueError, "paragraph breaks"):
             arabic.wrap_message(("One\n\nTwo",), ["واحد اثنان"], advances, same)
         with self.assertRaisesRegex(ValueError, "text parts"):
@@ -218,6 +220,15 @@ class ArabicPreviewTests(unittest.TestCase):
         self.assertEqual(arabic.wrap_message(("aaaaaaaa\nbb ", arg), ["اااا بب جج "], advances, same), ["اااا بب\nجج "])
         self.assertEqual(arabic.wrap_message(("aaaaaaaaaa\nbbbbbbbbbb",), ["اااا ببب في جججج"], advances, same),
                          ["اااا ببب\nفي جججج"])
+
+    def test_stutter_stays_with_its_word(self):
+        advances = {"?": 1}
+        same = lambda value: value
+        text = "اااا بببب ح... حسنا جدا"
+        for limit in range(9, 30):
+            placed = arabic.wrap_message(("aaaa\nbbbb",), [text], advances, same, floor=limit)[0]
+            self.assertNotIn("ح...\n", placed, limit)
+            self.assertEqual(placed.split(), text.split())
 
     def test_short_highlighted_term_is_not_split_across_lines(self):
         color, reset = bytes.fromhex("0e0000030002000400"), bytes.fromhex("0e000003000200ff00")
