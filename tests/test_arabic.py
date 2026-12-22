@@ -222,6 +222,13 @@ class ArabicPreviewTests(unittest.TestCase):
                          ["اااا ببب\nفي جججج"])
         self.assertEqual(arabic.wrap_message(("aaaaaaaaaa\nbbbbbbbbbb",), ["اااا ما من جججج"], advances, same),
                          ["اااا\nما من جججج"])
+        # Nor is «ولا», nor the first word of a sentence or clause. It stays when nothing of that sentence or clause
+        # follows it, or when the next line has no room for it.
+        for limit, text, placed in ((10, "ااا ولا ججججج", "ااا\nولا ججججج"), (10, "ااا. بب ججججج", "ااا.\nبب ججججج"),
+                                    (10, "ااا، بب ججججج", "ااا،\nبب ججججج"), (10, "ااا. بب، ججججج", "ااا.\nبب، ججججج"),
+                                    (10, "ااا. بب. ججججج", "ااا. بب.\nججججج"), (10, "ااا، بب، ججججج", "ااا، بب،\nججججج"),
+                                    (7, "ااا. بب ججججج", "ااا. بب\nججججج")):
+            self.assertEqual(arabic.wrap_message(("a" * limit + "\nb",), [text], advances, same), [placed])
 
     def test_stutter_stays_with_its_word(self):
         advances = {"?": 1}
