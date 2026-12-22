@@ -781,7 +781,7 @@
     "MSQID_Client_TUT_WeaponShop": {
       "source_sha256": "4235994acee5d4732861b36da3e55ec2b30319d75f3d48acf4ef6ec728435985",
       "parts": [
-        "صانع الدروع"
+        "صانعة الدروع"
       ]
     },
     "MSQID_Client_TUT_Blacksmith": {
@@ -793,7 +793,7 @@
     "MSQID_Client_TUT_MarketShop": {
       "source_sha256": "ac5de7d0b2810ec230237ae4c3a2724b8c4c4367634b017188d1147f0d49c160",
       "parts": [
-        "بائع السوق"
+        "بائعة السوق"
       ]
     },
     "MSQID_Goal_Makeup": {
