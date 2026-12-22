@@ -169,6 +169,8 @@ _BREAK = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)*")
 _LEADING_WORDS = frozenset(
     "و ف ثم أو أم بل لكن في من عن إلى على مع عند بين حتى منذ قبل بعد دون غير أن إن لأن كأن لا ما لم لن قد هل يا كل أي "
     "هذا هذه ذلك تلك الذي التي إذا لو كي".split())
+# The first letter of a stutter, as in «ح... حسنا», stays with the word it repeats.
+_STUTTER = re.compile("[«\"(]?[\u0621-\u064a]\\.\\.\\.")
 
 
 def _flatten(source_parts, texts, advances, visual):
@@ -247,9 +249,10 @@ def wrap_message(source_parts, texts, advances, visual, floor=0):
 
     The whole displayed line shares one budget: each text part between two
     controls, every controller icon and every substituted value. Paragraph
-    breaks are kept. A line break inside a paragraph belongs to the English
-    wording, so the Arabic paragraph is wrapped from its first word. floor is a
-    wider line which the same widget is known to display.
+    breaks are kept, and so is a line break of the Arabic text itself: it starts
+    a row of its own, as under a heading or between the fields of a notice. The
+    line breaks of the English wording have no say in it. floor is a wider line
+    which the same widget is known to display.
     """
     texts = list(texts)
     original = [p for p in source_parts if isinstance(p, str)]
@@ -265,13 +268,20 @@ def wrap_message(source_parts, texts, advances, visual, floor=0):
         raise ValueError("An Arabic campaign entry changed its original paragraph breaks.")
     budgets = [max(floor, *(_measure(line, source_objects, width, plain) for line in piece.split("\n")))
                for piece in pieces]
-    edits = {}
-    start = 0
+    rows, start = [], 0
     for piece, budget in zip(translated, budgets):
+        for row in piece.split("\n"):
+            rows.append((start, row, budget))
+            start += len(row) + 1
+        start -= 1
+        separator = _BREAK.match(flat, start)
+        if separator:
+            start = separator.end()
+    edits = {}
+    for start, piece, budget in rows:
         words = list(re.finditer(r"\S+", piece))
         sizes = [_measure(word.group(), objects, width, visual) for word in words]
-        gaps = [piece[a.end():b.start()] for a, b in zip(words, words[1:])]
-        spaces = [width(gap.replace("\n", "")) or width(" ") for gap in gaps]
+        spaces = [width(piece[a.end():b.start()]) for a, b in zip(words, words[1:])]
         # A highlighted term of two or three words is a name: it stays on one line when one line can hold it.
         # A word belongs to the highlight it starts in. The comma that follows a name is attached to its last word.
         inside = [spans[start + w.start()] for w in words]
@@ -283,7 +293,8 @@ def wrap_message(source_parts, texts, advances, visual, floor=0):
                 held.update(members[1:])
         # An icon or a substituted value stays on the line of the word it follows, as in «اضغط» and its button.
         firsts = [0] + [i for i in range(1, len(words)) if i not in held and not (
-            words[i].group().startswith(_OBJECT) and words[i - 1].group()[-1] not in ".!?:؟،؛")]
+            words[i].group().startswith(_OBJECT) and words[i - 1].group()[-1] not in ".!?:؟،؛")
+            and not _STUTTER.fullmatch(words[i - 1].group())]
         groups = list(zip(firsts, firsts[1:] + [len(words)]))
         sizes = [sum(sizes[a:b]) + sum(spaces[a:b - 1]) for a, b in groups]
         spaces = [spaces[a - 1] for a, _ in groups[1:]]
@@ -319,14 +330,10 @@ def wrap_message(source_parts, texts, advances, visual, floor=0):
                     breaks[n] = at - 1
         chosen = {firsts[group] for group in breaks}
         for i, (a, b) in enumerate(zip(words, words[1:]), 1):
-            gap = range(start + a.end(), start + b.start())
-            if i in chosen or "\n" in piece[a.end():b.start()]:
-                edits[gap[0]] = "\n" if i in chosen else " "
+            if i in chosen:
+                gap = range(start + a.end(), start + b.start())
+                edits[gap[0]] = "\n"
                 edits.update((position, "") for position in gap[1:])
-        start += len(piece)
-        separator = _BREAK.match(flat, start)
-        if separator:
-            start = separator.end()
     result = [[] for _ in texts]
     for position, (char, owner) in enumerate(zip(flat, owners)):
         if owner is not None:
