@@ -363,14 +363,19 @@ def unpack_other(source, folder):
         raise ValueError(f"Windows found no files in {source.name}. {advice}")
 
 
-def check_tree(folder):
-    """What was unpacked or copied: ordinary files and folders only, within the limits."""
-    count = size = 0
+def refuse_links(folder):
     for base, inside, names in os.walk(folder):
         for name in [*inside, *names]:
             path = Path(base, name)
             if path.is_symlink() or path.is_junction():
                 raise ValueError("The mod contains a link to another place. Nothing was added.")
+
+
+def check_tree(folder):
+    """What was unpacked or copied: ordinary files and folders only, within the limits."""
+    refuse_links(folder)
+    count = size = 0
+    for base, _, names in os.walk(folder):
         for name in names:
             count, size = count + 1, size + Path(base, name).stat().st_size
     if count > MAX_FILES or size > MAX_BYTES:
@@ -423,6 +428,7 @@ def inspect(dirs, source, romfs=None, page=None):
     unpacked.mkdir(parents=True)
     try:
         if is_folder:
+            refuse_links(source)
             count, size = usage(source)
             if count > MAX_FILES or size > MAX_BYTES:
                 raise too_large()
@@ -463,10 +469,11 @@ def inspect(dirs, source, romfs=None, page=None):
         raise
 
 
-def free_name(folder, name):
-    """A new folder must not land on something else the player keeps there."""
+def free_name(folder, name, taken=()):
+    """A new folder must not land on something else the player keeps there, or on another mod of the same pack."""
+    taken = {t.lower() for t in taken}
     number, target = 2, folder / name
-    while target.exists():
+    while target.exists() or target.name.lower() in taken:
         number, target = number + 1, folder / f"{name} ({number})"
     return target
 
@@ -482,28 +489,34 @@ def install(dirs, private, session, picks):
     offers = {o["id"]: o for o in saved["offers"]}
     if not isinstance(picks, list) or not picks or any(p not in offers for p in picks):
         raise ValueError("Choose at least one mod to add.")
-    added, new, placed = [], [], []
+    plan, new = [], []
     with game_closed(private), build_lock(dirs["settings"] / "mods.lock"):
         dirs["mods"].mkdir(parents=True, exist_ok=True)
         present = {title(m).lower(): m.path for m in find(dirs["mods"])}
-        for key in picks:
+        # Look at every chosen mod before the first one is moved.
+        for number, key in enumerate(dict.fromkeys(picks)):
             offer = offers[key]
             if not offer["files"]:
                 raise ValueError(f"{offer['name']} contains only code, which FagriShot cannot use.")
             source = area / "content" if key == "." else (area / "content").joinpath(*key.split("/"))
+            if not source.is_dir():
+                raise ValueError("This selection has expired. Choose the mod again.")
+            target = present.get(offer["name"].lower())
+            if target is None:
+                target = free_name(dirs["mods"], folder_name(offer["name"]), new)
+                new.append(target.name)
+            elif target in (t for _, _, t, _ in plan):
+                raise ValueError(f"Two of the chosen mods are called {offer['name']}. Add them one at a time.")
+            longest = max(len(p.relative_to(source).as_posix()) for p in source.rglob("*")) + (6 if offer["loose"] else 0)
+            if len(str(target)) + 1 + longest > MAX_PATH:
+                raise ValueError(f"The file paths in {offer['name']} are too long for Windows. Rename its folder to something shorter.")
+            plan.append((offer, source, target, area / f"old-{number}"))
+        for offer, source, target, old in plan:
             if offer["loose"]:
                 wrapped = area / "wrapped"
                 wrapped.mkdir()
                 source.rename(wrapped / "romfs")
                 source = wrapped
-            target = present.get(offer["name"].lower())
-            if target is None:
-                target = free_name(dirs["mods"], folder_name(offer["name"]))
-                new.append(target.name)
-            longest = max(len(p.relative_to(source).as_posix()) for p in source.rglob("*"))
-            if len(str(target)) + 1 + longest > MAX_PATH:
-                raise ValueError(f"The file paths in {offer['name']} are too long for Windows. Rename its folder to something shorter.")
-            old = area / f"old-{len(added)}"
             if target.exists():
                 target.rename(old)
             try:
@@ -512,8 +525,7 @@ def install(dirs, private, session, picks):
                 if old.exists():
                     old.rename(target)
                 raise
-            added.append(offer["name"])
-            placed.append(target.relative_to(dirs["mods"]).as_posix())
+        placed = [target.relative_to(dirs["mods"]).as_posix() for _, _, target, _ in plan]
         state = load_state(dirs["settings"])
         state["on"].update(dict.fromkeys(new, True))
         for key in placed:
@@ -523,7 +535,7 @@ def install(dirs, private, session, picks):
         mods = installed(dirs, state)
         save_state(dirs, state, [m for m in mods if m.id not in new] + [m for m in mods if m.id in new])
     shutil.rmtree(area, ignore_errors=True)
-    return added
+    return [offer["name"] for offer, _, _, _ in plan]
 
 
 # ---- changing ----------------------------------------------------------------------------------------------------------
