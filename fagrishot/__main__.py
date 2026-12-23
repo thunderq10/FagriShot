@@ -67,6 +67,9 @@ def parser():
     graphics = commands.add_parser("graphics", help="Read or update player graphics settings")
     for name, choices in OPTIONS.items():
         graphics.add_argument("--" + name, choices=choices)
+    commands.add_parser("updates", help="Look for a newer player on GitHub")
+    commands.add_parser("mods", help="List or change the player's mods").add_argument(
+        "request", nargs="?", default="{}", help="A request of the launcher as JSON. Without it, the list.")
     commands.add_parser("arabic-status").add_argument("--json", action="store_true")
     commands.add_parser("arabic-set").add_argument("--enabled", choices=("on", "off"), required=True)
     for cmd in ("configure", "inspect", "build-code", "enroll-local", "prepare", "play", "build-and-prepare"):
@@ -101,7 +104,11 @@ def diagnostic(dirs, paths):
     print(f"Game executable: {EXE}" if EXE.is_file() else "Game executable: created when Build game code finishes.")
     if dirs["caches"].is_dir():
         print(f"Available space on the cache drive: {shutil.disk_usage(dirs['caches']).free / 1024**3:.1f} GiB")
-    print("Updates: manual. Download the Windows player ZIP from GitHub Releases.")
+    from .mods import overview
+    mods = overview(dirs)
+    names = ", ".join(m["name"] for m in mods["mods"] if m["on"])
+    print(f"Mods: {'used' if mods['enabled'] else 'not used'} at Play | on: {names or 'none'} | installed: {len(mods['mods'])}")
+    print("Updates: manual. Choose Check for updates under About, or download the Windows player ZIP from GitHub Releases.")
 
 
 def linked_record():
@@ -224,7 +231,7 @@ def read_trial():
 
 
 def launch(paths, cache, dirs):
-    from . import arabic
+    from . import arabic, mods
     from .graphics import Ini
     ini_file = dirs["settings"] / "fefw.ini"
     ini = Ini(ini_file)
@@ -247,14 +254,19 @@ def launch(paths, cache, dirs):
     snapshot(dirs, reuse_latest=True)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("NXRT_", "FEFW_"))}
     env["NXRT_LAUNCHER_DIR"] = str(ROOT)
+    text = None
     if arabic.enabled(dirs["settings"]):
-        mods = arabic.prepare(paths["romfs"], PRIVATE, cache.name, ROOT)
-        env["NXRT_FS_MODS"] = str(mods)
+        text = arabic.prepare(paths["romfs"], PRIVATE, cache.name, ROOT)
         env["NXRT_FEFW_ARABIC_REVEAL"] = "1"
         movie_map = ROOT / "fagrishot/arabic_art/map-films.bin"
         if movie_map.is_file():
             env["NXRT_FEFW_ARABIC_MOVIE_MAP"] = str(movie_map.resolve())
         env["NXRT_SYSTEM_LANGUAGE"] = "AmericanEnglish"
+    layers, names = mods.compose(dirs, PRIVATE, text)
+    if layers:
+        env["NXRT_FS_MODS"] = str(layers)
+    if names:
+        print(f"Mods in use: {', '.join(names)}.", flush=True)
     print("Starting FagriShot.", flush=True)
     subprocess.run([EXE, "--ini", ini_file], cwd=dirs["settings"], env=env, check=True)
 
@@ -297,6 +309,19 @@ def execute(opts):
                   else arabic.set_enabled(dirs["settings"], ROOT, opts.enabled == "on"))
         print(json.dumps(result, ensure_ascii=False))
         return
+    if cmd == "updates":
+        from .updates import check
+        print(json.dumps(check(VERSION)))
+        return
+    if cmd == "mods":
+        from . import arabic, mods
+        try:
+            romfs = selections(opts, dirs)[0]["romfs"]
+        except ValueError:
+            romfs = None                # Game setup reports damaged folder settings. Mods can still be listed.
+        text = arabic.overlay_files(ROOT) if arabic.enabled(dirs["settings"]) else ()
+        print(json.dumps(mods.request(dirs, PRIVATE, opts.request, romfs, text), ensure_ascii=False))
+        return
     if cmd == "graphics":
         from .graphics import OPTIONS, preferences
         changes = {k: getattr(opts, k) for k in OPTIONS if getattr(opts, k) is not None}
@@ -330,7 +355,7 @@ def execute(opts):
         result = {"version": VERSION, **{k: str(p) for k,p in paths.items()},
                   "exefs_present": (paths["exefs"] / "main").is_file(), "romfs_present": paths["romfs"].is_dir(),
                   "settings": str(dirs["settings"]), "saves": str(dirs["saves"]),
-                  "logs": str(dirs["logs"]), "exe_built": linked is not None,
+                  "logs": str(dirs["logs"]), "mods": str(dirs["mods"]), "exe_built": linked is not None,
                   "build_available": source_checkout or PLAYER_PACKAGE.is_file(),
                   "play_ready": play_ready(paths, dirs, linked),
                   "source_checkout": source_checkout, "settings_warning": warning, "locations_saved": locations_saved,

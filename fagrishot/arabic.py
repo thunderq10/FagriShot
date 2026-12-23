@@ -4,6 +4,7 @@ import json
 from functools import lru_cache
 from pathlib import Path
 import re
+import shutil
 import stat
 import tempfile
 import unicodedata
@@ -386,10 +387,31 @@ def file_hashes(folder):
     return files
 
 
+def overlay_files(root, names=None):
+    """The RomFS paths that the Arabic text replaces."""
+    from .arabic_font import FONT_NAMES
+    from .localization_art import tutorial_art_outputs
+    from .localization_logo import logo_outputs
+    if names is None:
+        names = catalog_data(assets(root)[0]).keys() | Campaign(root / "fagrishot/arabic_data/campaign").files.keys()
+    return {*("Msg/USen/" + name for name in names), *("Font/" + name for name in FONT_NAMES),
+            *tutorial_art_outputs(root), *logo_outputs(root)}
+
+
+def remove_older(cache, key, generation):
+    """Keep only the text in use. Each version takes 111 MB, and Play holds the build lock here."""
+    for receipt in cache.glob("*.json"):
+        if receipt.stem != key:
+            receipt.unlink(missing_ok=True)
+    for folder in [*cache.glob("overlay-*"), *cache.glob(".building-*")]:
+        if folder.name != generation and folder.is_dir() and not (folder.is_symlink() or folder.is_junction()):
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 def prepare(romfs, private, input_key, root):
-    from .arabic_font import FONT_NAMES, font_advances, patch_fonts, visual_text
-    from .localization_art import TUTORIAL_RECIPE, patch_tutorials, tutorial_art_outputs
-    from .localization_logo import LOGO_RECIPE, logo_outputs, patch_logos
+    from .arabic_font import font_advances, patch_fonts, visual_text
+    from .localization_art import TUTORIAL_RECIPE, patch_tutorials
+    from .localization_logo import LOGO_RECIPE, patch_logos
     catalogs, face = assets(root)
     campaign = Campaign(root / "fagrishot/arabic_data/campaign")
     if not (catalogs or campaign.files) or not face.is_file():
@@ -405,10 +427,7 @@ def prepare(romfs, private, input_key, root):
                 *(sha(root / "fagrishot" / p) for p in ("arabic.py", "arabic_campaign.py", "arabic_font.py",
                   "localization.py", "localization_flow.py", "localization_art.py", "localization_logo.py"))]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    expected = {"Arabic/romfs/Msg/USen/" + name for name in names}
-    expected.update("Arabic/romfs/Font/" + name for name in FONT_NAMES)
-    expected.update("Arabic/romfs/" + name for name in tutorial_art_outputs(root))
-    expected.update("Arabic/romfs/" + name for name in logo_outputs(root))
+    expected = {"Arabic/romfs/" + path for path in overlay_files(root, names)}
     cache = private / "arabic"
     check_separation([romfs], [cache])
     cache.mkdir(parents=True, exist_ok=True)
@@ -420,6 +439,7 @@ def prepare(romfs, private, input_key, root):
             previous = cache / generation / "mods"
             if (previous.is_dir() and previous.resolve() == previous.absolute()
                     and set(record["files"]) == expected and record["files"] == file_hashes(previous)):
+                remove_older(cache, key, generation)
                 return previous
     except (OSError, ValueError, TypeError, KeyError):
         pass
@@ -489,4 +509,5 @@ def prepare(romfs, private, input_key, root):
         final.mkdir()
         mods.rename(final / "mods")
         write_json(receipt, {"generation": final.name, "files": outputs})
-        return final / "mods"
+    remove_older(cache, key, final.name)
+    return final / "mods"

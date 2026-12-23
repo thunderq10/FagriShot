@@ -32,6 +32,16 @@ class GraphicsPreferences(unittest.TestCase):
         self.assertEqual((self.graphics()["scale"], self.graphics()["fixed_render"]), ("1.0", ""))
         self.assertEqual(Ini(self.ini).get("fefw", "fps120"), "0")
 
+    def test_window_mode_is_kept_with_the_controls_of_the_game(self):
+        self.assertEqual(self.graphics()["window"], "windowed")
+        self.graphics(window="borderless")
+        controls = self.settings / "controls.ini"
+        self.assertEqual(controls.read_text(encoding="utf-8").split(), ["[display]", "window_mode", "=", "borderless"])
+        controls.write_text("[pad]\nrumble = 0\n\n[display]\nwindow_mode = borderless\nvsync = 1\n", encoding="utf-8")
+        self.assertEqual(self.graphics(window="exclusive")["window"], "exclusive")
+        self.assertEqual(controls.read_text(encoding="utf-8"), "[pad]\nrumble = 0\n\n[display]\nwindow_mode = exclusive\nvsync = 1\n")
+        self.assertNotIn("window_mode", (self.settings / "fefw.ini").read_text(encoding="utf-8") if (self.settings / "fefw.ini").exists() else "")
+
     def test_vendor_discovery_matches_runtime_search_order(self):
         folder = self.root / "upscalers/streamline"
         folder.mkdir(parents=True)
