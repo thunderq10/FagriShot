@@ -1,6 +1,6 @@
 # FagriShot foundation
 
-FagriShot retains the Fire Emblem-specific nxrecomp fork at `ba87770fece1066f736e11e81e36b714ec56df0d`. This checkout preserves its Git history. The project owner maintains the FagriShot changes. Individual upstream contributors keep their authorship.
+FagriShot retains the Fire Emblem-specific nxrecomp fork. It was selected at `ba87770fece1066f736e11e81e36b714ec56df0d` and has contained the original project's release 0.6.1, `308648305059f4459f4c329af7d743fb715f6ddd`, since 23 December 2026. The review below describes the first selection. This checkout preserves its Git history. The project owner maintains the FagriShot changes. Individual upstream contributors keep their authorship.
 
 ## Candidate review on 22 November 2026
 
@@ -21,7 +21,7 @@ FagriShot retains the Fire Emblem-specific nxrecomp fork at `ba87770fece1066f736
 | Loader and services | `game-build/fefw/src/fefw_main.cpp` and `runtime/games/fefw/` provide entry and game hooks. `runtime/src/services/` contains filesystem, controller, time, audio and profile implementations. `runtime/src/ipc/stub.cpp` returns a recognizable error by default. Its diagnostic `stub_result=0` setting fabricates an empty success and must stay outside compatibility validation. |
 | Graphics | `runtime/src/gfx/nvn/` implements NVN calls, texture and descriptor handling, submission and Vulkan presentation. The separate GPU stub is linked by unit tests. `tools/shaders/ampere/` decodes Ampere machine instructions, and the C# harness uses Ryujinx shader IR and SPIR-V generation. Maxwell test samples alone cannot validate this game's scenes. |
 | Windows binaries | `game-build/fefw/CMakeLists.txt` separates the reusable runtime-DLL target from the game target that consumes six lifted libraries. The DLL filename, C API, import library, module descriptors, INI section IDs and save identifiers are compatibility interfaces. Product titles and output filenames are separate. |
-| Frontend | The inherited launcher uses a Vite frontend with Tauri/Rust commands for probing, setup, play, settings and updates. Its updater's compile-time fallback in `launcher/src-tauri/src/update.rs` points to `aidankinzett/fefw-recomp`. FagriShot must reach only its configured local/manual update flow until it has its own release service. |
+| Frontend | The inherited launcher uses a Vite frontend with Tauri/Rust commands for probing, setup, play, settings and updates. Its updater's compile-time fallback in `launcher/src-tauri/src/update.rs` points to `aidankinzett/fefw-recomp`. FagriShot must reach only its configured local/manual update flow until it has its own release service. The original's runtime has had a release check of its own since its 0.3.1 (`runtime/src/diag/update_check.cpp`). `game-build/fefw/CMakeLists.txt` names no release, so that check never runs in a FagriShot build. |
 
 The CPU checks use original instruction fixtures and the upstream reference programs. Upstream Windows CTest coverage excludes selected GPU tests and lift tests that need a dump. Renderer parity, frame timing, game audio and save safety all require additional execution evidence. [Local CPU results](cpu-verification.md)
 
@@ -31,7 +31,7 @@ The upstream source pipeline prepares private NSOs, lifts all six modules, compi
 
 The reviewed build scripts include `build_fefw.ps1`, `fefw_build.py` and `make-release.ps1`. The source wrapper can recreate its build directory when caches disagree. The release packager recreates its staging directory and downloads tools. Its Python embeddable archive fetch supplies no SHA-256 argument and some inherited package paths use upstream product names. FagriShot's local package must use its own allowlist and integrity checks.
 
-Runtime CMake pins SDL 3.4.18, Vulkan-Headers and volk at Vulkan SDK 1.4.363.0, VMA 3.4.0, Dear ImGui 1.92.9b and zstd 1.5.7 by archive hash. The source shader build specifies Ryubing commit `a82350bb774f70fcbd41c9987bf67a3775409963`; the .NET harness stays a separate dependency. Texture transcoding uses ASTC Encoder 5.7.1 and bc7enc_rdo `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`. The companion checkout records these pins in `runtime/cmake/gfx_deps.cmake` and `tools/textures/scripts/fetch_third_party.ps1`.
+Runtime CMake pins SDL 3.4.20, Vulkan-Headers and volk at Vulkan SDK 1.4.363.0, VMA 3.4.0, Dear ImGui 1.92.9b and zstd 1.5.7 by archive hash. The source shader build specifies Ryubing commit `a82350bb774f70fcbd41c9987bf67a3775409963`; the .NET harness stays a separate dependency. Texture transcoding uses ASTC Encoder 5.7.1 and bc7enc_rdo `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`. The companion checkout records these pins in `runtime/cmake/gfx_deps.cmake` and `tools/textures/scripts/fetch_third_party.ps1`.
 
 ## Licenses and attribution
 
