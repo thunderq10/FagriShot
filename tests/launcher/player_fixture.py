@@ -33,5 +33,9 @@ elif action == "play":
     print("Starting FagriShot.", flush=True)
     with (state / "plays.txt").open("a") as stream:
         print("fixture Play", file=stream)
+elif action == "mods":
+    print(json.dumps({"folder": str(state / "mods"), "enabled": True, "mods": []}))
+elif action == "arabic-status":
+    print(json.dumps({"enabled": False, "available": False, "message": "", "coverage": ""}))
 else:
     raise SystemExit(f"Unexpected fixture action {action}")
