@@ -9,7 +9,7 @@
   :root {
     --page: #131a16; --card: #1b2420; --line: #33423a; --soft: #2a3730; --text: #e8efe7; --muted: #b0beb3; --note: #111713;
     --control: #243029; --control-text: #e8efe7; --control-line: #43554b; --hover: #2f3e36;
-    --accent: #2f7458; --accent-hover: #398a69; --on-accent: #fff; --focus: #f0b35c; --warn: #f3b48f; --warn-soft: #46291a;
+    --accent: #2f7458; --accent-hover: #357f61; --on-accent: #fff; --focus: #f0b35c; --warn: #f3b48f; --warn-soft: #46291a;
     --side: #0e1512; --side-text: #dfe9e0; --side-muted: #94a69a; --side-active: #24382f; color-scheme: dark;
   }
 }
