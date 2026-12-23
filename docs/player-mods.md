@@ -19,11 +19,13 @@ FagriShot can lay the files of mods over the game. Your extracted RomFS stays as
 | Cannot be used | It contains program code only. |
 | Contents unknown | The site does not show a mod inside. The launcher checks the file after the download. |
 
-A file can be downloaded only when GameBanana's own scan calls it clean, and it is used only when its checksum matches. Mods that carry a content warning are left out. The labels describe the contents of a file. They are no promise that a mod works well, or together with another one.
+A file can be downloaded only when GameBanana's own scan calls it clean, and it is used only when its checksum matches. When an archive says nothing about itself, your list shows the name, version and author from its page. Mods that carry a content warning are left out. The labels describe the contents of a file. They are no promise that a mod works well, or together with another one.
 
 ## What is not supported
 
 Program code in a mod is never run: `exefs` patches (`.ips`, `.pchtxt`), replaced modules such as `subsdk9`, and DLL files. FagriShot compiles the game ahead of time, and a DLL would run with all rights of your Windows account. Archives with a password, links to other places or unsafe file names are refused.
+
+New shaders are not supported either. FagriShot prepares the game's shaders when it builds the game. A mod that only changes settings in the shader files works. One that brings new shader code can leave parts of a scene undrawn.
 
 ## For people who make mods
 

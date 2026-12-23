@@ -341,8 +341,11 @@ def owned(dirs, path):
     return path.parent.resolve().is_relative_to(dirs["mods"].resolve())
 
 
-def inspect(dirs, source, romfs=None, page=None):
-    """Unpack or copy the chosen file to a private place and say what is in it. Nothing is added yet."""
+def inspect(dirs, source, romfs=None, page=None, about_page=None):
+    """Unpack or copy the chosen file to a private place and say what is in it. Nothing is added yet.
+
+    page is the number of a downloaded mod on GameBanana, about_page what its page says. Many archives say nothing themselves.
+    """
     source = Path(source)
     tidy(dirs)
     is_folder = source.is_dir()
@@ -370,6 +373,8 @@ def inspect(dirs, source, romfs=None, page=None):
                 raise ValueError("This mod was made for another game. Nothing was added.")
             raise ValueError("No mod was found in it. A mod has a romfs folder with the files it changes.")
         label = source.name if is_folder else source.stem
+        if about_page and about_page["name"] and len(found) == 1 and not (found[0].path / "mod.json").exists():
+            write_json(found[0].path / "mod.json", about_page)
         present = {title(m).lower() for m in find(dirs["mods"]) if owned(dirs, m.path)}
         offers = []
         for mod in found:
@@ -549,9 +554,9 @@ def request(dirs, private, text, romfs=None, arabic=()):
         file = ask.get("file") if isinstance(ask.get("file"), int) else 0
         tidy(dirs)
         with build_lock(dirs["settings"] / "mod-download.lock"):
-            packed = browse.download(downloads(dirs), number, file, browse.report)
+            packed, about_page = browse.download(downloads(dirs), number, file, browse.report)
             try:
-                answer["offer"] = inspect(dirs, packed, romfs, number)
+                answer["offer"] = inspect(dirs, packed, romfs, number, about_page)
             finally:
                 delete(packed.parent)
     elif action == "inspect":
