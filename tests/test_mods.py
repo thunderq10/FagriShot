@@ -217,6 +217,24 @@ class ModTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expired"):
             self.ask(action="install", session=offer["session"], picks=["Blue"])
 
+    def test_a_refused_mod_of_a_pack_leaves_everything_as_it_was(self):
+        self.mod("One", name="One")
+        source = self.archive("pack.zip", {"One/romfs/UI/title.bin": b"newer", "Two/romfs/UI/title.bin": b"2", "Two/mod.json": b'{"name": "One"}',
+                                           "T/romfs/a": b"t", "T/mod.json": b'{"name": "Three"}', "U/romfs/a": b"u", "U/mod.json": b'{"name": "three"}'})
+        offer = self.ask(action="inspect", source=str(source))["offer"]
+        with self.assertRaisesRegex(ValueError, "Two of the chosen mods"):
+            self.ask(action="install", session=offer["session"], picks=["One", "Two"])
+        self.assertEqual((self.dirs["mods"] / "One/romfs/UI/title.bin").read_bytes(), b"One")
+        self.assertEqual(self.ids(self.ask(action="install", session=offer["session"], picks=["One", "T", "U", "T"])), ["One", "Three", "three (2)"])
+        self.assertEqual((self.dirs["mods"] / "One/romfs/UI/title.bin").read_bytes(), b"newer")
+
+    def test_a_folder_with_a_link_is_not_followed(self):
+        source = self.write(self.root / "Linked", {"romfs/UI/title.bin": b"x"})
+        mods.link(self.romfs, source / "romfs/Everything")
+        with patch.object(mods.shutil, "copytree") as copy, self.assertRaisesRegex(ValueError, "link to another place"):
+            self.ask(action="inspect", source=str(source))
+        copy.assert_not_called()
+
     def test_refuses_archives_that_are_unsafe_or_not_a_mod(self):
         link = zipfile.ZipInfo("romfs/link")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
