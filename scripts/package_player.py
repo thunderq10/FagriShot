@@ -302,6 +302,8 @@ def guides(payload, revision):
 3. Click Build game code. Keep the window open while the launcher builds the game and prepares its shaders.
 4. Click Play. Confirm the opening Autosave prompt with Enter or Space.
 
+After an update from a version before 0.5.0, click Build game code once more. Your saves, settings and mods stay as they are.
+
 Graphics settings is beside Play. Turn on Arabic text preview to play in Arabic. The first start with it prepares the
 text from your own game files. Mods lets you add, sort and switch mods. The launcher speaks English and Arabic.
 
@@ -313,6 +315,8 @@ See README.md for controls, backup and troubleshooting. Windows 11 x64, WebView2
 2. في «إعداد اللعبة» (Game setup)، اختر مجلد ExeFS ومجلد RomFS المدمج من نسختك من التحديث 131072.
 3. اضغط «بناء اللعبة» (Build game code) واترك النافذة مفتوحة حتى يكتمل البناء وتجهيز برامج التظليل.
 4. اضغط «ابدأ اللعب» (Play). عندما تظهر رسالة الحفظ التلقائي، اضغط Enter أو المسافة للمتابعة.
+
+بعد التحديث من إصدار أقدم من 0.5.0 اضغط «بناء اللعبة» (Build game code) مرة أخرى. تبقى ملفات الحفظ والإعدادات والتعديلات كما هي.
 
 ستجد «إعدادات الرسوم» بجانب «ابدأ اللعب». فعّل «معاينة النص العربي» للعب بالعربية، ويجهّز المشغّل النصوص من ملفات لعبتك عند
 أول تشغيل. ومن «التعديلات» تضيف التعديلات وترتّبها وتوقفها. يمكنك تبديل لغة المشغّل من القائمة الجانبية.

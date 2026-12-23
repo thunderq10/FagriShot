@@ -52,7 +52,8 @@ function controls() {
       !status.romfs_present ? 'noRomfs' : status.locations_detected ? 'detected' : 'found'));
     q('play').classList.toggle('primary', status.play_ready === true);
     q('build-code').classList.toggle('primary', status.play_ready !== true);
-    q('build-help').textContent = t(status.play_ready ? 'setup.helpReady' : status.build_available ? 'setup.helpBuild' : 'setup.helpPackage');
+    q('build-help').textContent = t(status.play_ready ? 'setup.helpReady' : !status.build_available ? 'setup.helpPackage' :
+      status.exe_built ? 'setup.helpRebuild' : 'setup.helpBuild');
   }
 }
 
