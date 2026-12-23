@@ -6,27 +6,27 @@ const id = key => document.getElementById(key);
 const opened = new Set();
 let data, offer, busy = false, blocked = true, show = () => {}, message = null;
 
-function element(tag, className, text) {
+export function element(tag, className, text) {
   const e = document.createElement(tag);
   if (className) e.className = className;
   if (text !== undefined) e.textContent = text;
   return e;
 }
-function button(label, action, name) {
+export function button(label, action, name) {
   const e = element('button', '', label);
   e.type = 'button';
   if (name) e.setAttribute('aria-label', name);
   e.onclick = action;
   return e;
 }
-function size(bytes) {
+export function size(bytes) {
   const units = ['B', 'KB', 'MB', 'GB'];
   let step = 0;
   while (bytes >= 1024 && step < 3) { bytes /= 1024; step++; }
   return bytes.toFixed(step && bytes < 10 ? 1 : 0) + ' ' + units[step];
 }
 // A name can be in any script. Isolate it so that it cannot reorder the sentence around it.
-const isolated = name => '\u2068' + name + '\u2069';
+export const isolated = name => '\u2068' + name + '\u2069';
 function say(make) { message = make; id('mods-message').textContent = make ? make() : ''; }
 
 // ---- the list
@@ -71,7 +71,10 @@ function row(mod, index) {
   for (const note of notes) details.append(element('p', '', note));
   const path = element('p', 'path', 'mods\\' + mod.id.replaceAll('/', '\\'));
   path.dir = 'ltr';
-  details.append(path, remove);
+  const actions = element('div', 'row');
+  if (mod.page) actions.append(button(t('mods.page'), () => invoke('open_page', {page: 'mod:' + mod.page}).catch(error => say(() => backend(error)))));
+  actions.append(remove);
+  details.append(path, actions);
   about.append(details);
   const order = element('div', 'mod-order');
   const up = button('\u2191', () => move(index, -1), t('mods.up', {name: mod.name})), down = button('\u2193', () => move(index, 1), t('mods.down', {name: mod.name}));
@@ -134,7 +137,7 @@ function renderOffer() {
 
 // ---- requests
 
-async function change(request, done) {
+async function change(request, done, failed) {
   if (busy) return false;
   busy = true;
   render();
@@ -145,6 +148,7 @@ async function change(request, done) {
     return true;
   } catch (error) {
     say(() => backend(error));
+    failed?.(error);
     return false;
   } finally { busy = false; render(); }
 }
@@ -162,19 +166,28 @@ function removeMod(mod) {
     change({action: 'remove', id: mod.id}, () => say(() => t('mods.removed', {name: isolated(mod.name)})));
   }
 }
-export async function inspect(source) {
-  if (busy || blocked || !source) return;
+// A file of the player's or a download: show what is in it. Returns the problem, if there was one.
+export async function receive(request, waiting) {
+  if (busy || blocked) return undefined;
   await discard();
-  show();
-  const name = source.split(/[\\/]/).pop();
-  say(() => t('mods.reading', {source: isolated(name)}));
-  await change({action: 'inspect', source}, answer => {
+  say(waiting);
+  let problem;
+  const done = await change(request, answer => {
     const usable = answer.offer.offers.filter(o => o.files);
     offer = {...answer.offer, chosen: new Set(usable.length === 1 ? [usable[0].id] : [])};
     say(null);
-  });
+  }, error => { problem = error; });
+  if (!done) return problem;
+  show();
   id('mods-offer').scrollIntoView({block: 'nearest'});
   id('mods-confirm')?.focus({preventScroll: true});
+  return undefined;
+}
+export async function inspect(source) {
+  if (busy || blocked || !source) return;
+  show();
+  const name = source.split(/[\\/]/).pop();
+  await receive({action: 'inspect', source}, () => t('mods.reading', {source: isolated(name)}));
 }
 function install() {
   const {session, chosen} = offer;
@@ -193,6 +206,8 @@ async function discard() {
   await change({action: 'discard', session});
 }
 
+export const modsBusy = () => busy || blocked;
+export const installedPages = () => new Set((data?.mods ?? []).map(m => m.page).filter(Boolean));
 export function blockMods(value) { if (blocked !== value) { blocked = value; render(); } }
 export const refreshMods = () => change({action: 'list'});
 export function bindMods(open) {

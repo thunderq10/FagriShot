@@ -20,6 +20,9 @@ struct ActiveTask {
 #[derive(Default)]
 struct Task(Mutex<Option<ActiveTask>>);
 
+#[derive(Default)]
+struct Download(Mutex<Option<ActiveTask>>);
+
 fn source() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let folder = exe.parent().ok_or("Could not locate the launcher folder.")?;
@@ -123,6 +126,10 @@ fn show(target: &std::ffi::OsStr) -> Result<(), String> {
 /// The window can open these pages and no others.
 #[tauri::command]
 fn open_page(page: String) -> Result<(), String> {
+    // The page of one mod is told by its number.
+    if let Some(number) = page.strip_prefix("mod:").and_then(|n| n.parse::<u32>().ok()) {
+        return show(format!("https://gamebanana.com/mods/{number}").as_ref());
+    }
     let address = match page.as_str() {
         "releases" => "https://github.com/thunderq10/FagriShot/releases/latest",
         "issues" => "https://github.com/thunderq10/FagriShot/issues",
@@ -166,8 +173,44 @@ async fn overview() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn mods(request: serde_json::Value) -> Result<serde_json::Value, String> {
-    json_command(vec!["mods".into(), request.to_string()]).await
+async fn mods(app: tauri::AppHandle, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    let args = vec!["mods".into(), request.to_string()];
+    if request["action"] != "download" { return json_command(args).await; }
+    // A download can take minutes. It reports its progress line by line and can be stopped.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Download>();
+        let mut child = {
+            let mut job = state.0.lock().unwrap();
+            if job.is_some() { return Err("Another action is running.".into()); }
+            let child = command(&args)?.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start FagriShot's local tools: {e}"))?;
+            *job = Some(ActiveTask { pid: child.id(), cancellable: true, cancelled: false });
+            child
+        };
+        let stderr = child.stderr.take().unwrap();
+        let window = app.clone();
+        let diagnostic = std::thread::spawn(move || {
+            let mut text = String::new();
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                match line.strip_prefix("[download] ") {
+                    Some(progress) => { let _ = window.emit("mods-download", progress); }
+                    None => { text.push_str(&line); text.push('\n'); }
+                }
+            }
+            text
+        });
+        let output = child.wait_with_output().map_err(|e| e.to_string());
+        let diagnostic = diagnostic.join().unwrap_or_default();
+        if state.0.lock().unwrap().take().is_some_and(|job| job.cancelled) { return Err("The download was cancelled.".into()); }
+        let output = output?;
+        if !output.status.success() {
+            return Err(if diagnostic.trim().is_empty() { format!("The local tools exited with {}.", output.status) } else { diagnostic.trim().to_owned() });
+        }
+        serde_json::from_slice(&output.stdout).map_err(|e| format!("Could not read the response from FagriShot: {e}"))
+    }).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn cancel_download(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || stop(&app.state::<Download>().0)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -234,8 +277,8 @@ async fn action(app: tauri::AppHandle, action: String, exefs: String, romfs: Str
     }).await.map_err(|e| e.to_string())?
 }
 
-fn stop(state: &Task) -> Result<bool, String> {
-    let mut job = state.0.lock().unwrap();
+fn stop(state: &Mutex<Option<ActiveTask>>) -> Result<bool, String> {
+    let mut job = state.lock().unwrap();
     if let Some(job) = job.as_mut().filter(|job| job.cancellable) {
         if job.cancelled { return Ok(true); }
         #[cfg(windows)]
@@ -252,7 +295,7 @@ fn stop(state: &Task) -> Result<bool, String> {
 }
 #[tauri::command]
 async fn cancel(app: tauri::AppHandle) -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(move || stop(&app.state::<Task>())).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || stop(&app.state::<Task>().0)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -295,11 +338,14 @@ fn main() {
     };
     #[cfg(windows)]
     require_webview(play_error.as_deref());
-    let startup = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(Task::default()).manage(play_error.clone())
+    let startup = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(Task::default()).manage(Download::default()).manage(play_error.clone())
         .on_window_event(|win, ev| {
-            if matches!(ev, tauri::WindowEvent::Destroyed) { let _ = stop(&win.state::<Task>()); }
+            if matches!(ev, tauri::WindowEvent::Destroyed) {
+                let _ = stop(&win.state::<Task>().0);
+                let _ = stop(&win.state::<Download>().0);
+            }
         })
-        .invoke_handler(tauri::generate_handler![overview, graphics, arabic_text, mods, updates, open_page, open_folder, pick, action, cancel, startup_play_error])
+        .invoke_handler(tauri::generate_handler![overview, graphics, arabic_text, mods, cancel_download, updates, open_page, open_folder, pick, action, cancel, startup_play_error])
         .run(tauri::generate_context!());
     if let Err(error) = startup {
         let detail = format!("{}Could not open Game setup. Check that Microsoft Edge WebView2 Runtime is working and your Windows profile is writable.\n{error}\n\nWebView2 help: https://developer.microsoft.com/microsoft-edge/webview2/",

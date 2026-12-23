@@ -1,0 +1,127 @@
+import contextlib
+import hashlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+import zipfile
+
+from fagrishot import browse, mods
+
+
+def record(number, name="Mod", **more):
+    return {"_idRow": number, "_sName": name, "_aSubmitter": {"_sName": "Someone"}, "_nLikeCount": 3, "_tsDateAdded": 100,
+            "_aPreviewMedia": {"_aImages": [{"_sBaseUrl": "https://images.gamebanana.com/img/ss/mods", "_sFile": "a.jpg", "_sFile220": "220-90_a.jpg"}]}, **more}
+
+
+class BrowseTests(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.root = Path(area.name).resolve()
+        self.dirs = {k: self.root / k for k in ("settings", "mods", "caches", "build")}
+        for path in self.dirs.values():
+            path.mkdir()
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as out:
+            out.writestr("Title/romfs/UI/title.bin", b"new")
+        self.data = packed.getvalue()
+        self.file = {"_idRow": 7, "_sFile": "../title mod.zip", "_nFilesize": len(self.data), "_sMd5Checksum": hashlib.md5(self.data).hexdigest(),
+                     "_sAvResult": "clean", "_sAnalysisResult": "ok", "_tsDateAdded": 5}
+        self.asked = []
+
+    def site(self, answers):
+        """The site's answers by the end of the address. Bytes are a file, everything else is JSON."""
+        def connect(address):
+            self.asked.append(address)
+            for end, answer in answers.items():
+                if end in address:
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return contextlib.closing(io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode()))
+            raise AssertionError(f"Unexpected address {address}")
+        return patch.object(browse, "connect", connect)
+
+    def ask(self, **request):
+        with contextlib.redirect_stderr(io.StringIO()) as told:
+            answer = mods.request(self.dirs, self.dirs["build"], json.dumps(request))
+        self.told = told.getvalue()
+        return answer
+
+    def test_lists_mods_and_leaves_out_replaced_and_flagged_ones(self):
+        answer = {"_aMetadata": {"_bIsComplete": False}, "_aRecords": [record(1, " A\n mod "), record(2, _bIsObsolete=True),
+                  record(3, _bHasContentRatings=True), record(4, _aPreviewMedia={"_aImages": [{"_sBaseUrl": "https://elsewhere.example", "_sFile": "x.jpg"}]}),
+                  {"_idRow": "5"}, None]}
+        with self.site({"Mod/Index": answer, "Search/Results": {"_aRecords": []}}):
+            found = self.ask(action="find", page=2, sort="updated")
+            self.assertEqual([(m["id"], m["name"], m["picture"]) for m in found["mods"]],
+                             [(1, "A mod", "https://images.gamebanana.com/img/ss/mods/220-90_a.jpg"), (4, "Mod", "")])
+            self.assertEqual((found["page"], found["more"]), (2, True))
+            self.assertEqual(self.ask(action="find", text="a&b=c #")["mods"], [])
+        self.assertIn("_nPage=2", self.asked[0])
+        self.assertIn("Generic_LatestModified", self.asked[0])
+        self.assertIn("_sSearchString=a%26b%3Dc%20%23", self.asked[1])
+        self.assertTrue(all(a.startswith("https://gamebanana.com/") for a in self.asked))
+
+    def test_says_before_the_download_whether_a_file_can_be_used(self):
+        cases = {"A/romfs/UI/a.bin\nreadme.txt": "files", "romfs/a\nexefs/main.ips": "mixed", "M/romfs/x/a.bin\nM/mod.dll": "mixed",
+                 "exefs/subsdk9": "code", "patch.pchtxt": "code", "readme.txt": "unknown", "": "unknown", "My mod/UI/a.bin": "files",
+                 "my romfs notes.txt": "unknown"}
+        for listing, expected in cases.items():
+            with self.subTest(listing):
+                self.assertEqual(browse.kind(listing, "mod.7z", {"ui", "msg"}), expected)
+        self.assertEqual(browse.kind("romfs/a", "mod.exe"), "unknown")
+
+    def test_details_show_plain_words_and_survive_a_missing_file_list(self):
+        profile = record(1, _sText="<h2>Hi</h2><p>One &amp; two<br>three</p><script>bad()</script><ul><li>a</li></ul>", _aFiles=[
+            self.file, {**self.file, "_idRow": 8, "_sAvResult": "infected"}, {**self.file, "_idRow": 9, "_bIsArchived": True}, {"_sFile": "x"}])
+        with self.site({"File/7/": b"romfs/a", "File/8/": urllib.error.URLError("gone"), "ProfilePage": profile}):
+            shown = self.ask(action="about", id=1)
+        self.assertEqual(shown["description"], "Hi\n\nOne & two\nthree\n\n• a")
+        self.assertEqual([(f["id"], f["kind"], f["clean"]) for f in shown["files"]], [(7, "files", True), (8, "unknown", False)])
+
+    def test_a_download_is_offered_like_a_file_of_the_player_and_remembers_its_page(self):
+        with self.site({"ProfilePage": record(1, _aFiles=[self.file]), "/dl/7": self.data}):
+            offer = self.ask(action="download", id=1, file=7)["offer"]
+        self.assertEqual((offer["source"], [o["name"] for o in offer["offers"]]), ("title_mod.zip", ["Title"]))
+        self.assertIn(f"[download] {len(self.data)} {len(self.data)}", self.told)
+        self.assertEqual((list((self.dirs["caches"] / "mod-downloads").iterdir()), list(self.dirs["mods"].iterdir())), ([], []))
+        self.assertEqual(self.ask(action="install", session=offer["session"], picks=["Title"])["mods"][0]["page"], 1)
+        # The same mod from a file of the player's no longer belongs to that page.
+        (self.root / "title.zip").write_bytes(self.data)
+        offer = self.ask(action="inspect", source=str(self.root / "title.zip"))["offer"]
+        self.assertIsNone(self.ask(action="install", session=offer["session"], picks=["Title"])["mods"][0]["page"])
+
+    def test_refuses_what_is_not_confirmed_or_does_not_match(self):
+        cases = {"not confirmed": {"_sAvResult": "pending"}, "not confirmed ": {"_sAnalysisResult": "flagged"}, "no checksum": {"_sMd5Checksum": ""},
+                 "damaged": {"_sMd5Checksum": "0" * 32}, "larger than GameBanana": {"_nFilesize": 5}, "no longer offered": {"_bIsArchived": True},
+                 "larger than 4 GB": {"_nFilesize": 5 * 1024**3}}
+        for message, change in cases.items():
+            with self.subTest(message), self.site({"ProfilePage": record(1, _aFiles=[{**self.file, **change}]), "/dl/7": self.data}):
+                with self.assertRaisesRegex(ValueError, message.strip()):
+                    self.ask(action="download", id=1, file=7)
+        with self.site({"ProfilePage": record(1, _aFiles=[self.file]), "/dl/7": urllib.error.URLError("cut")}):
+            with self.assertRaisesRegex(ValueError, "download stopped"):
+                self.ask(action="download", id=1, file=7)
+        left = self.dirs["caches"] / "mod-downloads"
+        self.assertEqual(list(left.iterdir()) if left.exists() else [], [])
+
+    def test_problems_of_the_site_are_explained(self):
+        for answer, message in ((urllib.error.URLError("offline"), "Could not reach GameBanana"), (b"<html>", "cannot read"), ([], "cannot read"),
+                                (b"x" * (browse.MAX_ANSWER + 1), "too large")):
+            with self.subTest(message), self.site({"Mod/Index": answer}), self.assertRaisesRegex(ValueError, message):
+                self.ask(action="find")
+
+    def test_a_download_never_leaves_https(self):
+        handler, request = browse.SecureRedirects(), browse.urllib.request.Request("https://gamebanana.com/dl/7")
+        self.assertEqual(handler.redirect_request(request, None, 302, "", {}, "https://files.gamebanana.com/a.zip").full_url, "https://files.gamebanana.com/a.zip")
+        for target in ("http://files.gamebanana.com/a.zip", "ftp://x/a.zip", "file:///C:/a.zip"):
+            with self.subTest(target), self.assertRaisesRegex(ValueError, "insecure"):
+                handler.redirect_request(request, None, 302, "", {}, target)
+
+
+if __name__ == "__main__":
+    unittest.main()

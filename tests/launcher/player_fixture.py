@@ -34,7 +34,25 @@ elif action == "play":
     with (state / "plays.txt").open("a") as stream:
         print("fixture Play", file=stream)
 elif action == "mods":
-    print(json.dumps({"folder": str(state / "mods"), "enabled": True, "mods": []}))
+    # The site players share mods on, without the internet. File 8 takes long enough to be cancelled.
+    request = json.loads(args[0]) if args else {}
+    mod = {"id": 1, "name": "Shared mod", "author": "Someone", "version": "1", "likes": 2, "category": "QoL", "date": 1794620518, "picture": ""}
+    listed = {"folder": str(state / "mods"), "enabled": True, "mods": []}
+    if request.get("action") == "find":
+        found = [mod] if request["page"] == 1 else [{**mod, "id": 2, "name": "Second page"}]
+        listed = {"page": request["page"], "mods": [] if request["text"] else found, "more": request["page"] == 1 and not request["text"]}
+    elif request.get("action") == "about":
+        file = {"name": "a.zip", "size": 2048, "date": 1794620518, "note": "", "clean": True}
+        listed = {**mod, "description": "Line one\nLine two", "files": [{**file, "id": 7, "kind": "files"}, {**file, "id": 8, "kind": "mixed"},
+                                                                       {**file, "id": 9, "kind": "code"}, {**file, "id": 10, "kind": "files", "clean": False}]}
+    elif request.get("action") == "download":
+        for done in range(1, 5):
+            print(f"[download] {done * 512} 2048", file=sys.stderr, flush=True)
+            time.sleep(45 if request["file"] == 8 and done == 2 else .2)
+        offer = {"id": ".", "name": "Shared mod", "version": "", "author": "", "description": "", "files": 1, "size": 2048, "code": False,
+                 "in_game": 1, "loose": False, "installed": False}
+        listed["offer"] = {"session": "0" * 16, "source": "a.zip", "offers": [offer]}
+    print(json.dumps(listed))
 elif action == "arabic-status":
     print(json.dumps({"enabled": False, "available": False, "message": "", "coverage": ""}))
 else:
