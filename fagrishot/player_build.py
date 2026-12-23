@@ -217,6 +217,25 @@ def _reusable_link(stage, build_id):
         return False
 
 
+def _hand_over_objects(stage):
+    """Give a new compiler workspace the compiled objects of the one used last, so that it compiles only what changed.
+
+    fefw_build.py names each object after a hash of everything it was made from and a hash of the object itself. What does not fit
+    is compiled again and removed. The older workspace keeps its finished game, for a return to the older release.
+    """
+    target = stage / "build/objcache"
+    if target.exists():
+        return
+    try:
+        others = [p for p in stage.parent.glob("*/build/objcache") if p.parents[1] != stage and p.is_dir()]
+        if others:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            max(others, key=lambda p: p.stat().st_mtime).rename(target)
+            print("Unchanged parts of the earlier build are used again.", flush=True)
+    except OSError:
+        pass  # Held open or on a full drive: everything is compiled, as in a first build.
+
+
 def build_player(exefs, inventory, jobs):
     """Called under the CLI build lock after verification of the release payload."""
     profile = check_executable(inventory, CATALOG)
@@ -240,6 +259,7 @@ def build_player(exefs, inventory, jobs):
     if _reusable_link(stage, build_id):
         print("Reinstalling the verified private link from this package's compiler and inputs.", flush=True)
     else:
+        _hand_over_objects(stage)
         print(f"Private build log: {log}", flush=True)
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("ZIG_", "NXRECOMP_", "FEFW_"))}
         run([ROOT / "tools/python/python.exe", "-I", "-X", "utf8", ROOT / "tools/build/fefw_build.py",
