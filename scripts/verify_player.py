@@ -97,7 +97,7 @@ def verify(path):
                 raise ValueError("The player archive has duplicate or case-colliding paths.")
             marker = json.loads(archive.read("player-package.json"))
             files = marker["files"]
-            if (marker["schema"] != 1 or marker["product"] != "FagriShot" or marker["version"] not in {"0.2.0", "0.3.0", "0.3.1", "0.4.0"}
+            if (marker["schema"] != 1 or marker["product"] != "FagriShot" or marker["version"] not in {"0.2.0", "0.3.0", "0.3.1", "0.4.0", "0.5.0"}
                     or set(files) != set(names) - {"player-package.json"}):
                 raise ValueError("The player manifest does not cover the exact archive payload.")
             archive.extractall(install)
