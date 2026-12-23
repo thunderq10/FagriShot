@@ -4,7 +4,7 @@
 
 Play *Fire Emblem: Fortune’s Weave* on Windows using files extracted from your own legally owned copy of the game. FagriShot supports the tested Nintendo Switch 2 update **131072** and its matching merged RomFS.
 
-**[Download FagriShot 0.4.0 for Windows x64](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)**
+**[Download FagriShot 0.5.0 for Windows x64](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)**
 
 ## Start playing
 
@@ -12,6 +12,8 @@ Play *Fire Emblem: Fortune’s Weave* on Windows using files extracted from your
 2. Use **Browse** to select your **ExeFS** and **RomFS** folders on any accessible drive. Alternatively, place folders named `exefs` and `romfs` beside the launcher before opening it to have them selected automatically. ExeFS contains `main` and `main.npdm`. RomFS contains the game content merged with update 131072.
 3. Click **Build game code** and wait for it to finish. The launcher checks your files, builds the game on your PC and prepares the shaders.
 4. Click **Play**. On later visits, open the same launcher and click **Play** again. At the first Autosave notice, press **Enter** or **Space**.
+
+**Updating from an earlier version:** version 0.5.0 has a new engine. After you extract it, open its launcher and click **Build game code** once more. Your saves, settings and mods stay as they are.
 
 ### What the laptop needs
 
@@ -27,9 +29,9 @@ If setup stops, the launcher shows which step needs attention. For a folder mism
 
 In **Game setup**, select **Arabic text preview** before clicking **Play**. On the first Arabic launch, FagriShot generates the translated resources from your verified RomFS. Clear the checkbox before launching to return to your usual text language. Voices use the audio language you selected.
 
-The Arabic text for 0.4.0 covers all **64,503 visible message entries** in update 131072. **4,510 entries are in the edited catalog**. The other **59,993 were retranslated from English**: 10,110 interface entries (names, menus, tutorials, items and skills), and 49,883 entries of story, battle, support and quest text, which were then read against the English a second time. All of this text is machine-produced, the second reading included. None of it has been checked by a human reviewer. Dialogue appears from right to left and starts at the right edge of its window. The release also translates the title logo, lettering in all 316 US-English tutorial illustrations, and place names in five map films. Small lettering inside some tutorial screenshots can still appear in English.
+The Arabic text for 0.5.0 covers all **64,503 visible message entries** in update 131072. **4,510 entries are in the edited catalog**. The other **59,993 were retranslated from English**: 10,110 interface entries (names, menus, tutorials, items and skills), and 49,883 entries of story, battle, support and quest text, which were then read against the English a second time. All of this text is machine-produced, the second reading included. None of it has been checked by a human reviewer. Dialogue appears from right to left and starts at the right edge of its window. The release also translates the title logo, lettering in all 316 US-English tutorial illustrations, and place names in five map films. Small lettering inside some tutorial screenshots can still appear in English.
 
-The launcher itself is available in English and Arabic. It follows the language of Windows, and you can switch it in the side bar.
+The launcher itself is available in English and Arabic. It follows the language of Windows, and you can switch it in the side bar. The in-game settings menu (**F1**) is in Arabic while **Arabic text preview** is on.
 
 ## Mods
 
@@ -47,8 +49,8 @@ For **NVIDIA DLSS**, download the official Streamline 2.14.16 SDK. From its `bin
 
 ## What goes online
 
-FagriShot plays offline. The launcher uses the internet only when you ask it to: **Check for updates** asks GitHub for the newest version, and **Find mods** asks GameBanana. Neither sends anything about you or your game.
+FagriShot plays offline. The game itself never goes online. The launcher uses the internet only when you ask it to: **Check for updates** asks GitHub for the newest version, and **Find mods** asks GameBanana. Neither sends anything about you or your game.
 
 ## About the project
 
-FagriShot is maintained by **thunderq10** and builds on Goldoire and contributors’ Fortune’s Weave port and drakolordx7’s nxrecomp. The prologue and Cai’s path as far as the capital were played through in Arabic, with battles, saving and loading. The later chapters and the other three paths have not been played in this edition. [Test results](docs/status.md) · [Build from source](docs/BUILDING.md) · [Upstream and credits](docs/foundation.md) · [License](LICENSE) · [Legal](LEGAL.md)
+FagriShot is maintained by **thunderq10** and builds on Goldoire and contributors’ Fortune’s Weave port (release 0.6.1) and drakolordx7’s nxrecomp. The prologue and Cai’s path as far as the capital were played through in Arabic, with battles, saving and loading. The later chapters and the other three paths have not been played in this edition. [Test results](docs/status.md) · [Build from source](docs/BUILDING.md) · [Upstream and credits](docs/foundation.md) · [License](LICENSE) · [Legal](LEGAL.md)
