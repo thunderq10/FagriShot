@@ -4,14 +4,18 @@ import {
   Play, Settings, FolderOpen, Info, CircleCheck, CircleX, TriangleAlert, CircleAlert, FileText,
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
-  Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal,
+  Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal, Check, Activity,
+  Search, ChevronUp, ChevronDown, ChevronRight, GripVertical, Trash2, GitCompare, FilePlus,
+  Globe, Star, Heart, ExternalLink, X, WifiOff, Eye,
 } from 'lucide';
 
 const ICONS = {
   Play, Settings, FolderOpen, Info, CircleCheck, CircleX, TriangleAlert, CircleAlert, FileText,
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
-  Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal,
+  Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal, Check, Activity,
+  Search, ChevronUp, ChevronDown, ChevronRight, GripVertical, Trash2, GitCompare, FilePlus,
+  Globe, Star, Heart, ExternalLink, X, WifiOff, Eye,
 };
 
 /** Calls a Rust command. */

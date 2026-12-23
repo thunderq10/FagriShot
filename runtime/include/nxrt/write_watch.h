@@ -40,6 +40,8 @@ bool arm(Region* r, uint64_t first, uint64_t count);
 // Owner: true when every page of the run is armed and nobody wrote it since.
 bool all_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_valid(const Region* r, uint64_t page);
+// Direct pointer to the atomic valid-page bitmap (for inlined hot-path checks on the owner thread).
+const std::atomic<uint64_t>* valid_bitmap(const Region* r);
 // Owner: some page of [first, first + count) is valid (pages past the region are not); word by word (rt agent).
 bool any_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_banned(const Region* r, uint64_t page);
@@ -47,6 +49,8 @@ bool page_banned(const Region* r, uint64_t page);
 void invalidate(Region* r, uint64_t first, uint64_t count);
 // Owner: appends the pages written by the CPU since the last call (page indices) and clears that record.
 void take_written(Region* r, std::vector<uint64_t>& out);
+// Valid pages of the region (a popcount of the valid bitmap).
+uint64_t count_valid(const Region* r);
 // Fast check (lock-free): true when pages in this region were marked written since the last take_written().
 bool has_written(const Region* r);
 // Monotonic sequence bumped whenever any region marks a page written (lets callers with many regions skip scanning when idle).
@@ -129,5 +133,6 @@ uint64_t guard_faults();   // accesses that hit a guarded page (statistics)
 
 uint64_t faults();     // write faults handled so far (statistics)
 uint64_t fault_waits(); // rounds a fault spent waiting for another thread's release of the same page (statistics; stays 0 for foreign faults)
+uint64_t virtual_queries(); // VirtualQuery calls made by fault/arm/freeze slow paths (statistics, tests)
 
 }  // namespace nxrt::mem::ww

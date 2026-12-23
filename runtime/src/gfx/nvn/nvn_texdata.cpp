@@ -608,7 +608,7 @@ void set_entry_format_hook(EntryFormatHook fn, void* ctx) {
     t_entry_hook_ctx = ctx;
 }
 
-VkFormat cache_entry_format(const Texture& t, bool bc1, bool no_disk) {
+VkFormat cache_entry_format(const Texture& t, bool bc1, bool no_disk, bool allow_bc5) {
     if (!t.mem) return VK_FORMAT_UNDEFINED;
     // no_disk: what this process learned only. No non-BC7 entry seen yet (the usual case): BC7, without hashing the storage.
     // (With bc1 the alpha scan below still decides between BC1 and BC7.)
@@ -628,7 +628,8 @@ VkFormat cache_entry_format(const Texture& t, bool bc1, bool no_disk) {
             const uint64_t key = cache_key_of(t.storage_size, t.mem, L, geo, *L.fmt, q[i]);
             const VkFormat f = no_disk ? learned_entry_format(key) : cache_peek_format(bc7_cache_path(t, key), key);
             if (f == VK_FORMAT_UNDEFINED) continue;
-            if (f == rgba || (f == VK_FORMAT_BC5_UNORM_BLOCK && !L.fmt->srgb)) return f;   // the first valid entry decides
+            if (f == rgba || (allow_bc5 && f == VK_FORMAT_BC5_UNORM_BLOCK && !L.fmt->srgb)) return f;   // the first valid entry decides
+            if (f == VK_FORMAT_BC5_UNORM_BLOCK && !allow_bc5) continue;
             break;
         }
     }
@@ -686,13 +687,15 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const AstcQuality aq = astc_quality();
     const bool uncompressed = fmt.astc && !caps.astc && aq == AstcQuality::Uncompressed;
     const VkFormat bc7_format = fmt.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    const VkFormat bc1_format = fmt.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
     bool upgrade_possible = false;
     uint64_t upgrade_key = 0;
     int upgrade_quality = 0;
-    // [nvn] tex_async = standin: a BC7 image whose data is not ready gets a stand-in at once. No cache key, no file lookup, no read: the disk
+    // [nvn] tex_async = standin: a BC7/BC1 image whose data is not ready gets a stand-in at once. No cache key, no file lookup, no read: the disk
     // is only touched by the background job. Host pixel edits keep the synchronous path (their data never comes from the cache).
     const bool standin_now = caps.standin_first && caps.provisional && fmt.astc && !caps.astc && caps.bc7_transcode && !uncompressed &&
-                             caps.image_format == bc7_format && !tex_edit_active();
+                             (caps.image_format == bc7_format || caps.image_format == bc1_format) && !tex_edit_active();
+    bool bc1_unproven = false;   // BC1 because the image is BC1: neither an entry nor the alpha scan has said this content is opaque
     if (fmt.astc) {
         if (caps.astc) mode = Mode::Passthrough;
         else if (caps.bc7_transcode && !uncompressed) mode = Mode::Bc7;
@@ -714,7 +717,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 const VkFormat ef = cand[i].ef;
                 if (ef == rgba8_format && (want == VK_FORMAT_UNDEFINED || want == rgba8_format)) { mode = Mode::Rgba8; chosen = i; }
                 else if (ef == bc5_format && !fmt.srgb && (want == VK_FORMAT_UNDEFINED || want == bc5_format)) { mode = Mode::Bc5; chosen = i; }
-                else if (ef == bc7_format && !caps.skip_entries && (want == VK_FORMAT_UNDEFINED || want == bc7_format)) { mode = Mode::Bc7; chosen = i; }
+                else if (ef == bc7_format && (caps.skip_entries_mask & kGpuAstcBc7) == 0 && (want == VK_FORMAT_UNDEFINED || want == bc7_format)) { mode = Mode::Bc7; chosen = i; }
             }
             entry_applies = chosen >= 0;
             if (t_entry_hook) t_entry_hook(t_entry_hook_ctx, entry_applies && (mode == Mode::Rgba8 || mode == Mode::Bc5) ? (mode == Mode::Bc5 ? bc5_format : rgba8_format)
@@ -725,8 +728,10 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             entry_format = cand[use].ef;
             if (!entry_applies) {
                 if (want == rgba8_format) mode = Mode::Rgba8;     // an RGBA8 image and no entry for it: decode the ASTC
-                else if (want == bc5_format) return fail("the image is BC5 but its cache entry is gone");
-                else mode = Mode::Bc7;
+                else if (want == bc5_format) {
+                    out.bc5_unavailable = true;
+                    return fail("the image is BC5 but there is no BC5 cache entry for this content");
+                } else mode = Mode::Bc7;
             }
             // Upgrade: the high preset has no entry for this texture (the loop looked at it first and it was not there), and what the image takes is BC7.
             if (caps.upgrade && nq == 2 && filled >= 1 && q[0] > q[1] && cand[0].ef == VK_FORMAT_UNDEFINED && mode == Mode::Bc7 &&
@@ -735,23 +740,33 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 upgrade_key = cand[0].key;
                 upgrade_quality = q[0];
             }
+        } else if (!caps.astc && !uncompressed && caps.image_format == VK_FORMAT_BC5_UNORM_BLOCK) {
+            out.bc5_unavailable = true;
+            return fail("the image is BC5 but there is no BC5 cache entry for this content");
         }
         // [gfx] astc_bc = bc1 (nvn_texdata.h): BC1 for an image made as BC1, or (no image yet: a background job) the choice cache_entry_format
         // makes for the image: an RGBA8 / BC5 entry wins (mode is then not Bc7), then a BC1 entry, then the alpha scan.
-        const VkFormat bc1_format = fmt.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
         const VkFormat want = caps.image_format;
         if (!caps.astc && !uncompressed && mode == Mode::Bc7 && (want == bc1_format || (want == VK_FORMAT_UNDEFINED && caps.bc1 && !t.vpool &&
                                                                                         !(tex_edit_active() && tex_edit_match(t, src_mem).id)))) {
-            const uint64_t bkey = cache_dir().empty() ? 0 : cache_key_of(t.storage_size, src_mem, L, geo, fmt, kBc1KeySeed);
-            const std::string bpath = cache_dir().empty() ? std::string() : bc7_cache_path(t, bkey);
-            const VkFormat bef = bpath.empty() ? VK_FORMAT_UNDEFINED : cache_peek_format(bpath, bkey);
-            if (want == bc1_format || bef == bc1_format || astc_bc1_candidate(t, src_mem)) {
+            if (want == bc1_format && standin_now) {
                 mode = Mode::Bc1;
-                key = bkey;
-                cache_file = bpath;
-                entry_format = bef;
-                entry_applies = bef == bc1_format && !caps.skip_entries;
+                bc1_unproven = true;
+                entry_applies = false;
                 upgrade_possible = false;
+            } else {
+                const uint64_t bkey = cache_dir().empty() ? 0 : cache_key_of(t.storage_size, src_mem, L, geo, fmt, kBc1KeySeed);
+                const std::string bpath = cache_dir().empty() ? std::string() : bc7_cache_path(t, bkey);
+                const VkFormat bef = bpath.empty() ? VK_FORMAT_UNDEFINED : cache_peek_format(bpath, bkey);
+                if (want == bc1_format || bef == bc1_format || astc_bc1_candidate(t, src_mem)) {
+                    mode = Mode::Bc1;
+                    bc1_unproven = want == bc1_format && bef != bc1_format;
+                    key = bkey;
+                    cache_file = bpath;
+                    entry_format = bef;
+                    entry_applies = bef == bc1_format && (caps.skip_entries_mask & kGpuAstcBc1) == 0;
+                    upgrade_possible = false;
+                }
             }
         }
     } else if (fmt.bc) {
@@ -859,7 +874,25 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const bool bc7 = mode == Mode::Bc7;
     const bool bc1 = mode == Mode::Bc1;
     const int quality = bc7 ? bc7_quality() : 0;
-    if (entry_applies && !edit_make) {
+    // ---- [gfx] astc_gpu (nvn_astc_gpu.h) ------------------------------------------------------------------------------------
+    // An entry the GPU encoders stored (their own key) serves like any other, also with the GPU path off. Without one, and with
+    // caps.gpu_astc_mask enabling this format, the texture leaves here as its untiled ASTC blocks: the GPU layer decodes and encodes them
+    // and may store the result under that key.
+    // Not for sparse or 3D textures or textures a host pixel edit matches (as [gfx] astc_bc), nor BC5 images (the setup tool's entries).
+    const uint8_t gpu_kind_bit = bc7 ? kGpuAstcBc7 : bc1 ? kGpuAstcBc1 : mode == Mode::Rgba8 ? kGpuAstcRgba : 0;
+    const bool gpu_kind = fmt.astc && !caps.astc && !edit_make && !t.vpool && geo[0].d == 1 && t.b.target != NVN_TEXTURE_TARGET_3D && gpu_kind_bit != 0;
+    const bool gpu_kind_on = gpu_kind && (caps.gpu_astc_mask & gpu_kind_bit) != 0;
+    const bool skip_this = (caps.skip_entries_mask & gpu_kind_bit) != 0;
+    const uint32_t probe_lvl = caps.level_drop < geo.size() ? caps.level_drop : 0;
+    const uint64_t top_texels = static_cast<uint64_t>(geo[probe_lvl].w) * geo[probe_lvl].h * L.layers;
+    bool probe_skip = false;
+    auto maybe_probe = [&]() -> bool {
+        if (probe_skip) return true;
+        if (!caps.skip_entry_probe || !gpu_kind_on || !(bc7 || bc1)) return false;
+        probe_skip = caps.skip_entry_probe(bc1, top_texels);
+        return probe_skip;
+    };
+    if (entry_applies && !edit_make && (!(bc7 || bc1) || !maybe_probe())) {
         const bool rt = nxrt::hitch_on_render_thread();
         const auto tr0 = std::chrono::steady_clock::now();
         const bool hit = cache_read(cache_file, key, out);
@@ -873,28 +906,58 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             if (upgrade_possible && !edit_make) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());   // a fast entry served now; the high one is made behind
             return true;
         }
-        if (mode == Mode::Bc5) return fail("the BC5 cache entry could not be read");
-    }
-    // ---- [gfx] astc_gpu (nvn_astc_gpu.h) ------------------------------------------------------------------------------------
-    // An entry the GPU encoders stored (their own key) serves like any other, also with the GPU path off. Without one, and with caps.gpu_astc,
-    // the texture leaves here as its untiled ASTC blocks: the GPU layer decodes and encodes them and may store the result under that key.
-    // Not for sparse or 3D textures or textures a host pixel edit matches (as [gfx] astc_bc), nor BC5 images (the setup tool's entries).
-    const bool gpu_kind = fmt.astc && !caps.astc && !edit_make && !t.vpool && geo[0].d == 1 && t.b.target != NVN_TEXTURE_TARGET_3D &&
-                          (bc7 || bc1 || mode == Mode::Rgba8);
-    uint64_t gpu_key = 0;
-    std::string gpu_file;
-    if (gpu_kind && (bc7 || bc1) && !cache_dir().empty() && (entry_format == VK_FORMAT_UNDEFINED || entry_format == out.format)) {
-        gpu_key = cache_key_of(t.storage_size, src_mem, L, geo, fmt, (bc1 ? 0x300 : 0x200) + kGpuEncoderVersion);
-        gpu_file = bc7_cache_path(t, gpu_key);
-        // (standin_now: no file is opened on the render thread; the GPU transcodes, or the background job reads the entry behind a stand-in)
-        if (!caps.skip_entries && !standin_now && cache_peek_format(gpu_file, gpu_key) == out.format && cache_read(gpu_file, gpu_key, out)) {
-            out.from_cache = true;
-            NXLOG_I(kTag, "texture %u: %s data (GPU encoded) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_file.c_str());
-            if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());
-            return true;
+        if (mode == Mode::Bc5) {
+            out.bc5_unavailable = true;
+            return fail("the BC5 cache entry could not be read");
         }
     }
-    if (gpu_kind && caps.gpu_astc) {
+    uint64_t gpu_key = 0;
+    std::string gpu_file;
+    uint64_t gpu_drop1_key = 0;
+    std::string gpu_drop1_file;
+    if (gpu_kind && (bc7 || bc1) && !cache_dir().empty() && (entry_format == VK_FORMAT_UNDEFINED || entry_format == out.format) &&
+        (gpu_kind_on || (!skip_this && !probe_skip && !standin_now))) {
+        gpu_key = cache_key_of(t.storage_size, src_mem, L, geo, fmt, (bc1 ? 0x300 : 0x200) + kGpuEncoderVersion);
+        gpu_file = bc7_cache_path(t, gpu_key);
+        if (geo.size() >= 2) {
+            const uint64_t drop1_tag[2] = {gpu_key, 0x64726f7031ull};   // "drop1": top mip omitted ([gfx] texture_detail = half)
+            gpu_drop1_key = hash_bytes(drop1_tag, sizeof drop1_tag);
+            gpu_drop1_file = bc7_cache_path(t, gpu_drop1_key);
+        }
+        // (standin_now: no file is opened on the render thread; the GPU transcodes, or the background job reads the entry behind a stand-in)
+        if (!skip_this && !probe_skip && !standin_now) {
+            if (caps.level_drop >= 1 && !gpu_drop1_file.empty() && cache_peek_format(gpu_drop1_file, gpu_drop1_key) == out.format && !maybe_probe()) {
+                PreparedTexture half_out;
+                half_out.format = out.format;
+                half_out.levels = L.levels - 1;
+                half_out.layers = out.layers;
+                half_out.block_w = out.block_w;
+                half_out.block_h = out.block_h;
+                half_out.block_bytes = out.block_bytes;
+                half_out.transcoded = out.transcoded;
+                half_out.level_drop = 1;
+                half_out.data = std::move(out.data);
+                half_out.data.clear();
+                const std::vector<LevelGeom> sub_geo(geo.begin() + 1, geo.end());
+                build_level_table(mode, sub_geo, L.layers, half_out);
+                if (cache_read(gpu_drop1_file, gpu_drop1_key, half_out)) {
+                    half_out.from_cache = true;
+                    out = std::move(half_out);
+                    NXLOG_I(kTag, "texture %u: %s data (GPU encoded, drop 1) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_drop1_file.c_str());
+                    if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());
+                    return true;
+                }
+                out.data = std::move(half_out.data);
+            }
+            if (!probe_skip && cache_peek_format(gpu_file, gpu_key) == out.format && !maybe_probe() && cache_read(gpu_file, gpu_key, out)) {
+                out.from_cache = true;
+                NXLOG_I(kTag, "texture %u: %s data (GPU encoded) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_file.c_str());
+                if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());
+                return true;
+            }
+        }
+    }
+    if (gpu_kind_on) {
         std::vector<uint8_t> blocks;
         if (!make_linear(L, geo, fmt, src_mem, blocks)) return fail("untile failed");
         build_level_table(Mode::Passthrough, geo, L.layers, out);   // the levels of the ASTC source
@@ -905,6 +968,8 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
         out.src_srgb = fmt.srgb;
         out.gpu_cache_key = gpu_key;
         out.gpu_cache_file = gpu_file;
+        out.gpu_drop1_cache_key = gpu_drop1_key;
+        out.gpu_drop1_cache_file = gpu_drop1_file;
         if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());   // only when the GPU layer asks for it (caps.upgrade)
         return true;
     }
@@ -927,13 +992,23 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // A stand-in only has to look right for the half second until the background job lands: the big levels are filled with
     // solid BC7 blocks taken from a small level (decoded once per layer) instead of being encoded, so it costs about 1 ms, not 50-150.
     size_t solid_src = geo.size();
-    if (provisional && geo[0].d == 1 && geo.size() > 1) {
+    uint32_t solid_w = 0, solid_h = 0;
+    if (provisional && geo[0].d == 1 && (bc7 || bc1) && !edit_make) {
         // [nvn] standin_full_px: levels up to this size are encoded (preset 0), the bigger ones are solid blocks taken from the first of them. 256 cost
         // 5-10 s of render thread per Dagsion load (580 stand-ins at 10-40 ms, mostly the 256 level's encode); 64 costs 0.5 s.
         static const uint32_t solid_max = static_cast<uint32_t>(std::max<int64_t>(16, config_get_int("nvn", "standin_full_px", 64)));
-        for (size_t i = 0; i < geo.size(); ++i)
-            if (std::max(geo[i].w, geo[i].h) <= solid_max) { solid_src = i; break; }
-        if (solid_src == 0 || solid_src >= geo.size()) solid_src = geo.size();
+        if (geo.size() > 1) {
+            for (size_t i = 0; i < geo.size(); ++i)
+                if (std::max(geo[i].w, geo[i].h) <= solid_max) { solid_src = i; break; }
+            if (solid_src == 0 || solid_src >= geo.size()) solid_src = geo.size();
+        }
+        // A large texture with no small mip level (e.g. a 1-level 512x512 ASTC texture): single-threaded bc7e preset 0 on the full level
+        // stalled the render thread for ~60 ms per stand-in. Decode its smallest level once and sample a <= solid_max grid of solid blocks.
+        if (solid_src >= geo.size() && std::max(geo[0].w, geo[0].h) > solid_max) solid_src = geo.size() - 1;
+        if (solid_src < geo.size()) {
+            solid_w = std::min(geo[solid_src].w, solid_max);
+            solid_h = std::min(geo[solid_src].h, solid_max);
+        }
     }
     // [nvn] standin_encode_px (default 16): of the levels from solid_src on, only those up to this size are encoded (BC7 preset 0); the ones
     // between (64 and 32 px) are solid blocks from the solid_src level too. Their encode was most of a stand-in's cost on the render thread
@@ -983,9 +1058,9 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     }
     // Compact stand-in (TexCaps::compact_standin): the solid levels keep only their distinct block rows (the source row of block row y only
     // moves forward with y); every level is then laid out again, back to back.
+    const size_t sbb = bc1 ? 8 : 16;   // bytes of a stand-in's solid block (BC1 or BC7)
     uint64_t data_total = out_total;
-    if (provisional && caps.compact_standin && bc7 && solid_src < geo.size() && !edit_make) {
-        const LevelGeom& sg = geo[solid_src];
+    if (provisional && caps.compact_standin && (bc7 || bc1) && solid_src < geo.size() && !edit_make) {
         uint64_t off = 0;
         for (size_t i = 0; i < geo.size(); ++i) {
             PreparedLevel& pl = out.level[i];
@@ -995,10 +1070,10 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 const uint32_t bh = (g.h + 3) / 4;
                 uint32_t prev = ~0u, n = 0;
                 for (uint32_t by = 0; by < bh; ++by) {
-                    const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                    const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                     if (sy != prev) { ++n; prev = sy; }
                 }
-                pl.size = static_cast<uint64_t>(n) * pl.row_blocks * 16 * L.layers;
+                pl.size = static_cast<uint64_t>(n) * pl.row_blocks * sbb * L.layers;
                 pl.rows.resize(static_cast<size_t>(bh) * L.layers);
             }
             off += pl.size;
@@ -1060,7 +1135,6 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // blocks that maps to the same source row as the one before is copied whole (a 4096x4096 stand-in wrote a million blocks one by one, with
     // two 64-bit divisions each). Byte for byte the old result. false: each block computed as before (A/B). BC7 (16-byte) or BC1 (8-byte) blocks.
     const bool solid_copy = solid_src < geo.size() && config_get_bool("nvn", "standin_copy", true);
-    const size_t sbb = bc1 ? 8 : 16;   // bytes of a stand-in's solid block (the compact layout is BC7 only)
     std::vector<uint8_t> bc1_rgba;
     const bool bc1_alpha_checked = !bc1;   // a BC1 texture's decoded alpha is checked (cheap next to the encode)
     bool bc1_alpha_seen = false;
@@ -1077,14 +1151,31 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                     a2b_input sin = in;
                     sin.width = sg.w;
                     sin.height = sg.h;
-                    solid_rgba.resize(static_cast<size_t>(sg.w) * sg.h * 4);
-                    const a2b_status st = a2b_decode_astc_rgba8(&sin, lin.data() + sg.lin_off - lin_base + static_cast<uint64_t>(layer) * sg.slice,
-                                                                static_cast<size_t>(sg.slice), 1, solid_rgba.data(), nullptr);
-                    if (st != A2B_OK) return fail(std::string("ASTC decode for the stand-in failed: ") + a2b_status_string(st));
+                    if (solid_w == sg.w && solid_h == sg.h) {
+                        solid_rgba.resize(static_cast<size_t>(sg.w) * sg.h * 4);
+                        const a2b_status st = a2b_decode_astc_rgba8(&sin, lin.data() + sg.lin_off - lin_base + static_cast<uint64_t>(layer) * sg.slice,
+                                                                    static_cast<size_t>(sg.slice), 1, solid_rgba.data(), nullptr);
+                        if (st != A2B_OK) return fail(std::string("ASTC decode for the stand-in failed: ") + a2b_status_string(st));
+                    } else {
+                        std::vector<uint8_t> full_rgba(static_cast<size_t>(sg.w) * sg.h * 4);
+                        const a2b_status st = a2b_decode_astc_rgba8(&sin, lin.data() + sg.lin_off - lin_base + static_cast<uint64_t>(layer) * sg.slice,
+                                                                    static_cast<size_t>(sg.slice), 1, full_rgba.data(), nullptr);
+                        if (st != A2B_OK) return fail(std::string("ASTC decode for the stand-in failed: ") + a2b_status_string(st));
+                        solid_rgba.resize(static_cast<size_t>(solid_w) * solid_h * 4);
+                        for (uint32_t sy = 0; sy < solid_h; ++sy) {
+                            const uint32_t oy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(sy) * 2 + 1) * sg.h / (2 * solid_h)));
+                            const uint8_t* srow = full_rgba.data() + static_cast<size_t>(oy) * sg.w * 4;
+                            uint8_t* drow = solid_rgba.data() + static_cast<size_t>(sy) * solid_w * 4;
+                            for (uint32_t sx = 0; sx < solid_w; ++sx) {
+                                const uint32_t ox = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(sx) * 2 + 1) * sg.w / (2 * solid_w)));
+                                std::memcpy(drow + static_cast<size_t>(sx) * 4, srow + static_cast<size_t>(ox) * 4, 4);
+                            }
+                        }
+                    }
                     solid_layer = layer;
                     if (solid_copy) {   // every source texel's block, once
-                        solid_enc.resize(static_cast<size_t>(sg.w) * sg.h * sbb);
-                        for (size_t px = 0; px < static_cast<size_t>(sg.w) * sg.h; ++px) {
+                        solid_enc.resize(static_cast<size_t>(solid_w) * solid_h * sbb);
+                        for (size_t px = 0; px < static_cast<size_t>(solid_w) * solid_h; ++px) {
                             if (bc1) bc1_solid_block(solid_rgba.data() + px * 4, solid_enc.data() + px * sbb);
                             else bc7_solid_block(solid_rgba.data() + px * 4, solid_enc.data() + px * sbb);
                         }
@@ -1092,21 +1183,33 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 }
                 uint8_t* dst = out.data.data() + pl.offset + static_cast<uint64_t>(layer) * out_slice;
                 if (out.compact) {   // the distinct rows of this layer, each made once from the source row's blocks
-                    const size_t row_bytes = static_cast<size_t>(bw) * 16;
+                    const size_t row_bytes = static_cast<size_t>(bw) * sbb;
                     std::vector<uint64_t>& rows = out.level[i].rows;
+                    if (solid_copy) {
+                        solid_xs.resize(bw);
+                        for (uint32_t bx = 0; bx < bw; ++bx)
+                            solid_xs[bx] = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
+                    }
                     uint32_t prev_sy = ~0u;
                     uint64_t cur = 0;
                     size_t k = 0;
                     for (uint32_t by = 0; by < bh; ++by) {
-                        const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                        const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                         if (sy != prev_sy) {
                             prev_sy = sy;
                             uint8_t* row = dst + k * row_bytes;
                             cur = static_cast<uint64_t>(row - out.data.data());
                             ++k;
-                            for (uint32_t bx = 0; bx < bw; ++bx) {
-                                const uint32_t sx = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * sg.w / g.w));
-                                bc7_solid_block(solid_rgba.data() + (static_cast<size_t>(sy) * sg.w + sx) * 4, row + static_cast<size_t>(bx) * 16);
+                            if (solid_copy) {
+                                const uint8_t* src = solid_enc.data() + static_cast<size_t>(sy) * solid_w * sbb;
+                                for (uint32_t bx = 0; bx < bw; ++bx) std::memcpy(row + static_cast<size_t>(bx) * sbb, src + static_cast<size_t>(solid_xs[bx]) * sbb, sbb);
+                            } else {
+                                for (uint32_t bx = 0; bx < bw; ++bx) {
+                                    const uint32_t sx = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
+                                    const uint8_t* c = solid_rgba.data() + (static_cast<size_t>(sy) * solid_w + sx) * 4;
+                                    if (bc1) bc1_solid_block(c, row + static_cast<size_t>(bx) * 8);
+                                    else bc7_solid_block(c, row + static_cast<size_t>(bx) * 16);
+                                }
                             }
                         }
                         rows[static_cast<size_t>(layer) * bh + by] = cur;
@@ -1116,27 +1219,27 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 if (solid_copy) {
                     solid_xs.resize(bw);
                     for (uint32_t bx = 0; bx < bw; ++bx)
-                        solid_xs[bx] = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * sg.w / g.w));
+                        solid_xs[bx] = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
                     const size_t row_bytes = static_cast<size_t>(bw) * sbb;
                     uint32_t prev_sy = ~0u;
                     for (uint32_t by = 0; by < bh; ++by) {
-                        const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                        const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                         uint8_t* row = dst + static_cast<size_t>(by) * row_bytes;
                         if (sy == prev_sy) {
                             std::memcpy(row, row - row_bytes, row_bytes);
                             continue;
                         }
                         prev_sy = sy;
-                        const uint8_t* src = solid_enc.data() + static_cast<size_t>(sy) * sg.w * sbb;
+                        const uint8_t* src = solid_enc.data() + static_cast<size_t>(sy) * solid_w * sbb;
                         for (uint32_t bx = 0; bx < bw; ++bx) std::memcpy(row + static_cast<size_t>(bx) * sbb, src + static_cast<size_t>(solid_xs[bx]) * sbb, sbb);
                     }
                     continue;
                 }
                 for (uint32_t by = 0; by < bh; ++by) {
-                    const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                    const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                     for (uint32_t bx = 0; bx < bw; ++bx) {
-                        const uint32_t sx = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * sg.w / g.w));
-                        const uint8_t* c = solid_rgba.data() + (static_cast<size_t>(sy) * sg.w + sx) * 4;
+                        const uint32_t sx = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
+                        const uint8_t* c = solid_rgba.data() + (static_cast<size_t>(sy) * solid_w + sx) * 4;
                         if (bc1) bc1_solid_block(c, dst + (static_cast<size_t>(by) * bw + bx) * 8);
                         else bc7_solid_block(c, dst + (static_cast<size_t>(by) * bw + bx) * 16);
                     }
@@ -1181,9 +1284,12 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     }
     NXLOG_I(kTag, "texture %u: %s %ux%u, %u levels, %u layers%s: %.1f ms", t.id, bc7 ? "ASTC -> BC7" : bc1 ? "ASTC -> BC1" : "ASTC -> RGBA8",
             geo[0].w, geo[0].h, L.levels, L.layers, provisional ? " (quick stand-in, preset 0)" : "", ms_since(t0));
-    if (bc1_alpha_seen && g_bc1_alpha_misses.fetch_add(1) < 16)
+    if (bc1_alpha_seen && !bc1_unproven && g_bc1_alpha_misses.fetch_add(1) < 16)   // (an image that is BC1 takes content with alpha too)
         NXLOG_W(kTag, "texture %u: stored as BC1 but its ASTC decodes with alpha under 255 (alpha scan wrong?): drawn opaque", t.id);
 
+    // A BC1 entry says its content is opaque: a texture takes BC1 from it without a scan. Not written for data encoded from texels with alpha
+    // (a BC1 image takes them; or the storage changed after the scan), nor for content nothing has called opaque.
+    if (!cache_file.empty() && (bc1_alpha_seen || (bc1_unproven && !astc_bc1_candidate(t, src_mem)))) cache_file.clear();
     if (!cache_file.empty() && !cache_write(cache_file, key, out))
         NXLOG_W(kTag, "texture %u: could not write cache file %s", t.id, cache_file.c_str());
     if (upgrade_possible && !edit_make && !provisional) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());   // the fast transcode serves now; the high preset is made behind

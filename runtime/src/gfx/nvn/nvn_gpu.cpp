@@ -3,6 +3,7 @@
 // the timeline semaphore, deferred destruction, barriers and the public backend API (include/nxrt/nvn_backend.h).
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
+#include "nxrt/boot_timeline.h"
 #include "nxrt/nvn_backend.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -33,6 +34,8 @@
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
+#include "nxrt/memory.h"
+#include "nxrt/runtime.h"
 #include "vk_gauges.h"
 #include "nvn_cmdq.h"
 #include "nvn_astc_gpu.h"
@@ -41,6 +44,7 @@
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
+#include "nvn_texup.h"
 #include "extras/output_pass.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -107,7 +111,14 @@ struct StagingRing {
     gfx::Buffer buf;
     VkDeviceSize size = 0, head = 0, tail = 0;
     std::deque<std::pair<uint64_t, VkDeviceSize>> live;   // (serial, end offset) of each allocation, oldest first
-    bool tried = false;
+    // Allocated and page-touched in the background from bring_up() so the first upload on the render thread never stalls.
+    std::thread init_th;
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> init_stop{false};
+    gfx::Buffer init_buf;
+    VkDeviceSize init_size = 0;
+    std::atomic<uint64_t> size_pub{0};
+    bool adopted = false;
 };
 std::atomic<uint64_t> g_ring_bytes{0}, g_ring_fallback_bytes{0};
 const bool g_ring_hitch = (nxrt::hitch_add_counter("staging_ring_kb", []() -> uint64_t { return g_ring_bytes.load(std::memory_order_relaxed) >> 10; }),
@@ -123,6 +134,8 @@ struct Gpu {
     std::atomic<uint64_t> completed{0};
     uint64_t submitted = 0;               // render thread: last serial recorded (handed to vkQueueSubmit2, or waiting in `batch`)
     uint64_t flushed = 0;                 // render thread: last serial handed to vkQueueSubmit2
+    uint64_t unsignalled_batched_serial = 0;  // render thread: serial left unsignalled because fallback copy-back failed
+    std::chrono::steady_clock::time_point unsignalled_retry_at{};  // render thread: earliest next retry for unsignalled copy-back
     // [nvn] submit_batch: recorded submissions wait here and go to the GPU in one vkQueueSubmit2 (flush_batch). Render thread.
     std::vector<Slot*> batch;
     uint32_t batch_max = 1;
@@ -169,7 +182,7 @@ struct Gpu {
 
     // deferred destruction
     std::mutex dmu;
-    std::vector<std::function<void()>> pending_destroy;   // from any thread, assigned a serial by the render thread
+    std::vector<Deferred> pending_destroy;                // from any thread; off-thread callers capture g->reserved so queued submissions stay safe
     std::deque<Deferred> deferred;                        // render thread
 
     PresentPass present;
@@ -185,9 +198,10 @@ void flush_batch();   // [nvn] submit_batch, below
 void note_begin_cb(); // resets per-command-buffer barrier counter for the dispatch ring
 // submit_batch = frame: a thread waits for a serial of the batch (render thread; the batch only changes there).
 bool batch_flush_wanted() {
-    if (g->batch.empty()) return false;
     const uint64_t want = g->flush_want_serial.load();
-    return want > g->flushed && g->batch.back()->serial >= want;
+    if (!g->batch.empty()) return want > g->flushed && g->batch.back()->serial >= want;
+    return g->unsignalled_batched_serial != 0 && want > g->flushed &&
+           std::chrono::steady_clock::now() >= g->unsignalled_retry_at;
 }
 std::mutex g_install_mu;
 std::atomic<uint64_t> g_copy_inflight{0};
@@ -207,23 +221,44 @@ uint64_t read_completed() {
 }
 
 void drain_pending_destroy() {
-    std::vector<std::function<void()>> pend;
+    std::vector<Deferred> pend;
     {
         std::lock_guard<std::mutex> lk(g->dmu);
         pend.swap(g->pending_destroy);
     }
-    const uint64_t s = g->recording ? g->recording : g->submitted;
-    for (auto& fn : pend) g->deferred.push_back({s, std::move(fn)});
+    const uint64_t cur = g->recording ? g->recording : g->submitted;
+    for (auto& d : pend) {
+        const uint64_t s = std::max(cur, d.serial);
+        g->deferred.push_back({s, std::move(d.fn)});
+    }
 }
 
 void retire() {
-    drain_pending_destroy();
-    const uint64_t done = read_completed();
-    while (!g->deferred.empty() && g->deferred.front().serial <= done) {
-        auto fn = std::move(g->deferred.front().fn);
-        g->deferred.pop_front();
-        g_gauge_deferred.sub(1);
-        fn();
+    for (;;) {
+        drain_pending_destroy();
+        const uint64_t done = read_completed();
+        std::vector<std::function<void()>> ready;
+        ready.reserve(g->deferred.size());
+        // Fast path: entries are usually in monotonic serial order at the front.
+        while (!g->deferred.empty() && g->deferred.front().serial <= done) {
+            ready.push_back(std::move(g->deferred.front().fn));
+            g->deferred.pop_front();
+        }
+        // Off-thread defer_destroy callers can place a higher reserved serial ahead of a lower one; scan the rest so an uncompleted
+        // later entry cannot pin an already-completed earlier resource (such as a finalized PoolGpu) past gpu::finish().
+        if (!g->deferred.empty()) {
+            for (auto it = g->deferred.begin(); it != g->deferred.end();) {
+                if (it->serial <= done) {
+                    ready.push_back(std::move(it->fn));
+                    it = g->deferred.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (ready.empty()) break;
+        g_gauge_deferred.sub(static_cast<int64_t>(ready.size()));
+        for (auto& fn : ready) fn();
     }
 }
 
@@ -281,15 +316,23 @@ void render_loop() {
         std::function<void()> job;
         {
             std::unique_lock<std::mutex> lk(g->qmu);
-            if (!g->batch.empty() && (batch_flush_wanted() || (!g->frame_batch && !g->stop && g->queue.empty()))) {
+            const bool retry_unsignalled = g->unsignalled_batched_serial != 0 && !g->stop &&
+                                           std::chrono::steady_clock::now() >= g->unsignalled_retry_at;
+            if ((!g->batch.empty() && (batch_flush_wanted() || (!g->frame_batch && !g->stop && g->queue.empty()))) ||
+                retry_unsignalled) {
                 lk.unlock();
-                flush_batch();      // nothing more to record for now (or a thread waits for it): the GPU gets what there is
+                flush_batch();      // nothing more to record for now (or a thread waits for it, or retrying unsignalled copy-back)
                 lk.lock();
             }
             if (!g->stop && g->queue.empty()) {
                 nxrt::HitchTimer ht(nxrt::kHpRenderIdle);      // the hitch line: the render thread waited for the game
-                g->qcv.wait(lk, [] { return g->stop || !g->queue.empty() || batch_flush_wanted(); });
-                if (g->queue.empty() && !g->stop) continue;    // woken to flush
+                if (g->unsignalled_batched_serial) {
+                    g->qcv.wait_until(lk, g->unsignalled_retry_at,
+                                      [] { return g->stop || !g->queue.empty() || batch_flush_wanted(); });
+                } else {
+                    g->qcv.wait(lk, [] { return g->stop || !g->queue.empty() || batch_flush_wanted(); });
+                }
+                if (g->queue.empty() && !g->stop) continue;    // woken to flush or retry copy-back
             }
             if (g->queue.empty()) {   // stop requested and drained
                 lk.unlock();
@@ -346,15 +389,89 @@ VkDescriptorPool new_dpool() {
     return p;
 }
 
+// Records a trailing command buffer on `s` to flush any batch-deferred unguarded compute shadows
+// right before `g->batch` is handed to Vulkan. Returns VK_NULL_HANDLE when nothing is deferred
+// (or on OOM allocation failure, in which case *oom_fallback is set true so the caller can flush via submit_once).
+VkCommandBuffer record_batch_out_flush(Slot& s, bool* oom_fallback = nullptr) {
+    if (oom_fallback) *oom_fallback = false;
+    if (!out_has_batched()) return VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (!s.split_free.empty()) {
+        cb = s.split_free.back();
+        s.split_free.pop_back();
+    } else {
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = s.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(g->dev->device(), &ai, &cb) != VK_SUCCESS) {
+            if (oom_fallback) *oom_fallback = true;
+            return VK_NULL_HANDLE;
+        }
+        vk_gauge_command_buffers().add(1);
+    }
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
+        s.split_used.push_back(cb);
+        if (oom_fallback) *oom_fallback = true;
+        return VK_NULL_HANDLE;
+    }
+    uint64_t bytes = 0;
+    const bool any = out_record_batched(cb, &bytes);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
+        s.split_used.push_back(cb);
+        if (oom_fallback) *oom_fallback = any;
+        return VK_NULL_HANDLE;
+    }
+    s.split_used.push_back(cb);
+    if (!any) return VK_NULL_HANDLE;
+    out_commit_batched(bytes);
+    return cb;
+}
+
 // Hands the recorded submissions of the batch to the GPU in one vkQueueSubmit2, in recording order, signalling the timeline with the last
 // serial (the earlier ones of the batch complete with it). Every kernel submission costs a pass over all memory the device holds: on Linux
 // (Proton, RADV) the multi-gigabyte host-memory pool imports are user pages the kernel looks up again on each one, about 2 ms a
 // submission on a Legion Go S, so 11 submissions a frame took 20 of its 25 ms. Render thread.
 void flush_batch() {
-    if (g->batch.empty()) return;
-    std::vector<VkCommandBufferSubmitInfo> cbi(g->batch.size(), VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-    for (size_t i = 0; i < g->batch.size(); i++) cbi[i].commandBuffer = g->batch[i]->cb;
+    if (g->batch.empty()) {
+        if (g->unsignalled_batched_serial) {
+            const uint64_t pending_serial = g->unsignalled_batched_serial;
+            uint64_t bytes = 0;
+            const bool ok = !out_has_batched() ||
+                            g->dev->submit_once([&](VkCommandBuffer ocb) { out_record_batched(ocb, &bytes); });
+            if (ok) {
+                out_commit_batched(bytes);
+                VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                ssi.semaphore = g->timeline;
+                ssi.value = pending_serial;
+                vkSignalSemaphore(g->dev->device(), &ssi);
+                g->unsignalled_batched_serial = 0;
+                g->flushed = std::max(g->flushed, pending_serial);
+                g->flushed_pub.store(g->flushed);
+            } else {
+                g->unsignalled_retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+            }
+        }
+        return;
+    }
     const uint64_t serial = g->batch.back()->serial;
+    bool oom_flush = false;
+    VkCommandBuffer fcb = record_batch_out_flush(*g->batch.back(), &oom_flush);
+    const bool need_fallback = oom_flush && out_has_batched();
+    std::vector<VkCommandBufferSubmitInfo> cbi;
+    cbi.reserve(g->batch.size() + (fcb ? 1 : 0));
+    for (Slot* s : g->batch) {
+        VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        info.commandBuffer = s->cb;
+        cbi.push_back(info);
+    }
+    if (fcb) {
+        VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        info.commandBuffer = fcb;
+        cbi.push_back(info);
+    }
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     sig.semaphore = g->timeline;
     sig.value = serial;
@@ -362,8 +479,12 @@ void flush_batch() {
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
     si.pCommandBufferInfos = cbi.data();
-    si.signalSemaphoreInfoCount = 1;
-    si.pSignalSemaphoreInfos = &sig;
+    // When recording the trailing flush CB failed, withhold the timeline signal until the submit_once copy-back completes
+    // so no CPU thread waiting on `serial` can observe or reuse host pool memory before batched shadow writes land.
+    if (!need_fallback) {
+        si.signalSemaphoreInfoCount = 1;
+        si.pSignalSemaphoreInfos = &sig;
+    }
     VkResult r;
     {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
@@ -372,6 +493,8 @@ void flush_batch() {
         nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
         r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
     }
+    g->batch.clear();
+    g->ctr.submits.fetch_add(1);
     if (r != VK_SUCCESS) {
         diag_vk_note(static_cast<int>(r), "vkQueueSubmit2 (nvn batch)", __FILE__, __LINE__);
         NXLOG_E(kTag, "vkQueueSubmit2 failed (%d): the device is lost or out of memory", static_cast<int>(r));
@@ -380,11 +503,33 @@ void flush_batch() {
         ssi.semaphore = g->timeline;
         ssi.value = serial;
         vkSignalSemaphore(g->dev->device(), &ssi);
+        g->unsignalled_batched_serial = 0;
+        g->flushed = serial;
+        g->flushed_pub.store(serial);
+        return;
     }
+    if (need_fallback) {
+        uint64_t bytes = 0;
+        if (g->dev->submit_once([&](VkCommandBuffer ocb) { out_record_batched(ocb, &bytes); })) {
+            out_commit_batched(bytes);
+            VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+            ssi.semaphore = g->timeline;
+            ssi.value = serial;
+            vkSignalSemaphore(g->dev->device(), &ssi);
+            g->unsignalled_batched_serial = 0;
+            g->flushed = serial;
+            g->flushed_pub.store(serial);
+        } else {
+            g->unsignalled_batched_serial = std::max(g->unsignalled_batched_serial, serial);
+            g->unsignalled_retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+            NXLOG_E(kTag, "batched compute shadow copy-back fallback failed for serial %llu: leaving serial unsignalled",
+                    static_cast<unsigned long long>(serial));
+        }
+        return;
+    }
+    g->unsignalled_batched_serial = 0;
     g->flushed = serial;
     g->flushed_pub.store(serial);
-    g->batch.clear();
-    g->ctr.submits.fetch_add(1);
 }
 
 std::atomic<uint64_t> g_splits{0};
@@ -438,6 +583,7 @@ bool split_submission(Frame& f) {
     note_begin_cb();
     s.cb = next;
     f.cb = next;
+    ++f.split_seq;
     g->ctr.submits.fetch_add(1);
     g_splits.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -451,7 +597,8 @@ namespace {
 // the render thread flushes it as soon as it is in the batch instead of with the next present (which that thread may be the one to queue).
 // renotify: wake the render thread even when the serial was asked for already (wait_serial's backstop).
 void want_flush(uint64_t serial, bool renotify = false) {
-    if (!g->frame_batch || serial <= g->flushed_pub.load()) return;
+    if (serial <= g->flushed_pub.load()) return;
+    if (!g->frame_batch && !out_has_batched()) return;
     uint64_t cur = g->flush_want_serial.load();
     do {
         if (cur >= serial) {
@@ -472,7 +619,13 @@ void wait_serial_blocking(uint64_t serial) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &g->timeline;
     wi.pValues = &serial;
-    VkResult r = vkWaitSemaphores(g->dev->device(), &wi, UINT64_MAX);
+    VkResult r = VK_SUCCESS;
+    for (;;) {
+        const bool retry_pending = on_render_thread() && g->unsignalled_batched_serial != 0 && serial > g->flushed;
+        r = vkWaitSemaphores(g->dev->device(), &wi, retry_pending ? 10'000'000ull : UINT64_MAX);
+        if (r != VK_TIMEOUT || !retry_pending) break;
+        flush_batch();
+    }
     if (r != VK_SUCCESS) {
         diag_vk_note(static_cast<int>(r), "vkWaitSemaphores (nvn blocking)", __FILE__, __LINE__);
         NXLOG_E(kTag, "vkWaitSemaphores failed (%d)", static_cast<int>(r));
@@ -630,23 +783,12 @@ UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
 // The ring's allocation of `size` bytes for submission `serial` (aligned to 256: copies, uniform and storage offsets), or an empty one.
 UploadAlloc ring_alloc(VkDeviceSize size, uint64_t serial) {
     StagingRing& r = g->ring;
-    if (!r.tried) {
-        r.tried = true;
-        const int64_t mb = config_get_int("nvn", "staging_ring_mb", 256);
-        if (mb > 0) {
-            const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-            const VkDeviceSize bytes = static_cast<VkDeviceSize>(std::min<int64_t>(mb, 4096)) << 20;
-            if (g->dev->create_buffer(bytes, usage, gfx::MemoryUse::Staging, &r.buf, "nvn staging ring") == VK_SUCCESS && r.buf.mapped) {
-                std::memset(r.buf.mapped, 0, static_cast<size_t>(bytes));   // the pages are touched now, not by the first big upload
-                r.size = bytes;
-                NXLOG_I(kTag, "staging ring: %llu MB of host memory for texture uploads ([nvn] staging_ring_mb)", static_cast<unsigned long long>(bytes >> 20));
-            } else {
-                if (r.buf.buffer) g->dev->destroy_buffer(r.buf);
-                r.buf = gfx::Buffer{};
-                NXLOG_W(kTag, "staging ring: no buffer of %lld MB: every upload gets its own staging buffer", static_cast<long long>(mb));
-            }
-        }
+    if (!r.adopted) {
+        if (!r.init_done.load(std::memory_order_acquire)) return {};   // still warming in background: temporary fallback for early boot uploads
+        r.adopted = true;
+        r.buf = r.init_buf;
+        r.size = r.init_size;
+        r.init_buf = gfx::Buffer{};
     }
     if (!r.size || size > r.size / 2) return {};
     if (size == 0) size = 16;
@@ -686,6 +828,10 @@ UploadAlloc ring_alloc(VkDeviceSize size, uint64_t serial) {
     }
     return {};
 }
+
+// Host memory the staging ring holds (0 before the first upload or without a ring): the RAM census (nvn_gpu_texture.cpp).
+uint64_t staging_ring_size() { return g ? g->ring.size_pub.load(std::memory_order_relaxed) : 0; }
+uint64_t staging_fallback_bytes() { return g_ring_fallback_bytes.load(std::memory_order_relaxed); }
 
 UploadAlloc Frame::staging(VkDeviceSize size) {
     Slot& s = *static_cast<Slot*>(slot);
@@ -772,8 +918,11 @@ void defer_destroy(std::function<void()> fn) {
         fn();
         return;
     }
+    // Off-thread callers (~MemoryPool, ~Texture, GPL workers) may run while submissions referencing the resource are still queued ahead of
+    // g->submitted; capture g->reserved so retire() waits until every already-queued submission has completed on the GPU.
+    const uint64_t min_serial = on_render_thread() ? 0 : g->reserved.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(g->dmu);
-    g->pending_destroy.push_back(std::move(fn));
+    g->pending_destroy.push_back({min_serial, std::move(fn)});
     g_gauge_deferred.add(1);
 }
 
@@ -890,7 +1039,7 @@ std::string gpu_breadcrumb_report() {
 }
 }  // namespace
 
-void gpass_stamp(Frame& f, const char* label, uint32_t arg, bool in_pass) {
+void gpass_stamp(Frame& f, const char* label, uint32_t arg, bool in_pass, const char* detail) {
     if (!g || !f.slot) return;
     Slot& s = *static_cast<Slot*>(f.slot);
     if (g->gpool && s.gp_n < kGpMax) {
@@ -898,7 +1047,7 @@ void gpass_stamp(Frame& f, const char* label, uint32_t arg, bool in_pass) {
         s.gp_labels.emplace_back(label, arg);
         s.gp_n++;
     }
-    if (g->crumbs.buffer && !in_pass && f.serial && s.crumb_serial == f.serial) crumb_stamp(f, s, label, arg);
+    if (g->crumbs.buffer && !in_pass && f.serial && s.crumb_serial == f.serial) crumb_stamp(f, s, detail ? detail : label, arg);
 }
 
 namespace {
@@ -1007,6 +1156,19 @@ void memory_barrier(VkCommandBuffer cb) {
     b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+void scoped_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+                    VkAccessFlags2 dst_access) {
+    VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = src_stage;
+    b.srcAccessMask = src_access;
+    b.dstStageMask = dst_stage;
+    b.dstAccessMask = dst_access;
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     di.memoryBarrierCount = 1;
     di.pMemoryBarriers = &b;
@@ -1146,13 +1308,25 @@ bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::S
         submit_recorded();
         return false;
     }
+    bool oom_flush = false;
+    VkCommandBuffer fcb = record_batch_out_flush(*g->batch.back(), &oom_flush);
+    if (oom_flush && out_has_batched()) {
+        submit_recorded();
+        return false;
+    }
     cmds->clear();
     for (Slot* s : g->batch) cmds->push_back(s->cb);
+    if (fcb) cmds->push_back(fcb);
     p->cmds = cmds->data();
     p->count = static_cast<uint32_t>(cmds->size());
     p->timeline = g->timeline;
     p->value = g->batch.back()->serial;
     return true;
+}
+
+bool batch_defer_ok(const Frame& f) {
+    return g && g->frame_batch && f.split_ok && !pool_copy_pending() &&
+           (g->batch.size() + 1 < g->batch_max) && !batch_flush_wanted();
 }
 
 void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
@@ -1162,6 +1336,7 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
         ssi.value = p.value;
         vkSignalSemaphore(g->dev->device(), &ssi);
     }
+    g->unsignalled_batched_serial = 0;
     g->flushed = p.value;
     g->flushed_pub.store(p.value);
     g->batch.clear();
@@ -1239,6 +1414,7 @@ uint64_t last_serial() { return g ? g->reserved.load() : g_idle_serial.load(); }
 
 void finish() {
     if (!g) return;
+    nxrt::HitchTimer ht(nxrt::kHpGameSyncWait);
     run_on_render_thread([] {
         wait_serial_blocking(g->submitted);
         retire();
@@ -1431,14 +1607,14 @@ void present(Window* window, int index) {
 
 // The game's last frame once more, queued like a present (the overlay is drawn on top as on every frame). Only when the game has not
 // presented for 50 ms and nothing is queued, so it never competes with the game's own frames.
-void present_again() {
-    if (!g) return;
+bool present_again() {
+    if (!g) return false;
     Ref<Window> keep;
     int index = -1;
     {
         std::lock_guard<std::mutex> lk(g->pmu);
-        if (!g->last_window || g->presents_pending > 0) return;
-        if (std::chrono::steady_clock::now() - g->last_present < std::chrono::milliseconds(50)) return;
+        if (!g->last_window || g->presents_pending > 0) return false;
+        if (std::chrono::steady_clock::now() - g->last_present < std::chrono::milliseconds(50)) return false;
         keep = g->last_window;
         index = g->last_index;
         ++g->presents_pending;
@@ -1456,6 +1632,7 @@ void present_again() {
         g_gauge_render_queue.add(1);
     }
     g->qcv.notify_one();
+    return true;
 }
 
 void destroy_texture_gpu(TexGpu* t) {
@@ -1472,11 +1649,7 @@ void release_texture_gpu(Texture* t) {
         if (g->stop) return;
         g->queue.push_back([keep] {
             Texture* x = keep.get();
-            if (!x->destroyed.load() || !x->gpu) return;   // initialized again meanwhile, or never got an image
-            TexGpu* img = x->gpu;
-            x->gpu = nullptr;
-            pool_texture_remade(x);
-            destroy_texture_gpu(img);
+            if (x->destroyed.load()) tex_release(x);
         });
         g_gauge_render_queue.add(1);
     }
@@ -1528,13 +1701,14 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect = keep_aspect;
-    {   // [nvn] submit_batch: auto = frame under Wine (each kernel submission walks the imported pools again, flush_batch), 1 elsewhere.
+    {   // [nvn] submit_batch: auto = frame under Wine on non-NVIDIA GPUs (RADV/ANV kernel submission walks imported pools), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
         HMODULE nt = GetModuleHandleW(L"ntdll.dll");
         const bool wine = nt && GetProcAddress(nt, "wine_get_version");
-        const std::string how = b == "auto" ? (wine ? "auto, Wine" : "auto, not Wine") : b;
-        if (b == "auto") b = wine ? "frame" : "1";
+        const bool nvidia = dev.properties().vendorID == 0x10de;
+        const std::string how = b == "auto" ? (wine ? (nvidia ? "auto, Wine+NVIDIA" : "auto, Wine") : "auto, not Wine") : b;
+        if (b == "auto") b = (wine && !nvidia) ? "frame" : "1";
         gp->frame_batch = b == "frame";
         gp->batch_max = gp->frame_batch ? kSlots / 2 : static_cast<uint32_t>(std::clamp<int64_t>(std::atoll(b.c_str()), 1, kSlots / 2));
         NXLOG_I(kTag, "submit_batch %s (%s)", gp->frame_batch ? "frame" : std::to_string(gp->batch_max).c_str(), how.c_str());
@@ -1616,8 +1790,41 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     }
     NXLOG_I(kTag, "NVN back end up on %s (%u submission slots, timeline semaphore, host-memory import %s)", dev.properties().deviceName, kSlots,
             dev.features().external_memory_host ? "available" : "NOT available");
+    set_session_note("gpu", dev.properties().deviceName);   // repeated in the periodic "session:" line (nxrt/runtime.h)
     probe_wine_section();   // under Wine, check whether the GPU can import section alias views before heap_create() runs
+    nxrt::mem::set_restrict_hook(&pool_prepare_host_restrict);
+    texup::set_integrated_gpu(dev.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     astc_gpu_start();   // [gfx] astc_gpu: its pipelines and self-test start now, on a thread of their own, so the first texture does not wait for them
+    {
+        const int64_t mb = config_get_int("nvn", "staging_ring_mb", nxrt::mem::limit_by_ram(256, 128, 64));   // [memory] scale_limits
+        if (mb > 0) {
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(std::min<int64_t>(mb, 4096)) << 20;
+            gp->ring.init_th = std::thread([gp, bytes, mb] {
+                log_set_thread_name("nvn-ring-init");
+                const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+                gfx::Buffer b;
+                if (gp->dev->create_buffer(bytes, usage, gfx::MemoryUse::Staging, &b, "nvn staging ring") == VK_SUCCESS && b.mapped) {
+                    // Fault every 4 KiB page in off the render thread without writing 256 MiB across host-visible memory.
+                    volatile uint8_t* p = static_cast<volatile uint8_t*>(b.mapped);
+                    for (VkDeviceSize off = 0; off < bytes; off += 4096) {
+                        if ((off & ((4ull << 20) - 1)) == 0 && gp->ring.init_stop.load(std::memory_order_relaxed)) break;
+                        p[off] = 0;
+                    }
+                    gp->ring.init_buf = b;
+                    gp->ring.init_size = bytes;
+                    gp->ring.size_pub.store(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+                    NXLOG_I(kTag, "staging ring: %llu MB of host memory for texture uploads ([nvn] staging_ring_mb), mapped at %p", static_cast<unsigned long long>(bytes >> 20), b.mapped);
+                } else {
+                    if (b.buffer) gp->dev->destroy_buffer(b);
+                    NXLOG_W(kTag, "staging ring: no buffer of %lld MB: every upload gets its own staging buffer", static_cast<long long>(mb));
+                }
+                gp->ring.init_done.store(true, std::memory_order_release);
+            });
+        } else {
+            gp->ring.init_done.store(true, std::memory_order_release);
+        }
+    }
     return true;
 }
 
@@ -1653,6 +1860,7 @@ void register_counter_gauges() {
 void tear_down() {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (!g) return;
+    nxrt::mem::set_restrict_hook(nullptr);
     for (const char* n : kCounterGauges) nxrt::gauge_unregister(n);
     Gpu* gp = g;
     run_on_render_thread([&] {
@@ -1677,16 +1885,19 @@ void tear_down() {
         gp->present.shutdown();
         gp->output.shutdown();
     });
+    gp->ring.init_stop.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> ql(gp->qmu);
         gp->stop = true;
     }
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
+    if (gp->ring.init_th.joinable()) gp->ring.init_th.join();
     cmdq::shutdown();
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
     if (gp->ring.buf.buffer) d.destroy_buffer(gp->ring.buf);
+    if (gp->ring.init_buf.buffer) d.destroy_buffer(gp->ring.init_buf);
     for (Slot& s : gp->slots) {
         for (auto& b : s.extra) d.destroy_buffer(b);
         vk_gauge_descriptor_sets().sub(static_cast<int64_t>(s.sets_live));
@@ -1726,14 +1937,15 @@ bool install_backend(const BackendDesc& desc) {
     if (desc.register_entry_points) {
         install();
         register_all_impls();
+        boot_mark("NVN back end");
         NXLOG_I("nvn", "NVN back end installed: %zu of %zu entry points implemented", implemented_count(), entry_count());
     }
     return true;
 }
 
 void shutdown_backend() { be::gpu::tear_down(); }
-void present_last_frame_again() {
-    if (be::gpu::active()) be::gpu::present_again();
+bool present_last_frame_again() {
+    return be::gpu::active() && be::gpu::present_again();
 }
 
 bool prepare_shaders(const ShaderPrepareOptions& o, ShaderPrepareResult* r) {

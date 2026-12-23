@@ -6,6 +6,10 @@
 // The dispatch and scratch-chunk scheme follows astral-chain-pc-recomp's runtime/vk_astc.c (MIT, Copyright (c) 2026 Valiantsin Dzerakh;
 // THIRD_PARTY_NOTICES.md).
 #include "nvn_astc_gpu.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -24,8 +28,10 @@
 #include <thread>
 
 #include "nxrt/config.h"
+#include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
+#include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "astc2bc7.h"
 #include "nvn_gpu_internal.h"
@@ -45,12 +51,34 @@ constexpr uint32_t kTimeSlots = 64;
 // M texel). Measured on an RTX 4070 Super (about 1 ms per M texel): the hub's load frame took 2.6 s transcoding its 2,200 textures and
 // 5.5 s reading the same textures back from the cache (1 byte a texel from disk and through staging, against a quarter of that as ASTC).
 constexpr double kCacheRate = 400e3;
+// Timed passes before the measured rate is trusted. The first passes of a session can time far slower than the GPU is: on a
+// 3090 Ti, the six passes of the first load (DLSS's first evaluation, 600 pipelines and 70 MB of uploads in the same frames) timed at best
+// 10.6 ms per M texel, against 0.6 to 0.8 once loaded. The hand-off itself waits for a full window of 32 (AstcRateWindow).
+constexpr int kHandoffSamples = 16;
+// How long the window of the last passes has to stay slow before the hand-off (AstcRateWindow::slow_for), and what one present may
+// record while fewer than kHandoffSamples passes are timed: the rate is the built-in guess then (6.7 ms per M texel), and a GPU six
+// times slower than the guess is only found out by the first passes. 8 M texels are 0.35 s on a GTX 970 and 8 ms on a 3090 Ti.
+constexpr uint64_t kHandoffHoldNs = 5ull * 1000000000ull;
+constexpr uint64_t kUnmeasuredTexels = 8ull << 20;
 constexpr double kStandinMs = 1.5;                   // what a quick CPU stand-in costs the render thread (preset 0 on the small levels: 1.4 ms measured)
 
 struct DecodePush { uint32_t in_base, out_base, width, height, bw, bh, bx, bslice, srgb; };
 struct EncodePush { uint32_t in_base, out_base, width, height, bx, bslice; };
 
-enum class Kind { Rgba, Bc7, Bc1 };
+using Kind = AstcKind;
+
+static_assert(astc_kind_bit(AstcKind::Rgba) == kGpuAstcRgba && astc_kind_bit(AstcKind::Bc7) == kGpuAstcBc7 &&
+                  astc_kind_bit(AstcKind::Bc1) == kGpuAstcBc1 && kAstcKindAll == kGpuAstcAll,
+              "AstcKind bits must match kGpuAstc* in nvn_texdata.h");
+
+const char* kind_name(Kind k) {
+    switch (k) {
+        case Kind::Bc7: return "BC7";
+        case Kind::Bc1: return "BC1";
+        case Kind::Rgba: return "RGBA8";
+        default: return "?";
+    }
+}
 
 // One level of a texture, or some of its layers when the level is larger than a chunk.
 struct Region {
@@ -85,13 +113,16 @@ VkDeviceSize region_bc(const Region& r, Kind k) { return k == Kind::Rgba ? 0 : d
 struct Work {
     Ref<Texture> t;
     uint32_t gen = 0;                 // Texture::prep_gen the blocks were read at
-    const void* image = nullptr;      // tex_gpu_identity at the time
+    uint64_t image = 0;               // tex_gpu_identity at the time
     PreparedTexture prep;             // the gpu_astc result (its data is empty when a job staged it)
     gfx::Buffer staged;               // the job's upload buffer with the blocks, or null
     Job j;                            // kind, footprint and every region (Region::src: offsets in the blocks)
     size_t next = 0;                  // the first region not recorded yet
     uint64_t texels = 0;
     bool store = false;               // the encoded blocks go to the cache ...
+    uint32_t store_drop = 0;          // 0: full chain (gpu_cache_file); 1: top mip omitted (gpu_drop1_cache_file)
+    uint64_t store_key = 0;
+    std::string store_file;
     gfx::Buffer rb;                   // ... through this buffer, filled pass by pass
     VkDeviceSize rb_off = 0;
     uint32_t queued_present = 0;      // the present it was queued in (its stand-in is first shown at the end of that one)
@@ -117,7 +148,17 @@ struct State {
     double ts_period_ns = 1.0;
     int cache = 2;                    // [gfx] astc_gpu_cache: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
     int read = 2;                     // [gfx] astc_gpu_cache_read: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
-    std::atomic<int> speed{0};        // 0 not measured yet, 1 faster than kCacheRate, 2 slower (rate_now after 6 samples; read by any thread)
+    bool integrated = false;          // integrated GPUs start in the slow/cached class (speed = 2) until BC7 itself proves fast
+    std::atomic<int> speed{0};        // 0 not measured yet, 1 faster than kCacheRate, 2 slower (median after 6 samples; read by any thread)
+    std::atomic<uint8_t> probe_kinds{0};   // bitmask of AstcKind holding speed at 2 (AstcRateTracker::cached_kind_mask; read by any thread)
+    AstcCacheProbe probe;             // periodic re-probe schedule while speed == 2 and auto cache-read is active
+    // [gfx] astc_gpu_handoff_ms (auto only): a format whose last passes stay slower than this many ms per M texel (AstcRateWindow)
+    // is handed back to the CPU path for the rest of the session while faster formats stay on the GPU (#315).
+    bool is_auto = false;
+    double handoff_ms = 25.0;
+    std::atomic<uint8_t> handoff_mask{0};   // bitmask of AstcKind handed back to the CPU path
+    // [gfx] astc_gpu_cap_ms: estimated GPU time of transcodes in one present at most, the cheap ones included (0: no cap).
+    double cap_ms = 250.0;
     bool upgrade = false;
     double budget_ms = 8.0;
     // ---- render thread ----
@@ -132,13 +173,13 @@ struct State {
     uint32_t pump_at = ~0u;           // present count of the last pump
     uint32_t budget_at = ~0u;         // present count `spent_ms` belongs to
     double spent_ms = 0.0;            // estimated GPU time of the passes recorded for that present
+    uint64_t spent_texels = 0;        // and their texels
+    uint64_t max_present_texels = 0;  // the most one present recorded (statistics)
+    double max_present_ms = 0.0;      // and its estimate
     uint64_t present_ns = 0;          // when that present was first seen
     double frame_ms = 1000.0 / 30.0;  // present interval, smoothed
-    double rate = 150e3;              // texels per millisecond of GPU time (decode and encode), measured
-    uint32_t rate_samples = 0;        // passes that went into it
-    double peak = 0.0;                // the fastest pass rate seen: what the GPU can do (the game's own work on the GPU only makes passes look slower,
-                                      // and the smoothed rate fell below kCacheRate during a hub load on an RTX 4070 Super), for the cache choices
     double slow = 1.0;                // [nvn] astc_gpu_slow (test aid): the budget, the bands and the cache choice see a GPU this many times slower
+    AstcRateTracker rates;            // per-format measured rates and windows (raw rates, before `slow`)
     // ---- statistics (render thread; the counters any thread) ----
     uint64_t n_tex = 0, n_texels = 0, n_deferred = 0, n_stale = 0, n_timed = 0, timed_texels = 0, n_failed = 0;
     double gpu_ms = 0.0, max_ms = 0.0, max_wait_ms = 0.0, sum_wait_ms = 0.0;   // waits: how long a queued texture's stand-in was on screen
@@ -285,14 +326,16 @@ void record(VkCommandBuffer cb, const Scratch& sc, VkDescriptorSet dec, VkDescri
             vkCmdPushConstants(cb, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
             const uint32_t bpw = j.bw * j.bh <= 64 ? 64 / (j.bw * j.bh) : 1;   // blocks per workgroup, as astc_decode.comp main
             vkCmdDispatch(cb, (bx + bpw - 1) / bpw, by, r.slices);
-            VkBufferImageCopy cp = {};
-            cp.bufferOffset = co.texels + ob;
-            cp.bufferRowLength = r.w;
-            cp.bufferImageHeight = r.h;
-            cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer0, r.slices};
-            cp.imageOffset = {0, static_cast<int32_t>(r.y0), 0};
-            cp.imageExtent = {r.w, r.h, 1};
-            co.copies.push_back(cp);
+            if (j.kind == Kind::Rgba) {
+                VkBufferImageCopy cp = {};
+                cp.bufferOffset = co.texels + ob;
+                cp.bufferRowLength = r.w;
+                cp.bufferImageHeight = r.h;
+                cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer0, r.slices};
+                cp.imageOffset = {0, static_cast<int32_t>(r.y0), 0};
+                cp.imageExtent = {r.w, r.h, 1};
+                co.copies.push_back(cp);
+            }
             ib += region_in(r, j.bw, j.bh);
             ob += region_out(r);
         }
@@ -309,10 +352,20 @@ void record(VkCommandBuffer cb, const Scratch& sc, VkDescriptorSet dec, VkDescri
                 const EncodePush pc = {static_cast<uint32_t>(to / 4), static_cast<uint32_t>(bo / bb), r.w, r.h, bx4, bx4 * by4};
                 vkCmdPushConstants(cb, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
                 vkCmdDispatch(cb, (bx4 + 7) / 8, (by4 + 7) / 8, r.slices);
-                VkBufferImageCopy& cp = co.copies[i - c.i0];
-                cp.bufferOffset = co.blocks + bo;
-                cp.bufferRowLength = bx4 * 4;
-                cp.bufferImageHeight = by4 * 4;
+                // A partial compressed mip needs one region per layer to retain the last block column.
+                const bool split = r.slices > 1 && (r.w % 4 || r.h % 4);
+                const uint32_t copies = split ? r.slices : 1;
+                const uint64_t layer_bytes = static_cast<uint64_t>(bx4) * by4 * bb;
+                for (uint32_t layer = 0; layer < copies; ++layer) {
+                    VkBufferImageCopy cp = {};
+                    cp.bufferOffset = co.blocks + bo + static_cast<uint64_t>(layer) * layer_bytes;
+                    cp.bufferRowLength = bx4 * 4;
+                    cp.bufferImageHeight = by4 * 4;
+                    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer0 + layer, split ? 1u : r.slices};
+                    cp.imageOffset = {0, static_cast<int32_t>(r.y0), 0};
+                    cp.imageExtent = {r.w, r.h, 1};
+                    co.copies.push_back(cp);
+                }
                 to += region_out(r);
                 bo += region_bc(r, j.kind);
             }
@@ -817,13 +870,20 @@ void init_locked() {
         s.st.store(2);
         return;
     }
-    // auto leaves integrated GPUs on the CPU path: on an AMD Radeon iGPU a new area's transcodes (with [gfx] astc_bc = bc1, its default
-    // there) held frames for 1 to 2 s each, up to Windows' 2 s GPU timeout, and one run ended in VK_ERROR_DEVICE_LOST. [gfx] astc_gpu = on
-    // still uses the GPU there.
-    if (m == "auto" && device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
-        NXLOG_I(kTag, "ASTC textures are transcoded on the CPU on this integrated GPU ([gfx] astc_gpu = auto; on uses the GPU)");
-        s.st.store(2);
-        return;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+    const bool integrated = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    // auto leaves integrated GPUs on the CPU path on Windows: on a Windows AMD Radeon iGPU a new area's transcodes (with [gfx] astc_bc = bc1,
+    // its default there) held frames for 1 to 2 s each, up to Windows' 2 s TDR timeout, and one run ended in VK_ERROR_DEVICE_LOST. Under
+    // Wine/Linux on AMD RADV (Steam Deck, ROG Ally Linux) there is no 2 s WDDM TDR and self-test + Dagsion runs pass cleanly
+    // (with astc_gpu_handoff_ms and astc_gpu_cap_ms still guarding slower iGPUs). [gfx] astc_gpu = on still uses the GPU everywhere.
+    if (m == "auto" && integrated) {
+        const bool amd = device().properties().vendorID == 0x1002;
+        if (!(wine && amd)) {
+            NXLOG_I(kTag, "ASTC textures are transcoded on the CPU on this integrated GPU ([gfx] astc_gpu = auto; on uses the GPU)");
+            s.st.store(2);
+            return;
+        }
     }
     {
         std::string c = nxrt::config_get_str("gfx", "astc_gpu_cache", "auto");
@@ -845,9 +905,16 @@ void init_locked() {
             s.read = 2;
         }
     }
+    s.integrated = integrated;
+    s.speed.store(s.integrated ? 2 : 0, std::memory_order_relaxed);
     s.upgrade = nxrt::config_get_bool("gfx", "astc_gpu_upgrade", false);
     s.budget_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_ms", 8.0), 0.5, 1000.0);
     s.slow = std::clamp(nxrt::config_get_double("nvn", "astc_gpu_slow", 1.0), 1.0, 1000.0);
+    s.is_auto = m == "auto";
+    s.handoff_mask.store(0, std::memory_order_relaxed);
+    const double default_handoff = astc_gpu_default_handoff_ms(s.integrated, wine);
+    s.handoff_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_handoff_ms", default_handoff), 0.0, 1000.0);
+    s.cap_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_cap_ms", 250.0), 0.0, 10000.0);
     const auto t0 = std::chrono::steady_clock::now();
     std::string why;
     bool ok = create_objects(why);
@@ -862,13 +929,24 @@ void init_locked() {
     NXLOG_I(kTag, "ASTC textures are decoded and encoded on the GPU ([gfx] astc_gpu = %s): pipelines built in %.0f ms, self-test passed after %.0f ms; up to %.1f ms of GPU time per present, "
                   "results %s, CPU re-encode %s",
             m.c_str(), build_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), s.budget_ms,
-            s.cache == 1 ? "stored in [nvn] bc7_cache" : s.cache == 2 ? "stored in [nvn] bc7_cache only if this GPU turns out slow" : "not cached",
+            s.cache == 1 ? "stored in [nvn] bc7_cache"
+                         : s.cache == 2 ? (s.integrated ? "stored in [nvn] bc7_cache (integrated GPU, unless fast)" : "stored in [nvn] bc7_cache only if this GPU turns out slow")
+                                        : "not cached",
             s.upgrade ? "on ([gfx] astc_gpu_upgrade)" : "off");
     NXLOG_I(kTag, "BC7/BC1 entries of [nvn] bc7_cache are %s ([gfx] astc_gpu_cache_read = %s)",
-            s.read == 1 ? "read" : s.read == 0 ? "not read: the GPU transcodes again" : (s.cache == 1 || s.upgrade) ? "read" : "not read while this GPU is fast",
+            s.read == 1 ? "read" : s.read == 0 ? "not read: the GPU transcodes again" : (s.cache == 1 || s.upgrade || s.integrated) ? "read" : "not read while this GPU is fast",
             s.read == 1 ? "on" : s.read == 0 ? "off" : "auto");
+    if (s.is_auto && s.handoff_ms > 0.0)
+        NXLOG_I(kTag, "slow GPUs: a format goes back to the CPU when the fastest quarter of its last %u passes stays slower than %.1f ms per M texel "
+                      "for %.0f s and a window more ([gfx] astc_gpu_handoff_ms); at most %.0f ms of estimated GPU time per present ([gfx] astc_gpu_cap_ms, 0: no cap)",
+                AstcRateWindow::kSize, s.handoff_ms, static_cast<double>(kHandoffHoldNs) * 1e-9, s.cap_ms);
+    else
+        NXLOG_I(kTag, "slow GPUs: kept on the GPU (%s); at most %.0f ms of estimated GPU time per present ([gfx] astc_gpu_cap_ms, 0: no cap)",
+                s.is_auto ? "[gfx] astc_gpu_handoff_ms = 0" : "[gfx] astc_gpu = on", s.cap_ms);
     const std::string probe = nxrt::config_get_str("nvn", "astc_gpu_probe", "");
     if (!probe.empty()) run_probe(probe);
+    s.probe_kinds.store(s.rates.cached_kind_mask(s.slow, kCacheRate, s.integrated), std::memory_order_relaxed);
+    s.probe.reset(ft::now_ns());
     s.st.store(1);
 }
 
@@ -938,14 +1016,25 @@ void log_stats(bool force) {
     s.last_log_ns = now;
     s.logged_tex = s.n_tex;
     const double mt = static_cast<double>(s.timed_texels) / 1e6;
+    std::string win_str;
+    for (Kind k : {Kind::Bc7, Kind::Bc1, Kind::Rgba}) {
+        const AstcRateWindow& w = s.rates.at(k).win;
+        if (!w.n) continue;
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%s%s %u (median %.2f, fastest quarter %.2f)", win_str.empty() ? "" : ", ",
+                      kind_name(k), w.n, w.median() > 0.0 ? 1e6 / w.median() : 0.0, w.quarter_ms());
+        win_str += buf;
+    }
+    if (win_str.empty()) win_str = "none";
     NXLOG_I(kTag, "%llu textures (%.1f M texels) transcoded on the GPU, %.0f ms of render thread time for it (%.3f ms a texture): %.1f ms of GPU time over %llu timed passes (%.1f M texels, "
                   "%.2f ms per M texel, longest pass %.1f ms); %llu textures queued over the budget (their stand-ins on screen for %.0f ms on average, %.0f ms and %u presents at most; %zu "
-                  "waiting, %llu dropped as stale); %llu stored in the cache (%llu not), %llu failed",
+                  "waiting, %llu dropped as stale); %llu stored in the cache (%llu not), %llu failed; most in one present: %.1f M texels "
+                  "(estimated %.0f ms); last passes (ms/M texel): %s",
             static_cast<unsigned long long>(s.n_tex), static_cast<double>(s.n_texels) / 1e6, static_cast<double>(s.cpu_ns) * 1e-6,
             static_cast<double>(s.cpu_ns) * 1e-6 / static_cast<double>(s.n_tex), s.gpu_ms, static_cast<unsigned long long>(s.n_timed), mt, mt > 0 ? s.gpu_ms / mt : 0.0, s.max_ms,
             static_cast<unsigned long long>(s.n_deferred), s.n_waited ? s.sum_wait_ms / static_cast<double>(s.n_waited) : 0.0, s.max_wait_ms, s.max_wait_presents, s.q.size(),
             static_cast<unsigned long long>(s.n_stale), static_cast<unsigned long long>(s.stored.load()), static_cast<unsigned long long>(s.store_failed.load()),
-            static_cast<unsigned long long>(s.n_failed));
+            static_cast<unsigned long long>(s.n_failed), static_cast<double>(s.max_present_texels) / 1e6, s.max_present_ms, win_str.c_str());
 }
 
 struct CpuTimer {
@@ -975,21 +1064,35 @@ void tick_present() {
     s.present_ns = t;
     s.budget_at = now;
     s.spent_ms = 0.0;
+    s.spent_texels = 0;
     s.ticks.emplace_back(now, t);
     if (s.ticks.size() > 4096) s.ticks.pop_front();
 }
 
 double budget_now() {
     State& s = S();
-    return s.budget_ms * s.frame_ms / (1000.0 / 30.0);
+    return astc_gpu_budget_ms(s.budget_ms, s.frame_ms, nxrt::frame_limiter_loading(), nxrt::gfx::video_usage_percent());
 }
 
-double rate_now() { return S().rate / S().slow; }
-double cost_ms(uint64_t texels) { return static_cast<double>(texels) / rate_now(); }
+// The rate the estimates use: the smoothed one for `k`, or the median of its last passes when that is slower (AstcRateTracker).
+double rate_now(Kind k) {
+    const State& s = S();
+    return s.rates.rate_now(k, s.slow);
+}
+double cost_ms(Kind k, uint64_t texels) { return static_cast<double>(texels) / rate_now(k); }
 
-bool affordable(uint64_t texels) {
+// [gfx] astc_gpu_cap_ms: true when this many more texels would take the present past the cap, or past kUnmeasuredTexels while this
+// format's rate is still the built-in guess
+bool over_cap(Kind k, uint64_t texels) {
+    const State& s = S();
+    if (s.cap_ms <= 0.0) return false;
+    if (s.spent_ms + cost_ms(k, texels) > s.cap_ms) return true;
+    return s.rates.at(k).samples < static_cast<uint32_t>(kHandoffSamples) && s.spent_texels > 0 && s.spent_texels + texels > kUnmeasuredTexels;
+}
+
+bool affordable(Kind k, uint64_t texels) {
     State& s = S();
-    return s.spent_ms + cost_ms(texels) <= budget_now();
+    return s.spent_ms + cost_ms(k, texels) <= budget_now() && !over_cap(k, texels);
 }
 
 // ---- one texture --------------------------------------------------------------------------------------------------------------
@@ -1003,12 +1106,10 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
     w.j.bh = prep.src_block_h;
     w.j.srgb = prep.src_srgb;
     if (!kind_ok || w.j.bw < 4 || w.j.bh < 4 || w.j.bw > 12 || w.j.bh > 12 || prep.level.empty() || !prep.layers) return false;
-    const uint32_t drop = tex_level_drop(t), levels = tex_levels(t);
-    if (tex_layers(t) != prep.layers || tex_vk_format(t) != prep.format) return false;
+    const uint32_t drop = tex_level_drop(t), levels = tex_image_levels(t);
+    if (!levels || tex_layers(t) != prep.layers || tex_vk_format(t) != prep.format) return false;
     // a band is about 2 ms of GPU time at the measured rate, and whole rows of both block sizes (ASTC rows of bh texels, BC rows of 4)
-    const uint64_t band_texels = static_cast<uint64_t>(std::clamp(rate_now() * 2.0, 65536.0, 4194304.0));
-    uint32_t step = w.j.bh;
-    while (step % 4) step += w.j.bh;
+    const uint64_t band_texels = static_cast<uint64_t>(std::clamp(rate_now(w.j.kind) * 2.0, static_cast<double>(kAstcMinTimedTexels), 4194304.0));
     w.texels = 0;
     for (uint32_t i = drop; i < prep.level.size() && i - drop < levels; ++i) {
         const PreparedLevel& pl = prep.level[i];
@@ -1029,7 +1130,7 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
                 w.j.rg.push_back(r);
             }
         } else {
-            const uint32_t rows = static_cast<uint32_t>(std::max<uint64_t>(step, band_texels / pl.width / step * step));
+            const uint32_t rows = astc_band_rows(pl.width, w.j.bh, band_texels);
             for (uint32_t l = 0; l < prep.layers; ++l)
                 for (uint32_t y = 0; y < pl.height; y += rows) {
                     Region r;
@@ -1046,9 +1147,23 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
         w.texels += slice_texels * prep.layers;
     }
     if (w.j.rg.empty()) return false;
-    // the cache copy: every level's blocks, read back when the GPU has run them
+    // the cache copy: every encoded level's blocks, read back when the GPU has run them.
+    // Supports full-chain images (drop == 0) and half-detail images (drop == 1, [gfx] texture_detail = half) under a separate key.
     const bool cache = s.cache == 1 || (s.cache == 2 && s.speed.load(std::memory_order_relaxed) == 2);
-    w.store = cache && w.j.kind != Kind::Rgba && !prep.gpu_cache_file.empty() && drop == 0 && levels >= prep.level.size();
+    w.store = false;
+    if (cache && w.j.kind != Kind::Rgba) {
+        if (drop == 0 && levels >= prep.level.size() && !prep.gpu_cache_file.empty()) {
+            w.store = true;
+            w.store_drop = 0;
+            w.store_key = prep.gpu_cache_key;
+            w.store_file = prep.gpu_cache_file;
+        } else if (drop == 1 && drop + levels == prep.level.size() && !prep.gpu_drop1_cache_file.empty()) {
+            w.store = true;
+            w.store_drop = 1;
+            w.store_key = prep.gpu_drop1_cache_key;
+            w.store_file = prep.gpu_drop1_cache_file;
+        }
+    }
     w.t = Ref<Texture>::share(t);
     w.gen = t->prep_gen.load(std::memory_order_acquire);
     w.image = tex_gpu_identity(t);
@@ -1089,12 +1204,12 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     j.srgb = w.j.srgb;
     uint64_t texels = 0, src_bytes = 0;
     size_t end = w.next;
-    const double room = budget_now() - s.spent_ms;
+    const double room = (s.cap_ms > 0.0 ? std::min(budget_now(), s.cap_ms) : budget_now()) - s.spent_ms;
     for (; end < w.j.rg.size(); ++end) {
         const Region& r = w.j.rg[end];
         const uint64_t n = static_cast<uint64_t>(r.w) * r.h * r.slices;
         // within the budget; the first region of a present goes whatever its size (a band is about 2 ms)
-        if (budgeted && cost_ms(texels + n) > room && (end > w.next || s.spent_ms > 0.0)) break;
+        if (budgeted && (cost_ms(j.kind, texels + n) > room || over_cap(j.kind, texels + n)) && (end > w.next || s.spent_ms > 0.0)) break;
         texels += n;
         src_bytes += region_in(r, j.bw, j.bh);
         j.rg.push_back(r);
@@ -1173,7 +1288,12 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     if (slot >= 0) vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, s.qpool, static_cast<uint32_t>(slot) * 2 + 1);
     if (rb && last) barrier(f.cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     w.next = end;
-    s.spent_ms += cost_ms(texels);
+    s.spent_ms += cost_ms(j.kind, texels);
+    s.spent_texels += texels;
+    if (s.spent_texels > s.max_present_texels) {
+        s.max_present_texels = s.spent_texels;
+        s.max_present_ms = s.spent_ms;
+    }
     s.sc_used_at = presents_now();
     s.n_texels += texels;
     if (!copied) {                        // the image went away under it
@@ -1191,15 +1311,16 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
             store_rb = w.rb;
             w.rb = gfx::Buffer{};
             meta.format = w.prep.format;
-            meta.levels = w.prep.levels;
             meta.layers = w.prep.layers;
             meta.block_w = w.prep.block_w;
             meta.block_h = w.prep.block_h;
             meta.block_bytes = w.prep.block_bytes;
             meta.gpu_astc = true;
-            meta.gpu_cache_key = w.prep.gpu_cache_key;
-            meta.gpu_cache_file = w.prep.gpu_cache_file;
-            meta.level = w.prep.level;
+            meta.level_drop = w.store_drop;
+            meta.gpu_cache_key = w.store_key;
+            meta.gpu_cache_file = w.store_file;
+            meta.level.assign(w.prep.level.begin() + w.store_drop, w.prep.level.end());
+            meta.levels = static_cast<uint32_t>(meta.level.size());
         }
         if (w.staged) {
             f.adopt_staging(w.staged);    // freed when this submission has completed
@@ -1208,7 +1329,8 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
     }
     if (slot >= 0 || store_rb) {
         const uint32_t tid = t->id;
-        f.defer([slot, store_rb, texels, tid, meta = std::move(meta)]() mutable {
+        const Kind kind = j.kind;
+        f.defer([slot, store_rb, texels, tid, kind, meta = std::move(meta)]() mutable {
             State& s2 = S();
             if (slot >= 0) {
                 uint64_t r[4] = {};
@@ -1221,13 +1343,37 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
                         s2.gpu_ms += ms;
                         if (ms > s2.max_ms) {
                             s2.max_ms = ms;
-                            if (ms > 4.0) NXLOG_I(kTag, "texture %u: a pass of %.2f M texels took %.2f ms of GPU time (the longest so far)", tid, static_cast<double>(texels) / 1e6, ms);
+                            if (ms > 4.0) NXLOG_I(kTag, "texture %u (%s): a pass of %.2f M texels took %.2f ms of GPU time (the longest so far)", tid, kind_name(kind), static_cast<double>(texels) / 1e6, ms);
                         }
-                        if (texels >= 65536 && ms > 0.0) {   // small ones time the fixed cost, not the rate
-                            s2.rate = 0.8 * s2.rate + 0.2 * (static_cast<double>(texels) / ms);
-                            ++s2.rate_samples;
-                            s2.peak = std::max(s2.peak, static_cast<double>(texels) / ms);
-                            if (s2.rate_samples >= 6) s2.speed.store(s2.peak / s2.slow < kCacheRate ? 2 : 1, std::memory_order_relaxed);
+                        if (texels >= kAstcMinTimedTexels && ms > 0.0) {   // small ones time the fixed cost, not the rate
+                            const uint64_t now_ns = ft::now_ns();
+                            const double pass_rate = static_cast<double>(texels) / ms;
+                            const uint8_t bit = astc_kind_bit(kind);
+                            const uint8_t handed_before = s2.handoff_mask.load(std::memory_order_acquire);
+                            const uint8_t active_before = static_cast<uint8_t>(kAstcKindAll & ~handed_before);
+                            const bool check = s2.is_auto && (handed_before & bit) == 0;
+                            const bool needed = s2.rates.holds_cached(kind, s2.slow, kCacheRate, s2.integrated, active_before);
+                            const bool handoff = s2.rates.record(kind, pass_rate, s2.slow, s2.handoff_ms, now_ns, kHandoffHoldNs, check);
+                            if (handoff) {
+                                const uint8_t prev = s2.handoff_mask.fetch_or(bit, std::memory_order_acq_rel);
+                                if ((prev & bit) == 0) {
+                                    const uint8_t now_handed = static_cast<uint8_t>(prev | bit);
+                                    const AstcRateWindow& w = s2.rates.at(kind).win;
+                                    NXLOG_W(kTag, "this GPU transcodes ASTC (%s) slowly: the fastest quarter of its last %u passes took %.1f ms per M texel and more, the "
+                                                  "median %.1f (the limit is %.1f, [gfx] astc_gpu_handoff_ms), for %.0f s. ASTC (%s) textures are transcoded on the "
+                                                  "CPU from now on%s (on keeps the GPU)",
+                                            kind_name(kind), AstcRateWindow::kSize, w.quarter_ms() * s2.slow, 1e6 / w.median() * s2.slow, s2.handoff_ms,
+                                            static_cast<double>(kHandoffHoldNs) * 1e-9, kind_name(kind),
+                                            now_handed == kAstcKindAll ? ", as with [gfx] astc_gpu = off" : "; other formats stay on the GPU");
+                                }
+                            }
+                            const uint8_t active_after = static_cast<uint8_t>(kAstcKindAll & ~s2.handoff_mask.load(std::memory_order_acquire));
+                            const int new_speed = s2.rates.cache_speed(s2.slow, kCacheRate, s2.integrated, active_after);
+                            const uint8_t new_mask = s2.rates.cached_kind_mask(s2.slow, kCacheRate, s2.integrated, active_after);
+                            s2.probe_kinds.store(new_mask, std::memory_order_relaxed);
+                            s2.speed.store(new_speed, std::memory_order_relaxed);
+                            const bool needed_after = (new_mask & bit) != 0;
+                            s2.probe.note_sample(now_ns, new_speed == 2, needed || needed_after, pass_rate / s2.slow >= kCacheRate);
                         }
                     }
                 }
@@ -1242,13 +1388,17 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
 
 }  // namespace
 
-bool astc_gpu_enabled(bool wait) {
+uint8_t astc_gpu_enabled_mask(bool wait) {
     State& s = S();
     int v = s.st.load(std::memory_order_acquire);
     if (v == 0 && counters_ready()) {
         if (wait) {
             std::lock_guard<std::mutex> lk(s.init_mu);
-            if (s.st.load() == 0 && !s.closed && counters_ready()) init_locked();
+            if (s.st.load() == 0 && !s.closed && counters_ready()) {
+                init_locked();
+                // Pre-warm astcenc + bc7e lookup tables off the render thread (~20 ms) so the first quick stand-in does not stall a frame.
+                if (!device().features().astc_ldr) a2b_init(nullptr);
+            }
         } else {
             // the render thread does not wait for the pipelines: a thread of its own builds them (unless a background job already is)
             static std::atomic<bool> started{false};
@@ -1256,8 +1406,11 @@ bool astc_gpu_enabled(bool wait) {
         }
         v = s.st.load(std::memory_order_acquire);
     }
-    return v == 1;
+    if (v != 1) return 0;
+    return static_cast<uint8_t>(kAstcKindAll & ~s.handoff_mask.load(std::memory_order_acquire));
 }
+
+bool astc_gpu_enabled(bool wait) { return astc_gpu_enabled_mask(wait) != 0; }
 
 void astc_gpu_start() {
     State& s = S();
@@ -1274,18 +1427,42 @@ bool astc_gpu_upgrade() { return S().upgrade; }
 
 bool astc_gpu_skip_entries() {
     State& s = S();
-    if (s.st.load(std::memory_order_acquire) != 1) return false;
+    if (s.st.load(std::memory_order_acquire) != 1 || (kAstcKindAll & ~s.handoff_mask.load(std::memory_order_acquire)) == 0) return false;
     if (s.read != 2) return s.read == 0;
     // auto: a fast GPU transcodes again (also before its rate is measured: the first area's load is where reading entries costs most); a slow
     // one, one that stores its results, or one with the CPU re-encode on reads them
     return s.cache != 1 && !s.upgrade && s.speed.load(std::memory_order_relaxed) != 2;
 }
 
+bool astc_gpu_probe_entry(bool is_bc1, uint64_t texels) {
+    if (texels < kAstcMinTimedTexels) return false;
+    State& s = S();
+    const uint8_t bit = astc_kind_bit(is_bc1 ? Kind::Bc1 : Kind::Bc7);
+    if (s.st.load(std::memory_order_acquire) != 1 || (s.handoff_mask.load(std::memory_order_acquire) & bit) != 0) return false;
+    if (s.read != 2 || s.cache == 1 || s.upgrade) return false;
+    if (s.speed.load(std::memory_order_relaxed) != 2) return false;
+    const uint8_t mask = s.probe_kinds.load(std::memory_order_relaxed);
+    if ((mask & bit) == 0) return false;
+    return s.probe.claim(ft::now_ns());
+}
+
 bool astc_gpu_work() { return S().work.load(std::memory_order_relaxed) != 0; }
+
+bool astc_gpu_pending(const Texture* t) {
+    if (!t) return false;
+    const State& s = S();
+    for (const Work& w : s.q)
+        if (w.t.get() == t) return true;
+    return false;
+}
 
 AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer& staged) {
     State& s = S();
-    if (!t || !prep.gpu_astc || s.st.load(std::memory_order_acquire) != 1) return AstcGpu::Failed;
+    bool kind_ok = false;
+    const Kind k = kind_of(prep.format, &kind_ok);
+    if (!t || !prep.gpu_astc || !kind_ok || s.st.load(std::memory_order_acquire) != 1 ||
+        (s.handoff_mask.load(std::memory_order_acquire) & astc_kind_bit(k)) != 0)
+        return AstcGpu::Failed;
     const CpuTimer timer;
     Work w;
     if (!build_work(t, prep, staged, w)) return AstcGpu::Failed;   // prep and staged are still the caller's
@@ -1293,8 +1470,8 @@ AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer
     // Over this present's budget, or textures are waiting already (they keep their order): queued. Not an RGBA8 image (no stand-in exists for
     // it, and a decode alone is short), and not a texture the GPU is done with sooner than the render thread would be with its stand-in: queueing
     // that one costs the frame more than transcoding it (an area's textures all arrive in one frame: 2,200 stand-ins were 3.3 s of it).
-    const bool cheap = cost_ms(w.texels) <= kStandinMs;
-    if (w.j.kind != Kind::Rgba && !cheap && (!s.q.empty() || !affordable(w.texels))) {
+    const bool cheap = cost_ms(w.j.kind, w.texels) <= kStandinMs && !over_cap(w.j.kind, w.texels);
+    if (w.j.kind != Kind::Rgba && !cheap && (!s.q.empty() || !affordable(w.j.kind, w.texels))) {
         w.queued_present = presents_now();
         s.q.push_back(std::move(w));
         ++s.n_deferred;
@@ -1328,7 +1505,15 @@ void astc_gpu_pump(Frame& f) {
             ++s.n_stale;
             continue;
         }
-        const Pass p = run_work(w, f, true);
+        // format handed back to the CPU: what is still queued for that format goes the CPU way too (as a failed pass)
+        const size_t first = w.next;
+        const bool handed_off = (s.handoff_mask.load(std::memory_order_acquire) & astc_kind_bit(w.j.kind)) != 0;
+        const Pass p = handed_off ? Pass::Failed : run_work(w, f, true);
+        if (gpass_on() && w.next != first) {
+            char lb[48];
+            std::snprintf(lb, sizeof lb, "astc gpu texture %u", t->id);
+            gpass_stamp(f, "astc gpu texture", 0, false, lb);
+        }
         if (p == Pass::More) break;        // the budget is used up
         if (p == Pass::Finished) {
             // how long its stand-in was on screen: from the first present that began after it was queued (the frame it was queued in showed it first)
@@ -1391,6 +1576,12 @@ void astc_gpu_shutdown() {
     for (bool& b : s.slot_busy) b = false;
     if (s.st.load() == 1) destroy_objects();
     s.st.store(0);
+    s.handoff_mask.store(0, std::memory_order_relaxed);
+    s.speed.store(0);
+    s.probe_kinds.store(0);
+    s.probe.reset(0);
+    s.rates = AstcRateTracker{};
+    s.integrated = false;
     s.work.store(0);
     s.pump_at = s.budget_at = ~0u;
     s.present_ns = 0;

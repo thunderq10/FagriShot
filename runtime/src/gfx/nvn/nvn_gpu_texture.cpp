@@ -29,23 +29,32 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/gauge.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
+#include "video_alloc_stats.h"
 #include "vk_gauges.h"
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_resid_pressure.h"
+#include "nvn_resid_select.h"
 #include "nvn_residency.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_astc_gpu.h"
 #include "nvn_texdata.h"
 #include "nvn_texprep.h"
+#include <thread>
+#include <windows.h>
+#include <psapi.h>
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
+#include "nvn_vendor_policy.h"
 #include "tegra_tiling.h"
 #include "astc2bc7.h"
 
@@ -60,8 +69,11 @@ static std::set<struct TexGpu*> g_live_set;
 // with are seconds long: the render thread reads the clock once at the start of a submission (resid_tick) and every reader takes that.
 std::atomic<uint32_t> g_resid_now{0};
 uint32_t resid_clock() {
-    static const auto t0 = std::chrono::steady_clock::now();
-    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + 1;
+    // Excludes runtime pause time so unfocusing/F1 menu does not age active textures past residency_idle_s (#283).
+    static const uint64_t t0 = nxrt::kernel::unpaused_ms();
+    const uint64_t now = nxrt::kernel::unpaused_ms();
+    const uint64_t ms = now >= t0 ? now - t0 : 0;
+    return static_cast<uint32_t>(ms) + 1u;
 }
 uint32_t resid_ms() {
     const uint32_t v = g_resid_now.load(std::memory_order_relaxed);
@@ -84,6 +96,8 @@ struct TexGpu {
     VkExtent3D base = {1, 1, 1};                        // level 0 extent (depth for 3D images)
     uint32_t levels = 1, layers = 1;
     VkImageUsageFlags usage = 0;
+    VkImageCreateFlags create_flags = 0;                // flags the image was created with (so rescale/demote keep EXTENDED_USAGE)
+    bool create_known = false;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;   // tracked layout (the same for every level and layer)
     bool failed = false;                                // no image: the texture is not usable on the GPU (logged once)
@@ -105,7 +119,13 @@ struct TexGpu {
     bool last_sampled_ok = false;
     std::array<uint32_t, 12> last_key = {};             // view_for's last answer (render thread): most lookups repeat it (rt agent)
     VkImageView last_view = VK_NULL_HANDLE;
+    gpu::ViewRequest last_req = {};                     // tex_sampled_view's last ViewRequest (render thread)
+    VkImageView last_req_view = VK_NULL_HANDLE;
     int refs = 1;                                      // texture objects over the same storage share one image (render thread)
+    // Of those, the ones not yet released (tex_release), and the released ones that took the image afterwards to be drawn through it. A
+    // borrower holds the image only while an owner does: the last owner's release takes it from every borrower (render thread).
+    int owners = 1;
+    std::vector<Ref<Texture>> borrowers;
     struct SparseState* sparse = nullptr;               // a sparse-residency image (a big texture of a virtual pool), else null
     // CPU-streamed textures (tex_ensure_current): uploads for CPU writes that came at most kStreamGap presents apart, in a row
     uint32_t cpu_streak = 0, cpu_upload_at = 0;
@@ -120,7 +140,14 @@ struct TexGpu {
     // tex_demote shrank it (0: whole)
     std::atomic<uint32_t> seen_ms{0};
     uint32_t demoted_ms = 0;
+    uint32_t promoted_ms = 0;       // resid_ms when tex_promote restored it (cooldown against demote/promote thrash)
+    uint64_t image_id = 0;          // monotonic id of img.image, bumped whenever img is created or replaced in place
 };
+
+uint64_t next_image_id() {
+    static std::atomic<uint64_t> seq{1};
+    return seq.fetch_add(1, std::memory_order_relaxed);
+}
 
 // A virtual-pool texture too big to back fully (Mario Kart World's terrain virtual texture caches: 8192x8192 arrays of 68 layers, 1.4 to
 // 5.8 GB, of which a few hundred MB of tiles are mapped) is a Vulkan sparse-residency image. Host sparse blocks get device memory when a
@@ -577,13 +604,19 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 // ---- texture detail --------------------------------------------------------------------------------------------------------
 // The game's ASTC textures are 8x8 blocks (2 bits per texel); stored as BC7 (8 bits) they take four times the console's memory, about
-// 2.5 GB in the capital. [gfx] texture_detail = half leaves out their largest level: the image starts at the second one, a quarter of the
-// memory (what the console spends). Only mipmapped 2D textures from kDropMinSize texels up (UI and other single-level textures keep every
-// texel). auto (the default): half on a GPU whose video memory heap is under kDropAutoHeap, full otherwise. Read once: images keep their shape.
+// 2.5 GB in the capital. [gfx] texture_detail = half leaves out the largest level of mipmapped compressed 2D textures from kDropMinSize
+// texels up (a quarter of the memory; UI and other single-level textures keep every texel). auto (the default): drops the largest level of
+// transcoded ASTC textures on a GPU whose video memory heap is under kDropAutoHeap (or whose OS budget is under budget_detail_gib when
+// [gfx] budget_detail is on), while native compressed textures (e.g. ASTC on Intel Iris Xe) stay full resolution until pressure_detail
+// fires (>90% of the OS budget) or texture_detail = half is set explicitly. Read once: images keep their shape.
 constexpr uint32_t kDropMinSize = 512;
 constexpr uint64_t kDropAutoHeap = 9ull << 30;
-bool texture_detail_half() {
-    static const bool half = [] {
+struct TextureDetailMode {
+    bool auto_half = false;
+    bool explicit_half = false;
+};
+TextureDetailMode texture_detail_mode() {
+    static const TextureDetailMode mode = [] {
         std::string v = nxrt::config_get_str("gfx", "texture_detail", "auto");
         std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         VkPhysicalDeviceMemoryProperties mp{};
@@ -591,27 +624,29 @@ bool texture_detail_half() {
         uint64_t heap = 0;
         for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
             if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap = std::max<uint64_t>(heap, mp.memoryHeaps[i].size);
-        bool h = false;
-        if (v == "half") h = true;
-        else if (v == "full") h = false;
+        TextureDetailMode m;
+        if (v == "half") m.explicit_half = true;
+        else if (v == "full") {}
         else {
             if (v != "auto") NXLOG_W(kTag, "[gfx] texture_detail '%s' is not auto, full or half: using auto", v.c_str());
             v = "auto";
-            h = heap != 0 && heap < kDropAutoHeap;
+            m.auto_half = heap != 0 && heap < kDropAutoHeap;
             // [gfx] budget_detail (on for Intel GPUs, gfx::GpuQuirks): the OS budget, not the heap, is where the frame rate falls (#49)
             const uint64_t budget = nxrt::gfx::gpu_quirks().budget_detail ? nxrt::gfx::video_budget_bytes() : 0;
             static const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("gfx", "budget_detail_gib", 10))) << 30;
-            if (!h && budget != 0 && budget < limit) {
-                h = true;
+            if (!m.auto_half && budget != 0 && budget < limit) {
+                m.auto_half = true;
                 v = "auto, by the OS budget of " + std::to_string(budget / (1ull << 20)) + " MiB ([gfx] budget_detail)";
             }
         }
-        NXLOG_I(kTag, "texture detail: %s ([gfx] texture_detail = %s, video memory heap %.1f GiB)%s", h ? "half" : "full", v.c_str(),
+        const bool half = m.explicit_half || m.auto_half;
+        NXLOG_I(kTag, "texture detail: %s ([gfx] texture_detail = %s, video memory heap %.1f GiB)%s", half ? "half" : "full", v.c_str(),
                 static_cast<double>(heap) / (1024.0 * 1024.0 * 1024.0),
-                h ? ": transcoded ASTC textures of 512 texels and more are stored without their largest level" : "");
-        return h;
+                m.explicit_half ? ": compressed textures of 512 texels and more are stored without their largest level"
+                                : m.auto_half ? ": transcoded ASTC textures of 512 texels and more are stored without their largest level" : "");
+        return m;
     }();
-    return half;
+    return mode;
 }
 
 // ---- [gfx] astc_bc (nvn_texdata.h) -------------------------------------------------------------------------------------------
@@ -657,6 +692,11 @@ bool astc_bc1_active_impl() {
             on ? ": opaque ASTC textures take half the video memory, at some loss in smooth gradients" : "");
     v.store(on ? 1 : 0, std::memory_order_release);
     return on;
+}
+
+uint32_t resid_dim_cfg() {
+    static const uint32_t d = static_cast<uint32_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_dim", 256), 4, 16384));
+    return d;
 }
 
 // ---- creation -------------------------------------------------------------------------------------------------------------
@@ -766,6 +806,12 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
     g->layers = s.layers;
     g->cube = s.cube;
     g->seen_ms.store(resid_ms(), std::memory_order_relaxed);   // [gfx] residency: a new image counts as used
+    // every image made (first use, retry, residency restore) tells the background jobs its format (nvn_texprep.h)
+    auto made = [&]() -> TexGpu* {
+        g->image_id = next_image_id();
+        t->image_format.store(static_cast<uint32_t>(g->format), std::memory_order_release);
+        return g;
+    };
     auto fail = [&](const std::string& why) -> TexGpu* {
         NXLOG_E(kTag, "texture %u: no image (%s): the texture is not usable on the GPU", t->id, why.c_str());
         g->failed = true;
@@ -781,7 +827,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         if (max_mb && (t->storage_size >> 20) > max_mb && s.type == VK_IMAGE_TYPE_2D && !s.cube && s.samples == 1 &&
             device().features().sparse_binding && device().features().sparse_residency_image2d && config_get_bool("nvn", "sparse_residency", true)) {
             std::string why;
-            if (create_sparse_texture(t, g, s, &why)) return g;
+            if (create_sparse_texture(t, g, s, &why)) return made();
             return fail("sparse residency image: " + why);
         }
         if (max_mb && (t->storage_size >> 20) > max_mb)
@@ -895,8 +941,11 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         // sRGB formats have no storage support. The console's image stores write the raw bits (no sRGB encode), which is what a UNORM view
         // of the same image does: storage usage is then allowed through EXTENDED_USAGE when the UNORM partner can be stored to.
         const VkFormat unorm = is_srgb(chosen) ? srgb_partner(chosen) : VK_FORMAT_UNDEFINED;
+        // The image itself (the sRGB format with storage usage and EXTENDED_USAGE) must pass too: Intel 7th-10th gen drivers accept
+        // the UNORM partner with storage but refuse this combination (-11), dropping every sRGB render target.
         if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm != VK_FORMAT_UNDEFINED && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-            device().image_supported(make_desc(s, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags))) {
+            device().image_supported(make_desc(s, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags)) &&
+            device().image_supported(make_desc(s, chosen, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))) {
             flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
             usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         }
@@ -919,6 +968,8 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         }
     }
     g->usage = usage;
+    g->create_flags = flags;
+    g->create_known = true;
 
     // Resolution scale: the image is the NVN size times the scale. Other modules keep the NVN size (tex_extent) and ask tex_scale /
     // tex_image_extent where the image size matters (render area, viewports, copies, the support buffer's render_scale).
@@ -937,16 +988,55 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
                         s.base.height, static_cast<unsigned>(t->b.flags), s.levels, s.layers, s.samples, w, h, want_scale);
         }
     }
-    if (g->transcoded && !t->vpool && s.type == VK_IMAGE_TYPE_2D && s.samples == 1 && s.levels >= 2 &&
-        std::max(s.base.width, s.base.height) >= kDropMinSize && (texture_detail_half() || nxrt::gfx::video_memory_pressure())) {   // pressure: [gfx] pressure_detail
+    const TextureDetailMode td = texture_detail_mode();
+    const bool native_compressed = !g->transcoded && g->fmt->compressed && t->mem && !t->overflow && !t->is_display &&
+                                   !(t->b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY));
+    if (!t->vpool && !g->sparse && s.type == VK_IMAGE_TYPE_2D && s.samples == 1 && s.levels >= 2 &&
+        std::max(s.base.width, s.base.height) >= kDropMinSize &&
+        nxrt::nvn::should_drop_top_mip(g->transcoded, native_compressed, td.auto_half, td.explicit_half, nxrt::gfx::video_memory_pressure())) {   // pressure: [gfx] pressure_detail
         g->drop = 1;
         is.base = level_extent(s.base, 1);
         is.levels = s.levels - 1;
         g->base = is.base;
         g->levels = is.levels;
     }
+    {   // the census & pool choice: the image's size in its format, and for an ASTC stand-in the size of the ASTC it replaces
+        const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        const bool bc4 = chosen == VK_FORMAT_BC4_UNORM_BLOCK || chosen == VK_FORMAT_BC4_SNORM_BLOCK;
+        if (is_block_format(chosen) && (g->transcoded || !g->fmt->compressed))
+            g->est_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, 4, 4, bc8 || bc4 ? 8 : 16);
+        else if (g->transcoded || g->promoted)   // RGBA8 for an ASTC texture BC7 cannot reproduce; RGBA16F for a promoted target
+            g->est_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, 1, 1, g->promoted ? 8 : 4);
+        else
+            g->est_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+        if (g->transcoded) g->est_native_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+    }
+    gfx::ImageDesc nd = make_desc(is, chosen, usage, flags);
+    {
+        TexturePoolInput pi;
+        pi.block_format = is_block_format(chosen);
+        pi.transcoded = g->transcoded;
+        pi.sparse = g->sparse;
+        pi.depth = g->depth;
+        pi.promoted = g->promoted;
+        pi.is_display = t->is_display;
+        pi.vpool = static_cast<bool>(t->vpool);
+        pi.has_mem = t->mem != nullptr;
+        pi.overflow = t->overflow;
+        pi.scaled = g->scale != 1.0f;
+        pi.is_2d = is.type == VK_IMAGE_TYPE_2D;
+        pi.multisample = is.samples > 1 || t->b.samples > 1;
+        pi.compressible_or_display_flag = (t->b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY)) != 0;
+        pi.transfer_rw = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 && (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+        pi.levels = is.levels;
+        pi.max_dim = std::max(is.base.width, is.base.height);
+        pi.residency_dim = resid_dim_cfg();
+        pi.est_bytes = g->est_bytes;
+        nd.pool = choose_texture_pool(pi);
+        nd.approx_bytes = g->est_bytes;
+    }
     std::string why2;
-    const VkResult cr = device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2);
+    const VkResult cr = device().create_image(nd, &g->img, &why2);
     if (cr == VK_ERROR_OUT_OF_DEVICE_MEMORY || cr == VK_ERROR_OUT_OF_HOST_MEMORY) {
         // Out of memory is not the texture's fault: tex_or_null makes it again later (kTexRetryPresents). Under pressure thousands of
         // textures can fail in a row: the first few are logged, then one in 256.
@@ -961,20 +1051,9 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         return g;
     }
     if (cr != VK_SUCCESS) return fail("create_image: " + why2);
-    {   // the census: the image's size in its format, and for an ASTC stand-in the size of the ASTC it replaces
-        const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
-        const bool bc4 = chosen == VK_FORMAT_BC4_UNORM_BLOCK || chosen == VK_FORMAT_BC4_SNORM_BLOCK;
-        if (is_block_format(chosen) && (g->transcoded || !g->fmt->compressed))
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 4, 4, bc8 || bc4 ? 8 : 16);
-        else if (g->transcoded || g->promoted)   // RGBA8 for an ASTC texture BC7 cannot reproduce; RGBA16F for a promoted target
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 1, 1, g->promoted ? 8 : 4);
-        else
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
-        if (g->transcoded) g->est_native_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
-    }
     g_live_images.fetch_add(1);
     counters().textures_created.fetch_add(1);
-    return g;
+    return made();
 }
 
 // The texture's image, created on first use. Null when the texture has no usable image (the failure is counted and logged once).
@@ -1011,6 +1090,15 @@ TexGpu* tex_or_null(Texture* t, float want_scale = 1.0f) {
             // object); what the image holds is as current for this object as for the one it was made for
             t->gpu = ag;
             ++ag->refs;
+            if (t->released) {
+                // a borrower nothing else holds any more goes (its destructor gives the reference back): a long-lived owner must not collect them
+                auto& b = ag->borrowers;
+                b.erase(std::remove_if(b.begin(), b.end(), [](const Ref<Texture>& r) { return r->refs.load(std::memory_order_relaxed) == 1; }), b.end());
+                b.push_back(Ref<Texture>::share(t));
+            } else {
+                ++ag->owners;
+            }
+            t->image_format.store(static_cast<uint32_t>(ag->format), std::memory_order_release);
             if (ag->uploaded || ag->gpu_written) t->cpu_dirty.store(false);
             static int logged = 0;
             if (logged++ < 20) NXLOG_I(kTag, "texture %u shares the image of texture %u (the same storage)", t->id, alias->id);
@@ -1807,10 +1895,24 @@ VkExtent3D tex_image_extent(Texture* t, uint32_t level) {
 
 uint32_t tex_level_drop(Texture* t) { return (t && t->gpu && !t->gpu->failed) ? t->gpu->drop : 0; }
 
+uint32_t tex_expected_level_drop(const Texture* t) {
+    if (!t || !t->fmt || !t->fmt->astc || device().features().astc_ldr || t->vpool) return 0;
+    const Shape s = shape_of(*t);
+    if (s.type != VK_IMAGE_TYPE_2D || s.samples != 1 || s.levels < 2 || std::max(s.base.width, s.base.height) < kDropMinSize) return 0;
+    const TextureDetailMode td = texture_detail_mode();
+    return nxrt::nvn::should_drop_top_mip(true, false, td.auto_half, td.explicit_half, false) ? 1u : 0u;
+}
+
 float tex_scale_wanted(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g || g->scale_blocked || g->transcoded || is_block_format(g->format)) return g ? g->scale : 1.0f;
     return attachment_scale(*t);
+}
+
+// The create flags for an image made again (tex_rescale, tex_demote): the flags it was made with, so an sRGB image with storage usage
+// keeps VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; base_flags for images whose flags were not recorded (sparse).
+static VkImageCreateFlags remake_flags(const TexGpu& g, const Shape& s) {
+    return g.create_known ? g.create_flags : base_flags(s, g.format);
 }
 
 // Remakes the image at another scale (Ryujinx scales a texture when it becomes a render target and blacklists one that cannot be
@@ -1827,7 +1929,7 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     }
     gfx::Image ni;
     std::string err;
-    if (device().create_image(make_desc(s, g->format, g->usage, base_flags(s, g->format)), &ni, &err) != VK_SUCCESS) {
+    if (device().create_image(make_desc(s, g->format, g->usage, remake_flags(*g, s)), &ni, &err) != VK_SUCCESS) {
         NXLOG_W(kTag, "texture %u: cannot remake it at %ux%u (%s): it keeps scale %.3f", t->id, s.base.width, s.base.height, err.c_str(), g->scale);
         if (to == 1.0f) g->scale_blocked = true;
         return false;
@@ -1867,11 +1969,13 @@ bool tex_rescale(Texture* t, Frame& f, float to, const char* why) {
     for (auto& kv : g->views) views.push_back(kv.second);
     g->views.clear();
     g->last_view = VK_NULL_HANDLE;
+    g->last_req_view = VK_NULL_HANDLE;
     defer_destroy([old, views]() mutable {
         for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(old);
     });
     g->img = ni;
+    g->image_id = next_image_id();
     g->base = s.base;
     g->layout = nl;
     g->scale = to;
@@ -1944,6 +2048,7 @@ bool tex_f16_promote(Texture* t, Frame& f) {
     g->views.clear();
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
+    g->last_req_view = VK_NULL_HANDLE;
     g->sampled_formats.clear();
     g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
     defer_destroy([old, views]() mutable {
@@ -1951,8 +2056,11 @@ bool tex_f16_promote(Texture* t, Frame& f) {
         device().destroy_image(old);
     });
     g->img = ni;
+    g->image_id = next_image_id();
     g->layout = nl;
     g->format = hf;
+    g->create_flags = base_flags(s, hf);
+    g->create_known = true;
     g->promoted = true;
     g->mutable_fmt = srgb_partner(hf) != VK_FORMAT_UNDEFINED || bit_alias_class(hf);
     g->est_bytes *= 2;
@@ -2053,6 +2161,50 @@ struct Demoted {
 };
 std::vector<Demoted> g_demoted;
 
+struct CompactItem {
+    Ref<Texture> t;
+    const TexGpu* g = nullptr;
+    uint64_t block_id = 0;
+    uint64_t block_bytes = 0;
+    uint32_t block_allocs = 0;
+    uint64_t alloc_bytes = 0;
+};
+std::vector<CompactItem> g_compact_queue;
+size_t g_compact_pos = 0;
+uint32_t g_compact_target_gen = 0;
+uint32_t g_compact_blocks_planned = 0;
+uint64_t g_compact_start_active_bytes = 0;
+uint32_t g_compact_item_fails = 0;
+uint32_t g_compact_wave_fails = 0;
+uint64_t g_compact_wave_n = 0;
+uint64_t g_compact_wave_bytes = 0;
+uint64_t g_compact_wave_us = 0;
+uint32_t g_compact_wave_frames = 0;
+uint32_t g_compact_wave_worst_us = 0;
+std::unordered_set<uint64_t> g_compact_touched_blocks;
+std::unordered_set<uint64_t> g_compact_blocked;
+
+void reset_compact_wave() {
+    g_compact_queue.clear();
+    g_compact_pos = 0;
+    g_compact_blocks_planned = 0;
+    g_compact_start_active_bytes = 0;
+    g_compact_item_fails = 0;
+    g_compact_wave_fails = 0;
+    g_compact_wave_n = 0;
+    g_compact_wave_bytes = 0;
+    g_compact_wave_us = 0;
+    g_compact_wave_frames = 0;
+    g_compact_wave_worst_us = 0;
+    g_compact_touched_blocks.clear();
+    g_compact_blocked.clear();
+}
+
+bool residency_compact_on() {
+    static const bool on = nxrt::config_get_bool("gfx", "residency_compact", true);
+    return on;
+}
+
 struct ResidCfg {
     int percent, idle_s, dim, urgent_percent, urgent_idle_s;
     int restore_max, restore_mb, catchup_ms;   // tex_residency_restore's budget per present, and when a backlog gets 4x it
@@ -2062,7 +2214,7 @@ const ResidCfg& resid_cfg() {
         ResidCfg r;
         r.percent = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_percent", 80), 10, 100));
         r.idle_s = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_idle_s", 60), 1, 86400));
-        r.dim = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_dim", 256), 4, 16384));
+        r.dim = static_cast<int>(resid_dim_cfg());
         r.urgent_percent = std::max(r.percent, 92);
         r.urgent_idle_s = std::min(r.idle_s, 10);
         r.restore_max = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_restore_max", 8), 1, 1024));
@@ -2101,8 +2253,8 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     ns.layers = g->layers;
     gfx::Image ni;
     std::string err;
-    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, base_flags(s, g->format));
-    nd.small_pool = true;   // not in the room the whole images leave: their blocks can empty and go back to the OS
+    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, remake_flags(*g, s));
+    nd.pool = gfx::ImagePool::Demoted;   // 4 MiB blocks of their own so demoted stand-ins never pin large texture blocks
     if (device().create_image(nd, &ni, &err) != VK_SUCCESS) return 0;
     move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, ns.levels, 0, ns.layers);
@@ -2123,11 +2275,13 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     g->views.clear();
     g->last_view = VK_NULL_HANDLE;
     g->last_key = {};
+    g->last_req_view = VK_NULL_HANDLE;
     defer_destroy([old, views]() mutable {
         for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
         device().destroy_image(old);
     });
     g->img = ni;
+    g->image_id = next_image_id();
     g->base = ns.base;
     g->levels = ns.levels;
     g->drop += k;
@@ -2154,12 +2308,143 @@ bool tex_promote(Texture* t, Frame& f) {
         counters().textures_failed.fetch_sub(1);
         return false;
     }
+    ng->promoted_ms = resid_ms();
     tex_ensure_current(t, f);
     pool_texture_remade(t);
     destroy_texture_gpu(old);
     return true;
 }
+
+bool relocatable(const Texture* t, const TexGpu* g) {
+    if (!g || g->failed || g->sparse || g->refs != 1 || g->depth || g->gpu_written || !g->uploaded || g->streamed ||
+        g->promoted || g->presented || g->scale != 1.0f || g->demoted_ms || g->type != VK_IMAGE_TYPE_2D)
+        return false;
+    if (g->img.pool != gfx::ImagePool::Demotable || g->img.pool_gen == 0) return false;
+    if (g->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+        !(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return false;
+    if (!t->mem || t->overflow || t->is_display || t->vpool || t->b.samples > 1 ||
+        t->destroyed.load(std::memory_order_relaxed) || t->cpu_dirty.load())
+        return false;
+    const uint32_t gen = t->prep_gen.load(std::memory_order_relaxed);
+    if (t->prep_prov.load(std::memory_order_relaxed) == (0x80000000u | gen)) return false;   // quick stand-in waiting for final texels
+    if (astc_gpu_pending(t)) return false;   // deferred GPU ASTC transcode queued for this image_id
+    return true;
+}
+
+// Copies all mip levels of an active Demotable texture into the active pool generation via GPU-side vkCmdCopyImage,
+// allowing the old sparse VMA block to empty and return to the OS with zero quality loss and no CPU re-transcode.
+bool tex_relocate(Texture* t, TexGpu* g, uint32_t want_gen, Frame& f) {
+    Shape s = shape_of(*t);
+    Shape ns = s;
+    ns.base = g->base;
+    ns.levels = g->levels;
+    ns.layers = g->layers;
+    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, remake_flags(*g, s));
+    nd.pool = gfx::ImagePool::Demotable;
+    nd.approx_bytes = g->est_bytes;
+    gfx::Image ni;
+    std::string err;
+    if (device().create_image(nd, &ni, &err) != VK_SUCCESS) return false;
+    if (ni.pool != gfx::ImagePool::Demotable || ni.pool_gen != want_gen) {
+        device().destroy_image(ni);
+        return false;
+    }
+    move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, ns.levels, 0, ns.layers);
+    std::vector<VkImageCopy> regions;
+    regions.reserve(ns.levels);
+    for (uint32_t j = 0; j < ns.levels; ++j) {
+        VkImageCopy r = {};
+        r.srcSubresource = {g->aspect, j, 0, ns.layers};
+        r.dstSubresource = {g->aspect, j, 0, ns.layers};
+        r.extent = level_extent(g->base, j);
+        r.extent.depth = 1;
+        regions.push_back(r);
+    }
+    vkCmdCopyImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   static_cast<uint32_t>(regions.size()), regions.data());
+    gfx::Image old = g->img;
+    std::vector<VkImageView> views;
+    views.reserve(g->views.size());
+    for (auto& kv : g->views) views.push_back(kv.second);
+    g->views.clear();
+    g->last_view = VK_NULL_HANDLE;
+    g->last_key = {};
+    g->last_req_view = VK_NULL_HANDLE;
+    defer_destroy([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    g->img = ni;
+    g->image_id = next_image_id();
+    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pool_texture_remade(t);
+    return true;
+}
+
+void schedule_residency_compact(int os_pct, int residency_percent, bool pressure_active, const std::unordered_set<const Texture*>* existing_reg) {
+    device().reap_demotable_pools();
+    if (!residency_compact_on()) return;
+    if (g_compact_pos < g_compact_queue.size()) return;   // finish the wave already queued before scanning again
+    reset_compact_wave();
+    const int compact_os_trigger = std::max(residency_percent - 10, 70);
+    if (!pressure_active && os_pct < compact_os_trigger) return;
+
+    gfx::DemotablePoolStats ds = device().demotable_pool_stats();
+    if (should_advance_demotable_gen(ds.active_blocks, ds.active_block_bytes, ds.active_alloc_bytes)) {
+        device().advance_demotable_pool_gen();
+        ds = device().demotable_pool_stats();
+    }
+    if (ds.draining_pools == 0) return;
+
+    std::unordered_set<const Texture*> local_reg;
+    const std::unordered_set<const Texture*>* reg = existing_reg;
+    if (!reg) {
+        pool_registered_textures(local_reg);
+        reg = &local_reg;
+    }
+    std::vector<Texture*> texs;
+    std::vector<CompactCandidate> cands;
+    for (const Texture* ct : *reg) {
+        Texture* t = const_cast<Texture*>(ct);
+        const TexGpu* g = t->gpu;
+        if (!relocatable(t, g) || g->img.pool_gen == ds.current_gen) continue;
+        const gfx::ImageBlockInfo bi = device().image_block_info(g->img);
+        if (bi.dedicated || !bi.block_id || !bi.block_allocs || bi.pool_gen == 0 || bi.pool_gen == ds.current_gen) continue;
+        CompactCandidate cc;
+        cc.tag = texs.size();
+        cc.block_id = bi.block_id;
+        cc.alloc_bytes = bi.alloc_bytes;
+        cc.block_bytes = bi.block_bytes;
+        cc.block_allocs = bi.block_allocs;
+        cc.pool_gen = bi.pool_gen;
+        cc.dedicated = bi.dedicated;
+        texs.push_back(t);
+        cands.push_back(cc);
+    }
+    if (cands.empty()) return;
+    const uint64_t active_free = ds.active_block_bytes > ds.active_alloc_bytes ? ds.active_block_bytes - ds.active_alloc_bytes : 0;
+    const uint64_t dest_block = ds.active_blocks ? ds.active_block_bytes / ds.active_blocks
+                                                 : gfx::vma_image_pool_block_size(gfx::ImagePool::Demotable, device().gpu().vram_bytes);
+    const CompactPlan plan = select_residency_compactions(cands, ds.current_gen, active_free, dest_block, 60, ds.draining_pools >= 8);
+    if (plan.tags.empty()) return;
+    g_compact_queue.reserve(plan.tags.size());
+    for (size_t tag : plan.tags) {
+        Texture* t = texs[tag];
+        const CompactCandidate& cc = cands[tag];
+        g_compact_queue.push_back({Ref<Texture>::share(t), t->gpu, cc.block_id, cc.block_bytes, cc.block_allocs, cc.alloc_bytes});
+    }
+    g_compact_pos = 0;
+    g_compact_target_gen = ds.current_gen;
+    g_compact_blocks_planned = plan.blocks_planned;
+    g_compact_start_active_bytes = ds.active_block_bytes;
+}
 }  // namespace
+
+bool tex_promote_for_test(Texture* t, Frame& f) { return tex_promote(t, f); }
+bool tex_demote_for_test(Texture* t, Frame& f) { return t && t->gpu && !t->gpu->failed && tex_demote(t, t->gpu, f) > 0; }
 
 void tex_mark_seen(Texture* t) {
     if (t && t->gpu && !t->gpu->failed) t->gpu->seen_ms.store(resid_ms(), std::memory_order_relaxed);
@@ -2190,9 +2475,11 @@ void tex_residency_tick(Frame& f) {
     // the use is 5 points under it (at most 512 MiB a look); over 92%, ten seconds unused is enough.
     // Also trigger when raw OS usage (video_usage_percent) stays at/above max(residency_percent + 5, 85)%: fragmented VMA blocks hold freed
     // bytes so live_pct can sit below residency_percent while WDDM and pool_mirror_pressure_percent still see pressure, blocking new mirror
-    // chunks and forcing paging. Demoted images go into small_pool so original VMA blocks can empty and return to the OS.
+    // chunks and forcing paging. Demoted images go into small_pool so original VMA blocks can empty and return to the OS. On a
+    // unified-memory GPU, host RAM at/above max(residency_percent, 92)% triggers too (nvn_resid_pressure.h).
     int live_pct = nxrt::gfx::video_live_percent();   // the room free inside VMA's blocks is not pressure while OS usage is healthy
     int os_pct = nxrt::gfx::video_usage_percent();
+    const int sys_pct = nxrt::gfx::video_sysram_usage_percent();   // unified-memory GPU: shared host RAM usage (-1 on discrete GPUs)
     uint64_t budget = nxrt::gfx::video_budget_bytes();
     if (live_pct < 0 || !budget) return;
     static const uint64_t test_mb = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("gfx", "residency_test_budget_mb", 0)));
@@ -2201,29 +2488,63 @@ void tex_residency_tick(Frame& f) {
         if (os_pct >= 0) os_pct = static_cast<int>(budget / 100 * static_cast<uint64_t>(os_pct) / ((test_mb << 20) / 100));
         budget = test_mb << 20;
     }
-    const int os_trigger = std::min(100, std::max(cfg.percent + 5, 85));
-    const bool os_pressure = os_pct >= os_trigger;
-    if (live_pct < cfg.percent && !os_pressure) return;
-    const int pct = os_pressure ? std::max(live_pct, os_pct) : live_pct;
+    const ResidPressure pressure = resid_pressure(live_pct, os_pct, sys_pct, cfg.percent);
+    if (!pressure.demote) {
+        schedule_residency_compact(os_pct, cfg.percent, false, nullptr);
+        return;
+    }
+    const int pct = pressure.pct;
     const bool urgent = pct >= cfg.urgent_percent;
     const uint32_t idle_ms = static_cast<uint32_t>(urgent ? cfg.urgent_idle_s : cfg.idle_s) * 1000u;
-    const uint64_t want = std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(pct - cfg.percent + 5), 512ull << 20);
+    const int os_trigger = std::min(100, std::max(cfg.percent + 5, 85));
+    const uint64_t want = std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(std::max(1, pct - cfg.percent + 5)), 512ull << 20);
+    const uint64_t want_live =
+        pressure.sysram_only ? want
+        : (live_pct >= cfg.percent ? std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(live_pct - cfg.percent + 5), 512ull << 20) : 0);
+    const uint64_t want_os =
+        os_pct >= os_trigger ? std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(os_pct - cfg.percent + 5), 512ull << 20) : 0;
     std::unordered_set<const Texture*> reg;
     pool_registered_textures(reg);
-    std::vector<std::pair<uint32_t, Texture*>> cand;
+    std::vector<Texture*> cand_tex;
+    std::vector<ResidCandidate> cand;
     for (const Texture* ct : reg) {
         Texture* t = const_cast<Texture*>(ct);
         const TexGpu* g = t->gpu;
         if (!demotable(t, g)) continue;
+        // Cooldown: avoid bouncing recently-promoted active-scene textures back into demotion after urgent_idle_s (10 s)
+        // while VRAM is under 96% (emergency OOM territory still allows demoting them).
+        if (pct < 96 && g->promoted_ms) {
+            const uint32_t since_prom = now - g->promoted_ms;
+            if (since_prom < 30000u) continue;
+        }
         const uint32_t age = now - g->seen_ms.load(std::memory_order_relaxed);
         if (age < idle_ms || age > 0x80000000u) continue;
-        cand.emplace_back(age, t);
+        uint32_t k = 0;
+        while (k + 1 < g->levels && std::max(level_extent(g->base, k).width, level_extent(g->base, k).height) > static_cast<uint32_t>(cfg.dim)) ++k;
+        const uint64_t kept = k > 0 ? std::max<uint64_t>(g->est_bytes >> (2 * k), 1) : g->est_bytes;
+        const uint64_t est_save = g->est_bytes > kept ? g->est_bytes - kept : 0;
+        const gfx::ImageBlockInfo bi = device().image_block_info(g->img);
+        ResidCandidate rc;
+        rc.tag = cand_tex.size();
+        rc.age_ms = age;
+        rc.est_save_bytes = est_save;
+        rc.block_id = bi.block_id;
+        rc.alloc_bytes = bi.alloc_bytes;
+        rc.block_bytes = bi.block_bytes;
+        rc.block_allocs = bi.block_allocs;
+        rc.isolated = bi.isolated;
+        cand_tex.push_back(t);
+        cand.push_back(rc);
     }
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    uint64_t freed = 0;
+    const ResidSelectPlan plan = select_residency_demotions(cand, want_live, want_os, want, 400);
+    struct BlockTrack { uint32_t target = 0, done = 0; uint64_t bytes = 0; };
+    std::unordered_map<uint64_t, BlockTrack> btrack;
+    uint64_t freed = 0, emptied_os_bytes = 0;
+    uint32_t emptied_blocks = 0;
     int n = 0;
-    for (auto& [age, t] : cand) {
-        if (freed >= want || n >= 400) break;
+    for (size_t tag : plan.tags) {
+        Texture* t = cand_tex[tag];
+        const ResidCandidate& rc = cand[tag];
         const uint64_t saved = tex_demote(t, t->gpu, f);
         if (!saved) continue;
         freed += saved;
@@ -2232,12 +2553,38 @@ void tex_residency_tick(Frame& f) {
         g_gauge_demoted.add(1);
         g_gauge_demoted_mb.add(static_cast<int64_t>(saved >> 20));
         g_gauge_demotions.add(1);
+        if (rc.isolated && rc.block_id != 0 && rc.block_allocs > 0) {
+            BlockTrack& bt = btrack[rc.block_id];
+            bt.target = rc.block_allocs;
+            bt.bytes = rc.block_bytes;
+            if (++bt.done == bt.target) {
+                ++emptied_blocks;
+                emptied_os_bytes += bt.bytes;
+            }
+        }
     }
-    static int logged = 0;
-    if (n && (logged++ < 40 || logged % 50 == 0))
-        NXLOG_I(kTag, "residency: video memory at %d%% of the %.2f GiB budget: %d textures unused for %u s and more demoted (%.0f MB given back; %zu demoted "
-                      "in all, %d of %zu candidates)%s", pct, static_cast<double>(budget) / (1024.0 * 1024.0 * 1024.0), n, idle_ms / 1000,
-                static_cast<double>(freed) / (1024.0 * 1024.0), g_demoted.size(), n, cand.size(), urgent ? " [urgent]" : "");
+    schedule_residency_compact(os_pct, cfg.percent, true, &reg);
+    // one line a round (a look that demoted something) for the first 40, then every 50th: the totals count the rounds not logged too
+    static uint64_t rounds = 0, total_n = 0, total_bytes = 0;
+    if (!n) return;
+    ++rounds;
+    total_n += static_cast<uint64_t>(n);
+    total_bytes += freed;
+    if (rounds > 40 && rounds % 50 != 0) return;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    const double budget_gib = static_cast<double>(budget) / (1024.0 * kMiB);
+    char use[128];
+    if (pressure.sysram_only)
+        std::snprintf(use, sizeof use, "system RAM at %d%% (video memory at %d%% of the %.2f GiB budget)", sys_pct, std::max(live_pct, os_pct), budget_gib);
+    else
+        std::snprintf(use, sizeof use, "video memory at %d%% of the %.2f GiB budget", pct, budget_gib);
+    char blk[96] = "";
+    if (emptied_blocks > 0)
+        std::snprintf(blk, sizeof blk, ", %u blocks emptied (%.0f MB to OS)", emptied_blocks, static_cast<double>(emptied_os_bytes) / kMiB);
+    NXLOG_I(kTag, "residency: %s: %d of %zu candidates unused for %u s and more demoted (%.0f MB given back%s)%s; round %llu, %llu demotions (%.0f MB) so far, "
+                  "%zu textures demoted now%s", use, n, cand.size(), idle_ms / 1000, static_cast<double>(freed) / kMiB, blk, urgent ? " [urgent]" : "",
+            static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(total_n), static_cast<double>(total_bytes) / kMiB, g_demoted.size(),
+            rounds == 40 ? "; from here on only every 50th round is logged" : "");
 }
 
 // Once per present: the demoted textures a draw used again (everything once the marks are incomplete) are made whole, the most recently
@@ -2277,43 +2624,59 @@ void tex_residency_restore(Frame& f) {
     static uint32_t st_worst_us = 0, st_worst_wait = 0, st_last = 0, st_frames = 0, st_catchup = 0;
     size_t waiting = want.size();
     if (!want.empty() && static_cast<int32_t>(now - hold_until) >= 0) {
-        std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return static_cast<int32_t>(a.first - b.first) > 0; });
-        const bool catchup = longest >= static_cast<uint32_t>(cfg.catchup_ms);
-        const int max_n = cfg.restore_max * (catchup ? 4 : 1);
-        const uint64_t max_bytes = (static_cast<uint64_t>(cfg.restore_mb) << 20) * (catchup ? 4 : 1);
-        const auto t0 = std::chrono::steady_clock::now();
-        std::vector<size_t> done;
-        uint64_t bytes = 0;
-        for (const auto& [seen, i] : want) {
-            Demoted& d = g_demoted[i];
-            if (static_cast<int>(done.size()) >= max_n || (!done.empty() && bytes + d.full > max_bytes)) break;
-            if (!tex_promote(d.t.get(), f)) {
-                hold_until = now + 1000;
-                break;
+        int os_pct = nxrt::gfx::video_usage_percent();
+        if (os_pct >= 0) {
+            static const uint64_t test_mb = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("gfx", "residency_test_budget_mb", 0)));
+            const uint64_t real_budget = nxrt::gfx::video_budget_bytes();
+            if (test_mb && real_budget && (test_mb << 20) < real_budget) {
+                os_pct = static_cast<int>(real_budget / 100 * static_cast<uint64_t>(os_pct) / ((test_mb << 20) / 100));
             }
-            bytes += d.full;
-            const uint32_t waited = now - d.want_ms;
-            st_wait_ms += waited;
-            st_worst_wait = std::max(st_worst_wait, waited);
-            g_gauge_promotions.add(1);
-            done.push_back(i);
         }
-        if (!done.empty()) {
-            const uint32_t us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-            st_n += done.size();
-            st_bytes += bytes;
-            st_us += us;
-            st_worst_us = std::max(st_worst_us, us);
-            ++st_frames;
-            st_catchup += catchup ? 1 : 0;
-        }
-        waiting -= done.size();
-        std::sort(done.begin(), done.end(), std::greater<size_t>());   // swap-remove from the back first: the indexes stay valid
-        for (size_t i : done) {
-            g_gauge_demoted.sub(1);
-            g_gauge_demoted_mb.sub(static_cast<int64_t>(g_demoted[i].saved >> 20));
-            g_demoted[i] = std::move(g_demoted.back());
-            g_demoted.pop_back();
+        const ResidRestore budget = resid_restore(os_pct, cfg.percent, cfg.restore_max, cfg.restore_mb,
+                                                  longest >= static_cast<uint32_t>(cfg.catchup_ms));
+        if (budget.hold) {
+            hold_until = now + 1000;
+        } else {
+            std::sort(want.begin(), want.end(), [](const auto& a, const auto& b) { return static_cast<int32_t>(a.first - b.first) > 0; });
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<size_t> done;
+            uint64_t bytes = 0;
+            for (const auto& [seen, i] : want) {
+                Demoted& d = g_demoted[i];
+                if (static_cast<int>(done.size()) >= budget.max_n || (!done.empty() && bytes + d.full > budget.max_bytes)) break;
+                if (!tex_promote(d.t.get(), f)) {
+                    hold_until = now + 1000;
+                    break;
+                }
+                if (gpass_on()) {
+                    char lb[48];
+                    std::snprintf(lb, sizeof lb, "restore texture %u", d.t->id);
+                    gpass_stamp(f, "restore texture", 0, false, lb);
+                }
+                bytes += d.full;
+                const uint32_t waited = now - d.want_ms;
+                st_wait_ms += waited;
+                st_worst_wait = std::max(st_worst_wait, waited);
+                g_gauge_promotions.add(1);
+                done.push_back(i);
+            }
+            if (!done.empty()) {
+                const uint32_t us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+                st_n += done.size();
+                st_bytes += bytes;
+                st_us += us;
+                st_worst_us = std::max(st_worst_us, us);
+                ++st_frames;
+                st_catchup += budget.catchup ? 1 : 0;
+            }
+            waiting -= done.size();
+            std::sort(done.begin(), done.end(), std::greater<size_t>());   // swap-remove from the back first: the indexes stay valid
+            for (size_t i : done) {
+                g_gauge_demoted.sub(1);
+                g_gauge_demoted_mb.sub(static_cast<int64_t>(g_demoted[i].saved >> 20));
+                g_demoted[i] = std::move(g_demoted.back());
+                g_demoted.pop_back();
+            }
         }
     }
     if (st_n && now - st_last >= 10000) {
@@ -2325,6 +2688,108 @@ void tex_residency_restore(Frame& f) {
         st_n = st_bytes = st_us = st_wait_ms = 0;
         st_worst_us = st_worst_wait = st_frames = st_catchup = 0;
         st_last = now;
+    }
+}
+
+void tex_residency_compact(Frame& f) {
+    if (g_compact_pos >= g_compact_queue.size()) {
+        if (!g_compact_queue.empty()) reset_compact_wave();
+        return;
+    }
+    const uint32_t now = resid_ms();
+    static uint32_t hold_until = 0;
+    if (static_cast<int32_t>(now - hold_until) < 0) return;
+
+    constexpr int kMaxPerPresent = 12;
+    constexpr uint64_t kMaxBytesPerPresent = 16ull << 20;
+    constexpr uint32_t kMaxItemFails = 2;   // retry once after backoff, then skip the block so one failure cannot stall compaction
+
+    auto skip_block = [](uint64_t block_id) {
+        g_compact_blocked.insert(block_id);
+        while (g_compact_pos < g_compact_queue.size() && g_compact_queue[g_compact_pos].block_id == block_id) ++g_compact_pos;
+        g_compact_item_fails = 0;
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    int done = 0;
+    uint64_t bytes = 0;
+    while (g_compact_pos < g_compact_queue.size()) {
+        CompactItem& item = g_compact_queue[g_compact_pos];
+        Texture* t = item.t.get();
+        TexGpu* g = t ? t->gpu : nullptr;
+        if (!g || g != item.g || g->img.pool_gen >= g_compact_target_gen) {
+            // Destroyed, demoted, or already relocated out of the draining block: does not pin item.block_id.
+            ++g_compact_pos;
+            g_compact_item_fails = 0;
+            continue;
+        }
+        if (!relocatable(t, g)) {
+            // Still alive in this draining block (e.g. cpu_dirty or pending GPU ASTC transcode): block cannot empty this wave.
+            if (g->img.image && device().image_block_info(g->img).block_id == item.block_id) {
+                skip_block(item.block_id);
+            } else {
+                ++g_compact_pos;
+                g_compact_item_fails = 0;
+            }
+            continue;
+        }
+        if (done > 0 && (done >= kMaxPerPresent || bytes + item.alloc_bytes > kMaxBytesPerPresent)) break;
+        if (!tex_relocate(t, g, g_compact_target_gen, f)) {
+            ++g_compact_item_fails;
+            ++g_compact_wave_fails;
+            hold_until = now + 1000;
+            if (g_compact_item_fails >= kMaxItemFails) skip_block(item.block_id);
+            break;
+        }
+        ++done;
+        bytes += item.alloc_bytes;
+        g_compact_touched_blocks.insert(item.block_id);
+        g_compact_item_fails = 0;
+        ++g_compact_pos;
+    }
+    if (done > 0) {
+        const uint32_t us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        g_compact_wave_n += static_cast<uint64_t>(done);
+        g_compact_wave_bytes += bytes;
+        g_compact_wave_us += us;
+        g_compact_wave_worst_us = std::max(g_compact_wave_worst_us, us);
+        ++g_compact_wave_frames;
+    }
+    if (g_compact_pos >= g_compact_queue.size()) {
+        if (g_compact_wave_n > 0) {
+            uint32_t blocks_evacuated = 0;
+            uint64_t evacuated_bytes = 0;
+            std::unordered_set<uint64_t> seen_blocks;
+            for (const CompactItem& it : g_compact_queue) {
+                if (!seen_blocks.insert(it.block_id).second) continue;
+                if (g_compact_touched_blocks.count(it.block_id) && !g_compact_blocked.count(it.block_id)) {
+                    ++blocks_evacuated;
+                    evacuated_bytes += it.block_bytes;
+                }
+            }
+            const gfx::DemotablePoolStats ds_end = device().demotable_pool_stats();
+            const uint64_t active_added =
+                ds_end.active_block_bytes > g_compact_start_active_bytes ? ds_end.active_block_bytes - g_compact_start_active_bytes : 0;
+            constexpr double kMiB = 1024.0 * 1024.0;
+            if (g_compact_blocked.empty() && g_compact_wave_fails == 0) {
+                NXLOG_I(kTag,
+                        "residency: compacted %llu textures (%.0f MB copied; %u of %u planned sparse blocks evacuated, %.0f MB vacated, %.0f MB added to active pool) in %u presents, %.2f ms/present avg, worst %.1f ms",
+                        static_cast<unsigned long long>(g_compact_wave_n), static_cast<double>(g_compact_wave_bytes) / kMiB,
+                        blocks_evacuated, g_compact_blocks_planned, static_cast<double>(evacuated_bytes) / kMiB,
+                        static_cast<double>(active_added) / kMiB, g_compact_wave_frames,
+                        static_cast<double>(g_compact_wave_us) / 1000.0 / static_cast<double>(std::max(1u, g_compact_wave_frames)),
+                        g_compact_wave_worst_us / 1000.0);
+            } else {
+                NXLOG_I(kTag,
+                        "residency: compacted %llu textures (%.0f MB copied; %u of %u planned sparse blocks evacuated, %.0f MB vacated, %.0f MB added to active pool, %zu blocks skipped, %u alloc failures) in %u presents, %.2f ms/present avg, worst %.1f ms",
+                        static_cast<unsigned long long>(g_compact_wave_n), static_cast<double>(g_compact_wave_bytes) / kMiB,
+                        blocks_evacuated, g_compact_blocks_planned, static_cast<double>(evacuated_bytes) / kMiB,
+                        static_cast<double>(active_added) / kMiB, g_compact_blocked.size(), g_compact_wave_fails, g_compact_wave_frames,
+                        static_cast<double>(g_compact_wave_us) / 1000.0 / static_cast<double>(std::max(1u, g_compact_wave_frames)),
+                        g_compact_wave_worst_us / 1000.0);
+            }
+        }
+        reset_compact_wave();
     }
 }
 
@@ -2525,6 +2990,98 @@ bool gpu_untile_impl(Texture* t, TexGpu& g, Frame& f, const char** why, bool may
     e.serial = f.serial;
     return true;
 }
+
+// Remakes a transcoded BC5 image in place when its storage content no longer has a usable BC5 cache entry (#177).
+// Chooses the new format from the new content (RGBA8 entry, BC1 if active and opaque, or BC7) without BC5. Mutating
+// TexGpu in place keeps aliases (refs > 1), texture_detail / residency drops, and pool_texture_remade() consistent.
+bool tex_remake_from_bc5(Texture* t, TexGpu* g) {
+    if (!t || !g || g->failed || !g->transcoded || g->format != VK_FORMAT_BC5_UNORM_BLOCK || g->sparse || !g->fmt) return false;
+    Shape is = shape_of(*t);
+    is.base = g->base;
+    is.levels = g->levels;
+    is.layers = g->layers;
+    const VkFormat bc7_format = g->fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    const VkFormat entry = cache_entry_format(*t, astc_bc1_active_impl(), texprep::async_standin(), /*allow_bc5=*/false);
+    const VkFormat want = entry != VK_FORMAT_UNDEFINED ? entry : bc7_format;
+    const VkFormat alt = entry != VK_FORMAT_UNDEFINED ? bc7_format : VK_FORMAT_UNDEFINED;
+    VkFormat chosen = VK_FORMAT_UNDEFINED;
+    for (VkFormat c : {want, alt}) {
+        if (c == VK_FORMAT_UNDEFINED || c == VK_FORMAT_BC5_UNORM_BLOCK) continue;
+        if (device().image_supported(make_desc(is, c, VK_IMAGE_USAGE_SAMPLED_BIT, base_flags(is, c)))) {
+            chosen = c;
+            break;
+        }
+    }
+    if (chosen == VK_FORMAT_UNDEFINED) return false;
+    VkImageCreateFlags flags = base_flags(is, chosen);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    const auto add = [&](VkImageUsageFlags bit) {
+        if (device().image_supported(make_desc(is, chosen, usage | bit, flags))) usage |= bit;
+    };
+    add(VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    add(VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!is_block_format(chosen)) {
+        add(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        add(VK_IMAGE_USAGE_STORAGE_BIT);
+        const VkFormat unorm = is_srgb(chosen) ? srgb_partner(chosen) : VK_FORMAT_UNDEFINED;
+        if (!(usage & VK_IMAGE_USAGE_STORAGE_BIT) && unorm != VK_FORMAT_UNDEFINED && (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
+            device().image_supported(make_desc(is, unorm, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags)) &&
+            device().image_supported(make_desc(is, chosen, usage | VK_IMAGE_USAGE_STORAGE_BIT, flags | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))) {   // as above
+            flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+            usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        }
+    }
+    gfx::ImageDesc nd = make_desc(is, chosen, usage, flags);
+    if (g->demoted_ms) {
+        nd.pool = gfx::ImagePool::Demoted;
+    } else if (g->img.pool != gfx::ImagePool::Default) {
+        nd.pool = g->img.pool;
+        nd.approx_bytes = g->est_bytes;
+    }
+    gfx::Image ni;
+    std::string err;
+    if (device().create_image(nd, &ni, &err) != VK_SUCCESS) {
+        NXLOG_W(kTag, "texture %u: cannot remake BC5 image as VkFormat %d (%s)", t->id, static_cast<int>(chosen), err.c_str());
+        return false;
+    }
+    gfx::Image old = g->img;
+    if (g->presented) device().wait_idle();
+    g->presented = false;
+    std::vector<VkImageView> views;
+    for (auto& kv : g->views) views.push_back(kv.second);
+    g->views.clear();
+    g->last_view = VK_NULL_HANDLE;
+    g->last_key = {};
+    g->last_req_view = VK_NULL_HANDLE;
+    g->sampled_formats.clear();
+    g->last_sampled_fmt = VK_FORMAT_MAX_ENUM;
+    defer_destroy([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    g->img = ni;
+    g->image_id = next_image_id();
+    g->format = chosen;
+    g->usage = usage;
+    g->create_flags = flags;
+    g->create_known = true;
+    g->mutable_fmt = srgb_partner(chosen) != VK_FORMAT_UNDEFINED || bit_alias_class(chosen);
+    g->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    g->uploaded = false;
+    g->gpu_written = false;
+    const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+    if (is_block_format(chosen))
+        g->est_bytes = estimate_image_bytes(is.base, is.levels, is.layers, is.samples, 4, 4, bc8 ? 8 : 16);
+    else
+        g->est_bytes = estimate_image_bytes(is.base, is.levels, is.layers, is.samples, 1, 1, 4);
+    t->image_format.store(static_cast<uint32_t>(chosen), std::memory_order_release);
+    for (const Ref<Texture>& b : g->borrowers)
+        b->image_format.store(static_cast<uint32_t>(chosen), std::memory_order_release);
+    pool_texture_remade(t);
+    NXLOG_I(kTag, "texture %u: BC5 image remade as VkFormat %d (%ux%u, %u levels, %u layers): content has no BC5 cache entry",
+            t->id, static_cast<int>(chosen), is.base.width, is.base.height, is.levels, is.layers);
+    return true;
+}
 }  // namespace
 
 // The caller copies or clears the image, so it needs the real content now: a stand-in would end up in the copy ([nvn] tex_async).
@@ -2543,6 +3100,9 @@ void tex_ensure_current(Texture* t, Frame& f) {
     NXFT_MIN("tex.ensure", 30000);
     TexGpu* g = tex_or_null(t);
     if (!g || g->depth) return;
+    // Keep image_format in sync if another live alias sharing this TexGpu remade the image in place.
+    if (t->image_format.load(std::memory_order_relaxed) != static_cast<uint32_t>(g->format))
+        t->image_format.store(static_cast<uint32_t>(g->format), std::memory_order_release);
     if (t->b.samples > 1 || target_is_multisample(t->b.target)) return;   // multisampled images are only ever rendered
     if (t->overflow) {   // host-backed storage (nvn_core.h): no bytes in the game's memory; the image starts cleared, then only the GPU writes it
         t->cpu_dirty.store(false);
@@ -2647,10 +3207,12 @@ void tex_ensure_current(Texture* t, Frame& f) {
     caps.upgrade = true;
     caps.bc1 = astc_bc1_active_impl();
     caps.image_format = g->format;
-    caps.gpu_astc = astc_gpu_enabled(false);   // [gfx] astc_gpu: a texture without a cache entry comes as its ASTC blocks, transcoded below
-    if (caps.gpu_astc) {
+    caps.level_drop = g->drop;
+    caps.gpu_astc_mask = astc_gpu_enabled_mask(false);   // [gfx] astc_gpu: a texture without a cache entry comes as its ASTC blocks, transcoded below
+    if (caps.gpu_astc_mask) {
         caps.upgrade = astc_gpu_upgrade();
-        caps.skip_entries = astc_gpu_skip_entries();   // [gfx] astc_gpu_cache_read: a fast GPU transcodes again rather than read BC7 / BC1 entries
+        caps.skip_entries_mask = astc_gpu_skip_entries() ? caps.gpu_astc_mask : 0;   // [gfx] astc_gpu_cache_read: a fast GPU transcodes again rather than read BC7 / BC1 entries
+        caps.skip_entry_probe = astc_gpu_probe_entry;
     }
     // Reused from upload to upload (render thread): prepare_texture writes into the data buffer it already has, so a first visit's hundreds
     // of megabytes of untiles and stand-ins stop paging in fresh memory per texture (page faults and zeroing on the render thread). A buffer
@@ -2680,11 +3242,11 @@ void tex_ensure_current(Texture* t, Frame& f) {
     }
     if (took) {     // prepared in the background from the current storage content (nvn_texprep.h)
         if (to_f16) r11g11b10f_to_f16(prep);
-        if (prep.format == g->format) {
+        if (prep.format == g->format && prep.level_drop <= g->drop) {
             content_hash = take_hash;
             have_hash = true;
             ok = from_job = true;
-        } else {                               // another image format than the one it was made for (a fallback format): prepare it again
+        } else {                               // another image format or missing top mips (level_drop > g->drop): prepare it again
             reset_prep();
             if (staged) device().destroy_buffer(staged);
             staged = gfx::Buffer{};
@@ -2718,6 +3280,27 @@ void tex_ensure_current(Texture* t, Frame& f) {
         if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
         else if (ok && !prep.transcoded) g_rt_untile_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);   // BCn / uncompressed: a CPU untile
     }
+    // A BC5 image whose storage was rewritten with content that has no readable BC5 cache entry (#177): remake the image in a format
+    // chosen from the new content (BC7, BC1, or an RGBA8 entry) and prepare again, rather than clearing the texture to zero.
+    if (g->transcoded && g->format == VK_FORMAT_BC5_UNORM_BLOCK && ((!ok && prep.bc5_unavailable) || (ok && prep.format != g->format))) {
+        if (tex_remake_from_bc5(t, g)) {
+            if (staged) {
+                device().destroy_buffer(staged);
+                staged = gfx::Buffer{};
+            }
+            reset_prep();
+            from_job = false;
+            caps.image_format = g->format;
+            caps.provisional = texprep::wants_provisional(t);
+            caps.standin_first = caps.provisional && !texprep::exact_thread() && (!t->vpool || !g->uploaded) && texprep::async_standin();
+            static const bool standin_rows = nxrt::config_get_bool("nvn", "standin_rows", true);
+            caps.compact_standin = caps.standin_first && standin_rows && !g->sparse;
+            nxrt::HitchTimer ht_prep(nxrt::kHpRenderTexPrep);
+            ok = prepare_texture(*t, caps, prep);
+            g_rt_prep_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+            if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        }
+    }
     // [gfx] astc_gpu (nvn_astc_gpu.h): the texture came as its ASTC blocks. The GPU decodes and encodes them in this submission, or, when the
     // present's budget is used up, in a later one: the image then shows the CPU's quick stand-in until its turn, or what it showed before.
     bool gpu_queued = false;
@@ -2745,10 +3328,20 @@ void tex_ensure_current(Texture* t, Frame& f) {
         gpu_queued = r == AstcGpu::Deferred;
         reset_prep();
         from_job = false;
-        caps.gpu_astc = false;
-        caps.skip_entries = caps.skip_entries && gpu_queued;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
+        caps.gpu_astc_mask = 0;
+        caps.skip_entries_mask = gpu_queued ? caps.skip_entries_mask : 0;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
+        caps.skip_entry_probe = nullptr;
         caps.provisional = gpu_queued || texprep::wants_provisional(t);
-        ok = prepare_texture(*t, caps, prep);
+        caps.standin_first = gpu_queued || (caps.provisional && !texprep::exact_thread() && (!t->vpool || !g->uploaded) && texprep::async_standin());
+        static const bool standin_rows = nxrt::config_get_bool("nvn", "standin_rows", true);
+        caps.compact_standin = caps.standin_first && standin_rows && !g->sparse;
+        {
+            nxrt::HitchTimer ht_prep(nxrt::kHpRenderTexPrep);
+            ok = prepare_texture(*t, caps, prep);
+        }
+        g_rt_prep_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        else if (ok && !prep.transcoded) g_rt_untile_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
     }
     if (ok && to_f16 && prep.format != g->format) r11g11b10f_to_f16(prep);   // a float16_scene image
     be::tx_mark("tx.use", t);
@@ -2759,7 +3352,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
                     static_cast<unsigned long long>(t->storage_size >> 10), t->vpool ? " sparse" : "", static_cast<unsigned>(t->prep_sched.load()), static_cast<unsigned>(t->prep_gen.load()),
                     from_job ? "background" : "render thread", static_cast<double>(ft::now_ns() - t_prep0) * 1e-6);
     }
-    if (!ok || prep.format != g->format || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    if (!ok || prep.format != g->format || prep.level_drop > g->drop || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         NXLOG_E(kTag, "texture %u: not uploaded (%s): the image is cleared", t->id,
                 !ok ? prep.error.c_str() : "the image format differs from the storage format or the image cannot be written");
         if (staged) device().destroy_buffer(staged);
@@ -2786,7 +3379,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
     nxrt::hitch_phase_add(nxrt::kHpRenderTexStaging, nxrt::hitch_ticks() - t_stage0);
     std::vector<VkBufferImageCopy> regions;
     regions.reserve(prep.level.size());
-    for (uint32_t i = g->drop; i < prep.level.size() && i - g->drop < g->levels; ++i) {   // the levels the image has ([gfx] texture_detail)
+    const uint32_t skip = g->drop - prep.level_drop;
+    for (uint32_t i = skip; i < prep.level.size() && i - skip < g->levels; ++i) {   // the levels the image has ([gfx] texture_detail)
         const PreparedLevel& pl = prep.level[i];
         if (!pl.rows.empty()) {                  // a compact stand-in level: each block row from its (shared) row of blocks
             const uint32_t bh = (pl.height + 3) / 4;
@@ -2794,18 +3388,24 @@ void tex_ensure_current(Texture* t, Frame& f) {
                 for (uint32_t by = 0; by < bh; ++by) {
                     VkBufferImageCopy r = {};
                     r.bufferOffset = st.offset + pl.rows[static_cast<size_t>(layer) * bh + by];
-                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, layer, 1};
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - skip, layer, 1};
                     r.imageOffset = {0, static_cast<int32_t>(by * 4), 0};
                     r.imageExtent = {pl.width, std::min<uint32_t>(4, pl.height - by * 4), 1};
                     regions.push_back(r);
                 }
             continue;
         }
-        VkBufferImageCopy r = {};
-        r.bufferOffset = st.offset + pl.offset;
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, 0, g->layers};
-        r.imageExtent = {pl.width, pl.height, pl.depth};
-        regions.push_back(r);
+        // Some drivers lose the last block column when a partial compressed mip is copied in one multi-layer region.
+        const bool split = g->layers > 1 && (pl.width % prep.block_w || pl.height % prep.block_h);
+        const uint32_t copies = split ? g->layers : 1;
+        const uint64_t layer_bytes = pl.size / g->layers;
+        for (uint32_t layer = 0; layer < copies; ++layer) {
+            VkBufferImageCopy r = {};
+            r.bufferOffset = st.offset + pl.offset + static_cast<uint64_t>(layer) * layer_bytes;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - skip, layer, split ? 1u : g->layers};
+            r.imageExtent = {pl.width, pl.height, pl.depth};
+            regions.push_back(r);
+        }
     }
     copy_regions_to_image(f, *g, st.buffer, regions);
     if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
@@ -2821,12 +3421,23 @@ void tex_ensure_current(Texture* t, Frame& f) {
 
 bool tex_copy_buffer_regions(Texture* t, Frame& f, VkBuffer buf, const std::vector<VkBufferImageCopy>& regions) {
     TexGpu* g = t && t->gpu && !t->gpu->failed ? t->gpu : nullptr;
-    if (!g || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || regions.empty()) return false;
+    if (!g || !g->img.image || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || regions.empty()) return false;
+    for (const VkBufferImageCopy& r : regions) {
+        if (r.imageSubresource.mipLevel >= g->levels ||
+            r.imageSubresource.baseArrayLayer + r.imageSubresource.layerCount > g->layers)
+            return false;
+        const VkExtent3D e = level_extent(g->base, r.imageSubresource.mipLevel);
+        if (r.imageOffset.x < 0 || r.imageOffset.y < 0 || r.imageOffset.z < 0 ||
+            static_cast<uint32_t>(r.imageOffset.x) + r.imageExtent.width > e.width ||
+            static_cast<uint32_t>(r.imageOffset.y) + r.imageExtent.height > e.height ||
+            static_cast<uint32_t>(r.imageOffset.z) + r.imageExtent.depth > std::max(1u, e.depth))
+            return false;
+    }
     copy_regions_to_image(f, *g, buf, regions);
     return true;
 }
 
-const void* tex_gpu_identity(Texture* t) { return t && t->gpu && !t->gpu->failed ? t->gpu : nullptr; }
+uint64_t tex_gpu_identity(Texture* t) { return t && t->gpu && !t->gpu->failed && t->gpu->img.image ? t->gpu->image_id : 0; }
 
 void tex_transition(Texture* t, Frame& f, VkImageLayout layout) {
     TexGpu* g = tex_or_null(t);
@@ -2874,6 +3485,8 @@ VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
 
+uint32_t tex_image_levels(Texture* t) { return (t && t->gpu && !t->gpu->failed) ? t->gpu->levels : 0; }
+
 uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }
@@ -2888,6 +3501,52 @@ bool tex_first_upload_deferrable(Texture* t) {
         return lazy && active() && !t->destroyed.load(std::memory_order_relaxed) && t->fmt->aspect == kAspectColor && t->b.samples <= 1 && !texture_registry_find_alias(t);
     }
     return !g->failed && !g->uploaded && !g->gpu_written && !g->depth && !g->promoted && g->scale == 1.0f;
+}
+
+bool tex_early_upload_ok(Texture* t) {
+    if (!tex_first_upload_deferrable(t) || !t->mem || t->vpool) return false;
+    const TexGpu* g = t->gpu;
+    return !g || (!g->sparse && g->layout == VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
+// [nvn] load_uploads_ms (default 16; 0 = off): while a loading screen shows (the frame limiter's loading state), the first uploads of
+// registered asset textures whose background preparation is done go in, up to this much render-thread time a present, at the start of
+// the submission (no pass is open there). The load-in frame and the ones after it then find most of the area's textures ready instead
+// of uploading them between their draws. Only textures nothing has used yet (tex_early_upload_ok) and whose prepared result waits
+// (texprep::has_result): no CPU transcode or untile here.
+namespace {
+std::atomic<uint64_t> g_load_uploads{0};
+const bool g_load_uploads_hitch = (nxrt::hitch_add_counter("load_uploads", []() -> uint64_t { return g_load_uploads.load(std::memory_order_relaxed); }), true);
+}  // namespace
+
+void tex_load_uploads(Frame& f) {
+    static const int64_t budget_ms = std::clamp<int64_t>(nxrt::config_get_int("nvn", "load_uploads_ms", 16), 0, 1000);
+    if (budget_ms <= 0 || !nxrt::frame_limiter_loading()) return;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(budget_ms);
+    std::unordered_set<const Texture*> reg;
+    pool_registered_textures(reg);
+    uint64_t n = 0;
+    uint32_t scanned = 0;
+    for (const Texture* ct : reg) {
+        if ((++scanned & 255) == 0 && std::chrono::steady_clock::now() >= until) break;
+        Texture* t = const_cast<Texture*>(ct);
+        if (!tex_early_upload_ok(t) || !texprep::has_result(t)) continue;
+        if (std::chrono::steady_clock::now() >= until) break;
+        tex_ensure_current(t, f);
+        tex_transition(t, f, tex_sampled_layout(t));
+        ++n;
+    }
+    if (!n) return;
+    static uint64_t total = 0;
+    static uint32_t logged_at = 0;
+    total += n;
+    g_load_uploads.fetch_add(n, std::memory_order_relaxed);
+    const uint32_t now = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed));
+    if (now - logged_at >= 300) {
+        logged_at = now;
+        NXLOG_I(kTag, "loading screens: %llu textures uploaded ahead so far (%zu registered now; [nvn] load_uploads_ms)", static_cast<unsigned long long>(total),
+                reg.size());
+    }
 }
 
 bool tex_first_upload_uncompressed_deferrable(Texture* t) {
@@ -2913,6 +3572,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     if (!g) return VK_NULL_HANDLE;
     g->sampled_at.store(static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)) + 1, std::memory_order_relaxed);
     if (!g_resid_pool_view) g->seen_ms.store(resid_ms(), std::memory_order_relaxed);   // a binding's view is a use; a pool descriptor is not
+    if (g->last_req_view && g->last_req == req) return g->last_req_view;
     const bool is3d = g->type == VK_IMAGE_TYPE_3D;
     const uint32_t total_layers = is3d ? g->base.depth : g->layers;   // 3D images: the slices are the layers of 2D views
     // NVN levels to image levels: an image stored without its top level ([gfx] texture_detail) answers a view that starts there from
@@ -2976,7 +3636,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     // Check the actual alias format, rather than only the image's original format. view_for
     // can restrict inherited usages, but a descriptor must still have sampled-image usage.
     // Cache per image/device; this is also called for every pool descriptor refresh.
-    static const bool lean = nxrt::config_get_bool("nvn", "lean_draws", !nxrt::gfx::gpu_quirks().igpu_compat);   // the last format's answer without the map (a property of the format)
+    static const bool lean = nxrt::config_get_bool("nvn", "lean_draws", true);   // the last format's answer without the map (a property of the format)
     if (!lean || g->last_sampled_fmt != fmt) {
         auto [feature, inserted] = g->sampled_formats.try_emplace(fmt, false);
         if (inserted) {
@@ -2988,7 +3648,38 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
         g->last_sampled_ok = feature->second;
     }
     if (!g->last_sampled_ok) return bad_view(*t, "view format does not support sampling");
-    return view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
+    VkImageView v = view_for(*g, req.type, bl, nl, bly, nly, fmt, asp, req.swizzle);
+    if (v) {
+        g->last_req = req;
+        g->last_req_view = v;
+    }
+    return v;
+}
+
+VkImageView tex_bind_sampled(Texture* t, const ViewRequest& req, VkImageLayout* out_layout, VkImageAspectFlags* out_aspect) {
+    TexGpu* g = tex_or_null(t);
+    if (!g) return VK_NULL_HANDLE;
+    if (g->layout == VK_IMAGE_LAYOUT_UNDEFINED && tex_first_upload_deferrable(t)) return VK_NULL_HANDLE;
+    const uint32_t cur_p = static_cast<uint32_t>(counters().presents.load(std::memory_order_relaxed)) + 1;
+    if (g->sampled_at.load(std::memory_order_relaxed) != cur_p) {
+        g->sampled_at.store(cur_p, std::memory_order_relaxed);
+        if (!g_resid_pool_view) g->seen_ms.store(resid_ms(), std::memory_order_relaxed);
+    }
+    VkImageView v = (g->last_req_view && g->last_req == req) ? g->last_req_view : tex_sampled_view(t, req);
+    if (v) {
+        *out_layout = g->layout == VK_IMAGE_LAYOUT_GENERAL
+                          ? VK_IMAGE_LAYOUT_GENERAL
+                          : (g->depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        *out_aspect = g->aspect;
+    }
+    return v;
+}
+
+bool tex_needs_sampled_prepare(Texture* t) {
+    if (!t || !t->gpu || t->gpu->failed) return false;
+    if (t->cpu_dirty.load(std::memory_order_relaxed)) return true;
+    const VkImageLayout want = t->gpu->depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return t->gpu->layout != want;
 }
 
 uint8_t tex_int_sampler_component(Texture* t, VkFormat requested) {
@@ -3188,6 +3879,26 @@ VkSampler sampler_for(const SamplerInfo& game_sampler) {
     return v;
 }
 
+void tex_release(Texture* t) {
+    t->released = true;
+    TexGpu* img = t->gpu;
+    if (!img) return;
+    t->gpu = nullptr;
+    pool_texture_remade(t);
+    destroy_texture_gpu(img);
+    if (--img->owners > 0) return;
+    // No live texture holds the image any more. A finalized one still drawn through it (a pool entry the game has not registered again) lets
+    // go too, or the image would stay for as long as that entry does (#174: sets of 8192 x 8192 shadow maps piled up until video memory ran
+    // out). Its entry then reads the dummy, or the image of the next live texture on the storage.
+    std::vector<Ref<Texture>> borrowers;
+    borrowers.swap(img->borrowers);
+    for (const Ref<Texture>& b : borrowers) {
+        b->gpu = nullptr;
+        pool_texture_remade(b.get());
+        destroy_texture_gpu(img);
+    }
+}
+
 void tex_destroy(TexGpu* g) {
     if (!g) return;
     if (--g->refs > 0) return;   // another texture object over the same storage still uses the image
@@ -3196,6 +3907,7 @@ void tex_destroy(TexGpu* g) {
         if (!g_live_set.erase(g)) return;   // already destroyed by tex_shutdown
     }
     g_gauge_textures_live.sub(1);
+    for (const Ref<Texture>& b : g->borrowers) b->gpu = nullptr;   // still listed only at shutdown
     if (g->presented) device().wait_idle();
     for (auto& kv : g->views) { vkDestroyImageView(vkdev(), kv.second, nullptr); vk_gauge_image_views().sub(1); }
     g->views.clear();
@@ -3315,6 +4027,8 @@ TexStats tex_stats() {
 // Frees every cached object this module made (samplers, dummy views and images). Render thread, device idle, no texture alive:
 // called by the tests before shutdown_for_test (the back end's teardown does not call it yet).
 void tex_shutdown() {
+    reset_compact_wave();
+    g_compact_target_gen = 0;
     texup::shutdown();                // the cache upgrade threads stop (their work is dropped, never half written)
     texprep::release_staging();       // upload buffers of finished background results belong to the device that is going away
     astc_gpu_shutdown();              // [gfx] astc_gpu: its pipelines, scratch buffer and queued textures
@@ -3631,51 +4345,85 @@ void mark_texture_cpu_dirty(Texture* t) {
 void texture_bound(Texture* t) { texprep::on_bound(t); }
 void texture_registered(Texture* t) { texprep::on_registered(t); }
 
-// Copies every level of a render target back into the game's storage (block-linear, tiled with tegra::tile). Only when the GPU
-// image holds the newest data: it exists, it was written by the GPU (or uploaded) and the CPU did not write since. Pitch-linear,
-// transcoded, depth and format-fallback textures are not read back.
+// Copies every present level of a GPU-written image back into the game's storage (block-linear, tiled with tegra::tile /
+// tegra::tile_level). Only when the GPU image holds newer data than the CPU storage: it exists, the GPU wrote to it, and the
+// CPU did not write since. Pitch-linear, transcoded, depth and format-fallback textures are not read back. When the image drops
+// top mip levels (g->drop > 0, e.g. [gfx] texture_detail = half, pressure_detail, or residency demotion), only the present levels
+// are read back and tiled into their storage slots, preserving the original CPU bytes of the omitted top levels.
 bool download_texture(Texture* t) {
     if (!t || !active() || !t->mem || !t->fmt || !t->block_linear) return false;
     if (t->cpu_dirty.load()) return false;
     const TexLayout L = compute_texture_layout(t->b);
-    if (!L.valid || !L.block_linear) return false;
-    const uint64_t size = L.layout.linear_size;
+    if (!L.valid || !L.block_linear || L.layout.levels.size() < L.levels) return false;
+    if (t->storage_size && t->storage_size < L.layout.tiled_size) return false;
 
     finish();   // earlier submissions must be done before the copy reads the image
     gfx::Buffer rb;
+    uint32_t first_level = 0, end_level = 0;
+    uint64_t base_off = 0, rb_size = 0;
     run_frame_sync([&](Frame& f) {
         // The image's state (made again, rescaled, its layout) belongs to the render thread: it is looked at here, in the job.
         TexGpu* g = t->gpu;
         if (!g || g->failed || g->depth || g->transcoded || g->sparse || g->format != t->fmt->vk) return;
+        const nxrt::nvn::TextureReadbackRange range = nxrt::nvn::texture_readback_range(g->gpu_written, L.levels, g->levels, g->drop);
+        if (!range.run) return;
         if (g->scale != 1.0f) {
             static int logged = 0;
             if (logged++ < 10) NXLOG_W(kTag, "texture %u: a scaled render target is not read back into game memory", t->id);
             return;
         }
+        if (g->layers != L.desc.layers) return;
         if (!(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || g->layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
-        if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
+        const uint64_t lo = L.layout.levels[range.first_level].linear_offset;
+        const uint64_t hi = (range.end_level < L.layout.levels.size()) ? L.layout.levels[range.end_level].linear_offset : L.layout.linear_size;
+        if (hi <= lo) return;
+        std::vector<VkBufferImageCopy> regions;
+        regions.reserve(range.end_level - range.first_level);
+        for (uint32_t l = range.first_level; l < range.end_level; ++l) {
+            const uint32_t img_mip = l - range.first_level;
+            const tegra::LevelLayout& lv = L.layout.levels[l];
+            const VkExtent3D ie = level_extent(g->base, img_mip);
+            if (lv.width != ie.width || lv.height != ie.height || lv.depth != ie.depth) return;
+            // Split partial compressed blocks across layers to keep the final block column intact.
+            const bool split = g->layers > 1 && (lv.width % L.desc.block_w || lv.height % L.desc.block_h);
+            const uint32_t copies = split ? g->layers : 1;
+            for (uint32_t layer = 0; layer < copies; ++layer) {
+                VkBufferImageCopy r = {};
+                r.bufferOffset = lv.linear_offset - lo + static_cast<uint64_t>(layer) * lv.linear_slice_size;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, img_mip, layer, split ? 1u : g->layers};
+                r.imageExtent = ie;
+                regions.push_back(r);
+            }
+        }
+        if (device().create_buffer(hi - lo, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
             return;
+        first_level = range.first_level;
+        end_level = range.end_level;
+        base_off = lo;
+        rb_size = hi - lo;
         const VkImageLayout prev = g->layout;
         move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        std::vector<VkBufferImageCopy> regions;
-        for (uint32_t l = 0; l < L.levels; ++l) {
-            const tegra::LevelLayout& lv = L.layout.levels[l];
-            VkBufferImageCopy r = {};
-            r.bufferOffset = lv.linear_offset;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, g->layers};
-            r.imageExtent = {lv.width, lv.height, lv.depth};
-            regions.push_back(r);
-        }
         vkCmdCopyImageToBuffer(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
                                regions.data());
         move_layout(f, *g, prev);
     });
     if (!rb) return false;
     device().invalidate_buffer(rb);
-    std::vector<uint8_t> lin(static_cast<size_t>(size));
-    std::memcpy(lin.data(), rb.mapped, static_cast<size_t>(size));
+    std::vector<uint8_t> lin(static_cast<size_t>(rb_size));
+    std::memcpy(lin.data(), rb.mapped, static_cast<size_t>(rb_size));
     device().destroy_buffer(rb);
-    tegra::tile(L.desc, L.layout, lin.data(), t->mem);
+    if (first_level == 0 && end_level == L.levels) {
+        tegra::tile(L.desc, L.layout, lin.data(), t->mem);
+    } else {
+        for (uint32_t l = first_level; l < end_level; ++l) {
+            const tegra::LevelLayout& lv = L.layout.levels[l];
+            for (uint32_t layer = 0; layer < L.desc.layers; ++layer) {
+                uint8_t* dst_tile = t->mem + layer * L.layout.tiled_layer_stride + lv.tiled_offset;
+                std::memset(dst_tile, 0, static_cast<size_t>(lv.tiled_size));
+                tegra::tile_level(L.desc, lv, lin.data() + (lv.linear_offset - base_off) + layer * lv.linear_slice_size, dst_tile);
+            }
+        }
+    }
     return true;
 }
 
@@ -3798,6 +4546,174 @@ void buffer_views_forget(VkBuffer buffer) {
 }
 
 }  // namespace gpu
+
+// The working set outside the game's heap by kind of memory, the largest private allocations, and the process heaps (the C++ allocator's).
+// One VirtualQuery walk of the address space and a residency sample every 64 KiB of what is committed.
+void log_ram_outside_heap(const char* why, uint64_t hb, uint64_t hs) {
+    constexpr uint64_t kStep = 64ull << 10;
+    enum { kGuest, kImage, kMapped, kPrivate, kRegionKinds };
+    uint64_t commit[kRegionKinds] = {}, ram[kRegionKinds] = {};
+    struct Alloc { uint64_t base = 0, commit = 0, ram = 0, reserve = 0; };
+    std::vector<Alloc> priv;                        // private allocations (by allocation base), in address order
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> q;
+    std::vector<uint32_t> qi;                       // kind << 28 | index in priv + 1 (0: not private)
+    q.reserve(1 << 18);
+    uint8_t* a = nullptr;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQuery(a, &mbi, sizeof mbi) == sizeof mbi) {
+        const uint64_t lo = reinterpret_cast<uint64_t>(mbi.BaseAddress), sz = mbi.RegionSize;
+        if (mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE && !(lo >= 0x7000000000ull && lo < 0x8000000000ull)) {
+            const uint64_t ab = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+            if (priv.empty() || priv.back().base != ab) priv.push_back({ab, 0, 0, 0});
+            priv.back().reserve += sz;
+        }
+        if (mbi.State == MEM_COMMIT && !(lo >= hb && lo < hb + hs)) {
+            const int k = (lo >= 0x7000000000ull && lo < 0x8000000000ull) ? kGuest : mbi.Type == MEM_IMAGE ? kImage : mbi.Type == MEM_MAPPED ? kMapped : kPrivate;
+            commit[k] += sz;
+            uint32_t pi = 0;
+            if (k == kPrivate) {
+                const uint64_t ab = reinterpret_cast<uint64_t>(mbi.AllocationBase);
+                if (priv.empty() || priv.back().base != ab) priv.push_back({ab, 0, 0, 0});
+                priv.back().commit += sz;
+                priv.back().reserve += sz;
+                pi = static_cast<uint32_t>(priv.size());
+            }
+            for (uint64_t o = 0; o < sz; o += kStep) {
+                PSAPI_WORKING_SET_EX_INFORMATION e{};
+                e.VirtualAddress = reinterpret_cast<void*>(lo + o);
+                q.push_back(e);
+                qi.push_back(static_cast<uint32_t>(k) << 28 | pi);
+            }
+        }
+        if (lo + sz < lo || lo + sz >= 0x800000000000ull) break;
+        a = reinterpret_cast<uint8_t*>(lo + sz);
+    }
+    if (!q.empty() && QueryWorkingSetEx(GetCurrentProcess(), q.data(), static_cast<DWORD>(q.size() * sizeof q[0])))
+        for (size_t i = 0; i < q.size(); ++i) {
+            if (!q[i].VirtualAttributes.Valid) continue;
+            ram[qi[i] >> 28] += kStep;
+            if (const uint32_t pi = qi[i] & 0x0fffffffu) priv[pi - 1].ram += kStep;
+        }
+    // the process heaps (malloc / new of the runtime, the driver's own heaps)
+    uint64_t heap_commit = 0, heap_alloc = 0;
+    DWORD nh = GetProcessHeaps(0, nullptr);
+    std::vector<HANDLE> heaps(nh + 8);
+    nh = GetProcessHeaps(static_cast<DWORD>(heaps.size()), heaps.data());
+    for (DWORD i = 0; i < nh && i < heaps.size(); ++i) {
+        HEAP_SUMMARY hsum{};
+        hsum.cb = sizeof hsum;
+        if (HeapSummary(heaps[i], 0, &hsum)) { heap_commit += hsum.cbCommitted; heap_alloc += hsum.cbAllocated; }
+    }
+    std::sort(priv.begin(), priv.end(), [](const Alloc& x, const Alloc& y) { return x.ram > y.ram; });
+    const double mib = 1048576.0;
+    std::string top;
+    char buf[128];
+    uint64_t small_ram = 0, small_n = 0;
+    for (size_t i = 0; i < priv.size(); ++i) {
+        if (i < 10 && priv[i].ram >= (16ull << 20)) {
+            std::snprintf(buf, sizeof buf, "%s%.0f/%.0f of %.0f at %llx", top.empty() ? "" : ", ", priv[i].ram / mib, priv[i].commit / mib,
+                          priv[i].reserve / mib, (unsigned long long)priv[i].base);
+            top += buf;
+        } else if (priv[i].commit < (1ull << 20)) {
+            small_ram += priv[i].ram;
+            ++small_n;
+        }
+    }
+    NXLOG_I("nvn.census",
+            "%s: RAM outside the heap, in RAM / committed, MiB (sampled every 64 KiB): other guest memory (modules, stacks) %.0f / %.0f, "
+            "images (the exe, DLLs) %.0f / %.0f, mapped sections (the heap's views for pool imports among them) %.0f / %.0f, private %.0f / %.0f "
+            "in %zu allocations (the largest in RAM, in RAM/committed of reserved at base: %s; under 1 MiB each: %llu, %.0f in RAM); process heaps %u: %.0f committed, %.0f allocated",
+            why, ram[kGuest] / mib, commit[kGuest] / mib, ram[kImage] / mib, commit[kImage] / mib, ram[kMapped] / mib, commit[kMapped] / mib,
+            ram[kPrivate] / mib, commit[kPrivate] / mib, priv.size(), top.empty() ? "none of 16 MiB" : top.c_str(), (unsigned long long)small_n,
+            small_ram / mib, static_cast<unsigned>(nh), heap_commit / mib, heap_alloc / mib);
+}
+
+// The RAM census. The memory line's footprint is private commit, and the game's heap is a pagefile-backed section, so it is not in it.
+// One QueryWorkingSetEx over the heap, one address every 64 KiB, says which parts of it are in RAM; the game's pools and the texture
+// storage are counted against it.
+void log_ram_census(const char* why) {
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr uint64_t kStep = 64ull << 10;
+    struct Map {
+        uint64_t hb, hs;
+        size_t n;
+        std::vector<uint8_t> in, owner;   // owner: 0 none, else 1 + pool kind (first claim wins)
+        uint64_t kind_size[4] = {}, outside = 0;
+        bool span(uint64_t lo, uint64_t hi, size_t* a, size_t* b) const {
+            if (hi <= hb || lo >= hb + hs || lo >= hi) return false;
+            lo = std::max(lo, hb);
+            hi = std::min(hi, hb + hs);
+            *a = static_cast<size_t>((lo - hb) / kStep);
+            *b = std::min(n, static_cast<size_t>((hi - hb + kStep - 1) / kStep));
+            return true;
+        }
+    } m;
+    m.hb = mem::kHeapBase;
+    m.hs = mem::heap_reserved();
+    m.n = static_cast<size_t>(m.hs / kStep);
+    m.in.assign(m.n, 0);
+    m.owner.assign(m.n, 0);
+    bool sampled = false;
+    if (m.n) {
+        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> v(m.n);
+        for (size_t i = 0; i < m.n; ++i) v[i].VirtualAddress = reinterpret_cast<void*>(m.hb + i * kStep);
+        if (QueryWorkingSetEx(GetCurrentProcess(), v.data(), static_cast<DWORD>(m.n * sizeof v[0]))) {
+            sampled = true;
+            for (size_t i = 0; i < m.n; ++i) m.in[i] = v[i].VirtualAttributes.Valid ? 1 : 0;
+        }
+    }
+    for_each_pool_range([](uint64_t lo, uint64_t size, int kind, void* u) {
+        Map& mm = *static_cast<Map*>(u);
+        mm.kind_size[kind] += size;
+        size_t a, b;
+        if (!mm.span(lo, lo + size, &a, &b)) { mm.outside += size; return; }
+        for (size_t i = a; i < b; ++i) if (!mm.owner[i]) mm.owner[i] = static_cast<uint8_t>(1 + kind);
+    }, &m);
+    // texture storage: 1 any texture, 2 a texture whose image holds an upload of it (the RAM copy is then the source the image can be made from again)
+    std::vector<uint8_t> tex(m.n, 0);
+    uint64_t tex_size = 0;
+    for (const Ref<Texture>& r : texture_registry_all()) {
+        const Texture* t = r.get();
+        if (!t->mem || !t->storage_size) continue;
+        tex_size += t->storage_size;
+        size_t a, b;
+        const uint64_t lo = reinterpret_cast<uint64_t>(t->mem);
+        if (!m.span(lo, lo + t->storage_size, &a, &b)) continue;
+        const TexGpu* g = t->gpu;
+        const uint8_t mark = (g && !g->failed && g->img && g->uploaded) ? 2 : 1;
+        for (size_t i = a; i < b; ++i) tex[i] = std::max(tex[i], mark);
+    }
+    uint64_t heap_ram = 0, pooled = 0, kind_ram[4] = {}, tex_ram = 0, tex_up = 0;
+    for (size_t i = 0; i < m.n; ++i) {
+        if (!m.in[i]) continue;
+        heap_ram += kStep;
+        if (m.owner[i]) { kind_ram[m.owner[i] - 1] += kStep; pooled += kStep; }
+        if (tex[i]) { tex_ram += kStep; if (tex[i] == 2) tex_up += kStep; }
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof pmc;
+    GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
+    static const char* const names[4] = {"gpu only", "cpu cached", "cpu uncached", "shader code"};
+    const double mib = 1048576.0;
+    std::string kinds;
+    char buf[160];
+    for (int k = 0; k < 4; ++k) {
+        std::snprintf(buf, sizeof buf, "%s%s %.0f of %.0f", k ? ", " : "", names[k], kind_ram[k] / mib, m.kind_size[k] / mib);
+        kinds += buf;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    NXLOG_I("nvn.census",
+            "%s: RAM: process working set %.0f MiB, private %.0f MiB; game heap %.0f MiB committed, %s%.0f MiB in RAM; of it under the game's GPU "
+            "pools %.0f MiB (in RAM / pool size, MiB: %s; pools outside the heap %.0f), texture storage %.0f MiB (of %.0f; of textures whose image "
+            "is uploaded %.0f), the rest of the heap %.0f MiB; ours: texture preparation %.0f MiB, staging ring %.0f MiB, staging past the ring so "
+            "far %.0f MiB; %.1f ms",
+            why, pmc.WorkingSetSize / mib, (pmc.PrivateUsage ? pmc.PrivateUsage : pmc.PagefileUsage) / mib, mem::heap_committed() / mib, sampled ? "" : "(not sampled) ", heap_ram / mib,
+            pooled / mib, kinds.c_str(), m.outside / mib, tex_ram / mib, tex_size / mib, tex_up / mib, (heap_ram - pooled) / mib,
+            texprep::held_bytes() / mib, gpu::staging_ring_size() / mib, gpu::staging_fallback_bytes() / mib, ms);
+    // the rest of the working set: a walk of the whole address space (about 0.2 s), on a thread of its own so the render thread does not wait
+    std::string w = why;
+    std::thread([w, hb = m.hb, hs = m.hs] { log_ram_outside_heap(w.c_str(), hb, hs); }).detach();
+}
 
 bool astc_bc1_active() { return gpu::astc_bc1_active_impl(); }
 }  // namespace nxrt::nvn::be

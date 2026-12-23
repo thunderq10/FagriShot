@@ -15,7 +15,9 @@
 #include <vector>
 
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
+#include "nxrt/gauge.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "nxrt/platform.h"
@@ -83,7 +85,8 @@ struct State {
     bool on = false;
     int32_t rect[4] = {};
     VkExtent2D bb = {};
-    Pair pair[2];
+    static constexpr uint32_t kSlots = 3;   // matches max [gfx] frames_in_flight (3)
+    Pair pair[kSlots];
     uint32_t cur = 0;
     std::vector<std::pair<uint32_t, gfx::Image>> retired;
     uint64_t t0 = 0;
@@ -168,7 +171,11 @@ void open_frame(State& s) {
     sl::FrameToken* t = nullptr;
     if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
     const uint64_t t0 = FrameLimiter::now_ns();
-    s.f.reflex_sleep(*t);
+    {
+        // Reflex sleep paces the frame when DLSS-G is active; count it as limiter time so it is not billed to render thread work.
+        nxrt::HitchTimer ht(nxrt::kHpRenderLimiter);
+        s.f.reflex_sleep(*t);
+    }
     g_sleep_ns.store(FrameLimiter::now_ns() - t0, std::memory_order_relaxed);
     s.f.marker(sl::PCLMarker::eSimulationStart, *t);
     s.f.marker(sl::PCLMarker::eSimulationEnd, *t);
@@ -304,7 +311,7 @@ sl::Resource resource(const gfx::Image& i) {
 // The frame's depth and motion into the next pair of our images, flipped to the backbuffer's orientation when asked. Null: not made.
 Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     Pair& p = s.pair[s.cur];
-    s.cur ^= 1u;
+    s.cur = (s.cur + 1u) % State::kSlots;
     const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
     if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
     if (fresh) p.init = false;
@@ -342,6 +349,7 @@ void set_mode(State& s, bool on) {
     o.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
     o.queueParallelismMode = sl::DLSSGQueueParallelismMode::eBlockPresentingClientQueue;
     o.onErrorCallback = &on_api_error;
+    const WatchdogLongOp long_op(on && !s.on);
     const sl::Result r = s.f.fg_set(sl::ViewportHandle(0u), o);
     if (r != sl::Result::eOk) {
         NXLOG_E(kTag, "slDLSSGSetOptions failed (%d): frame generation off", static_cast<int>(r));
@@ -474,11 +482,9 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         ++s.n_extra_inputs;
         return;
     }
-    if (!copy_inputs(s, cb, in)) return;
-    Pair& p = s.pair[s.cur ^ 1u];
+    Pair* p = copy_inputs(s, cb, in);
+    if (!p) return;
     const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
-
-
 
     sl::FrameToken* t = nullptr;
     if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
@@ -509,7 +515,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         NXLOG_E(kTag, "slSetConstants failed (%d)", static_cast<int>(r));
         return;
     }
-    sl::Resource dep = resource(p.depth), mv = resource(p.motion);
+    sl::Resource dep = resource(p->depth), mv = resource(p->motion);
     const sl::Extent ext{0, 0, in.size.width, in.size.height};
     sl::ResourceTag tags[2] = {sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
                                sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext)};
@@ -645,14 +651,16 @@ void framegen_present_end() {
         } else if (now - s.t0 >= 2000000000ull) {
             const double sec = static_cast<double>(now - s.t0) * 1e-9;
             const uint64_t c = ffx_fg_present_count();
+            // Swapchain recreation resets FFX's present counter; avoid unsigned underflow.
+            const uint64_t shown = c >= s.ffx_count0 ? c - s.ffx_count0 : c;
             NXLOG_I(kTag, "FSR 3: %.1f game fps, %.1f shown fps (swapchain presents), generation on %u of %u frames%s", s.n_game / sec,
-                    static_cast<double>(c - s.ffx_count0) / sec, s.n_on, s.n_game,
+                    static_cast<double>(shown) / sec, s.n_on, s.n_game,
                     s.n_extra_inputs ? ", some frames had more than one DLSS evaluation" : "");
-            set_shown_ratio(s.n_game, static_cast<double>(c - s.ffx_count0), s.n_on);
-            s.win_shown = static_cast<uint32_t>(c - s.ffx_count0);
+            set_shown_ratio(s.n_game, static_cast<double>(shown), s.n_on);
+            s.win_shown = static_cast<uint32_t>(shown);
             s.win_game = s.n_game;
             s.win_game_fps = s.n_game / sec;
-            s.win_shown_fps = static_cast<double>(c - s.ffx_count0) / sec;
+            s.win_shown_fps = static_cast<double>(shown) / sec;
             s.win_measured = s.n_game > 0;
             publish_status(s);
             s.t0 = now;

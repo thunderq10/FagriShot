@@ -123,8 +123,10 @@ struct Worker {
 
 }  // namespace
 
-// Starts the watchdog with a 1 s threshold, a 50 ms poll and no ticks: it fires once and stays quiet.
+// Starts the watchdog with a 1 s threshold, a 50 ms poll and no ticks: it fires once and stays quiet. With no tick yet the start-up
+// threshold ([diag] watchdog_boot_seconds, 60 s by default) applies, so it is set to 1 s here too.
 NXTEST(fires_once_on_freeze) {
+    nxrt::config_set("diag", "watchdog_boot_seconds", "1");
     const std::string rep = temp_file("fires");
     std::remove(rep.c_str());
     const uint32_t base = nxrt::watchdog_fire_count();
@@ -147,6 +149,7 @@ NXTEST(fires_once_on_freeze) {
     CHECK_EQ(cap.calls.load(), 1);
     CHECK_EQ(nxrt::watchdog_fire_count() - base, 1u);
     nxrt::watchdog_stop();
+    nxrt::config_clear();
 
     std::string text;
     {
@@ -364,4 +367,57 @@ NXTEST(second_start_is_ignored) {
     nxrt::watchdog_stop();
     CHECK(!nxrt::watchdog_running());
     nxrt::watchdog_stop();
+}
+
+NXTEST(long_op_extends_threshold_and_rearms_on_exit) {
+    // Advance past frame 0 so the normal threshold_s applies.
+    nxrt::diag_frame_tick();
+    const uint32_t base = nxrt::watchdog_fire_count();
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.25;
+    opt.poll_ms = 20;
+    opt.report_path = "";
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+    {
+        nxrt::WatchdogLongOp op;
+        // Sleep well past opt.seconds (250 ms); boot_threshold_s (default 60 s) must keep the watchdog quiet.
+        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        CHECK_EQ(nxrt::watchdog_fire_count() - base, 0u);
+        CHECK_EQ(cap.calls.load(), 0);
+    }
+    // Exiting WatchdogLongOp must restart the normal 250 ms timer rather than firing immediately on the accumulated 350 ms.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK_EQ(nxrt::watchdog_fire_count() - base, 0u);
+    CHECK_EQ(cap.calls.load(), 0);
+    // After the fresh 250 ms timeout elapses, the watchdog fires once.
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 2000), "watchdog did not fire after WatchdogLongOp exited");
+    CHECK_EQ(nxrt::watchdog_fire_count() - base, 1u);
+    nxrt::watchdog_stop();
+}
+
+NXTEST(thread_dump_includes_named_unregistered_thread) {
+    using SetDescFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    const auto set_desc =
+        reinterpret_cast<SetDescFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+    if (!set_desc) return;  // Windows build without SetThreadDescription
+
+    volatile bool stop = false;
+    std::atomic<bool> ready{false};
+    std::thread th([&] {
+        set_desc(GetCurrentThread(), L"test-unreg-gpu");
+        ready = true;
+        watchdog_test_spin(&stop);
+    });
+    CHECK(wait_for([&] { return ready.load(); }, 2000));
+    std::this_thread::sleep_for(milliseconds(50));
+    CHECK_MSG(nxrt::symbols_load_map() > 0, "no linker map next to the exe");
+    const std::string d = nxrt::diag_thread_dump();
+    stop = true;
+    th.join();
+    CHECK_MSG(has(d, "thread test-unreg-gpu tid="), "named unregistered thread missing from the dump");
+    CHECK_MSG(has(d, "(unregistered)"), "unregistered marker missing from the dump");
+    CHECK_MSG(has(d, "watchdog_test_spin"), "unregistered thread stack frame missing from the dump");
 }

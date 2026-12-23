@@ -213,6 +213,21 @@ NXTEST(borderless_fullscreen_toggle) {
     CHECK(platform::fullscreen_mode() == platform::FullscreenMode::Windowed);
 }
 
+NXTEST(borderless_only_turns_windowed_into_borderless) {
+    Session s;
+    REQUIRE(s.ok);
+    REQUIRE(s.window);
+
+    platform::set_borderless_only(true);
+    CHECK(platform::allowed_mode(platform::FullscreenMode::Windowed) == platform::FullscreenMode::Borderless);
+    CHECK(platform::allowed_mode(platform::FullscreenMode::Exclusive) == platform::FullscreenMode::Exclusive);
+    CHECK(platform::set_fullscreen(platform::FullscreenMode::Windowed));
+    CHECK(platform::fullscreen_mode() == platform::FullscreenMode::Borderless);
+    platform::set_borderless_only(false);
+    CHECK(platform::set_fullscreen(platform::FullscreenMode::Windowed));
+    CHECK(platform::fullscreen_mode() == platform::FullscreenMode::Windowed);
+}
+
 // ---- (5) relative mouse and synthetic motion ------------------------------------------------------------------------
 
 NXTEST(relative_mouse_round_trip_and_motion) {
@@ -390,4 +405,38 @@ NXTEST(gamepad_calls_on_unknown_id) {
 
     CHECK(!platform::gamepad_rumble(bogus, 0, 0, 0));
     CHECK(!platform::gamepad_rumble(bogus, 65535, 65535, 100));
+}
+
+// ---- (10) window creation on a chosen display -----------------------------------------------------------------------
+
+NXTEST(create_window_on_monitor) {
+    Session s(false);
+    REQUIRE(s.ok);
+    const int n = platform::display_count();
+
+    if (n >= 1) {
+        platform::WindowDesc d;
+        d.width = 640;
+        d.height = 360;
+        d.monitor = 1;
+        d.hidden = true;
+        REQUIRE(platform::create_window(d));
+        CHECK_EQ(platform::window_display(), 1);
+        CHECK(platform::window_display_id() != 0u);
+        platform::destroy_window();
+        CHECK_EQ(platform::window_display_id(), 0u);
+    }
+
+    // An out-of-range monitor number falls back to the default display without failing creation.
+    platform::WindowDesc fallback;
+    fallback.width = 640;
+    fallback.height = 360;
+    fallback.monitor = n + 10;
+    fallback.hidden = true;
+    REQUIRE(platform::create_window(fallback));
+    if (n >= 1) {
+        CHECK(platform::window_display() >= 1);
+        CHECK(platform::window_display_id() != 0u);
+    }
+    platform::destroy_window();
 }

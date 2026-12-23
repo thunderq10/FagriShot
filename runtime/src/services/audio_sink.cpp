@@ -25,6 +25,7 @@ std::shared_ptr<AudioSink> g_sink;
 
 std::atomic<float> g_volume{1.0f};
 std::atomic<bool> g_muted{false};
+std::atomic<bool> g_paused{false};
 std::once_flag g_volume_once;
 
 float clamp_volume(float v) { return v < 0.0f ? 0.0f : (v > kMaxVolume ? kMaxVolume : v); }
@@ -87,11 +88,12 @@ std::shared_ptr<AudioSink> sink() {
             chosen = make_xaudio2_sink();
             if (!chosen) {
                 NXLOG_W("audio", "XAudio2 is not available: using the null sink (no sound)");
-            } else if (!chosen->open(48000, 2)) {   // the real open comes with the first frames; this only finds out whether a device is there
-                NXLOG_W("audio", "XAudio2 cannot open an output device: using the null sink (no sound)");
+            } else if (default_output_id().empty()) {
+                // No output endpoint at all. Asked through the device enumerator: building an XAudio2 engine just to find out and
+                // destroying it again crashes under Wine/Proton on hosts with a bogus device (issue #44), and the sink keeps its
+                // device from the first real open() on.
+                NXLOG_W("audio", "no audio output device: using the null sink (no sound)");
                 chosen.reset();
-            } else {
-                chosen->close();
             }
         } else if (want != "null") {
             NXLOG_W("audio", "[audio] sink = %s is not a sink name (auto, xaudio2, paced, null): using the null sink", want.c_str());
@@ -122,6 +124,18 @@ float master_volume() {
 void set_muted(bool m) { g_muted.store(m); }
 bool muted() { return g_muted.load(); }
 float effective_volume() { return g_muted.load() ? 0.0f : master_volume(); }
+
+void set_paused(bool p) {
+    g_paused.store(p, std::memory_order_release);
+    std::shared_ptr<AudioSink> s;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        s = g_sink;
+    }
+    if (s) s->set_paused(p);
+}
+
+bool paused() { return g_paused.load(std::memory_order_acquire); }
 
 void apply_boost(int16_t* pcm, uint32_t frames, uint32_t channels, float boost, uint32_t sample_rate, BoostLimiter& limiter) {
     if (!(boost > 1.0f)) {

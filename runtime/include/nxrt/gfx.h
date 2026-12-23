@@ -60,6 +60,8 @@ struct DeviceDesc {
     int headless = -1;                    // 1 no window/surface, 0 use the platform window, -1: [gfx] headless (env NXRT_GFX_HEADLESS)
 };
 
+struct VideoAllocStats;   // src/gfx/video_alloc_stats.h
+
 struct ValidationStats {
     uint64_t errors = 0, warnings = 0, infos = 0, verbose = 0;
     std::string first_error;              // text of the first error since the last reset
@@ -68,6 +70,15 @@ struct ValidationStats {
 // Upload: written by the CPU, read by the GPU in place (where the allocator likes: device-local when the usage is more than a copy source).
 // Staging: the same, always in system memory (short-lived copies of data on its way into an image or a device-local buffer).
 enum class MemoryUse { GpuOnly, Upload, Readback, Staging };   // host-visible memory is mapped persistently
+
+// Which VMA pool an image uses (vk_device.cpp). Keeping residency-demotable textures, small/non-demotable sampled textures,
+// and demoted stand-ins out of the default pool prevents long-lived allocations from pinning freed VMA blocks.
+enum class ImagePool : uint8_t {
+    Default = 0,    // render targets, depth/shadow maps, 3D/sparse/scaled images, buffers
+    Demotable,      // large sampled multi-mip 2D textures eligible for residency demotion (16/32 MiB blocks)
+    Small,          // small or non-demotable sampled textures (8/16 MiB blocks)
+    Demoted,        // [gfx] residency's demoted stand-ins (4 MiB blocks)
+};
 
 struct ImageDesc {
     VkImageType type = VK_IMAGE_TYPE_2D;
@@ -80,9 +91,8 @@ struct ImageDesc {
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     bool create_view = true;              // a view of the whole image (2D / 2D array / 3D / cube by flags and layer count)
     const char* name = nullptr;           // debug name
-    // [gfx] residency's demoted textures: placed in a pool of small blocks of their own, so they do not fill the room their whole images
-    // left in the shared blocks (which then empty and go back to the OS)
-    bool small_pool = false;
+    ImagePool pool = ImagePool::Default;
+    uint64_t approx_bytes = 0;            // optional size hint for routing oversized pool images to dedicated allocations
 };
 
 struct Image {
@@ -92,7 +102,26 @@ struct Image {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent = {};
     uint32_t mip_levels = 1, array_layers = 1;
+    ImagePool pool = ImagePool::Default;  // actual pool the allocation was placed in
+    uint32_t pool_gen = 0;                // Demotable pool generation (0: not in a generation pool)
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
+};
+
+struct ImageBlockInfo {
+    uint64_t block_id = 0;                // VkDeviceMemory handle (0: unknown)
+    uint64_t alloc_bytes = 0;             // VMA allocation size of this image
+    uint64_t block_bytes = 0;             // size of the VkDeviceMemory block holding it
+    uint32_t block_allocs = 0;            // live Device::create_image allocations in this block
+    uint32_t pool_gen = 0;                // Demotable pool generation (0: not in a generation pool)
+    bool dedicated = false;               // true when this image owns its VkDeviceMemory exclusively
+    bool isolated = false;                // true when no buffers or non-demotable images can share this block (dedicated or Demotable pool)
+};
+
+struct DemotablePoolStats {
+    uint64_t active_blocks = 0, active_block_bytes = 0, active_alloc_bytes = 0;
+    uint64_t total_blocks = 0, total_block_bytes = 0, total_alloc_bytes = 0;
+    uint32_t draining_pools = 0;
+    uint32_t current_gen = 1;
 };
 
 struct Buffer {
@@ -128,6 +157,9 @@ struct DeviceFeatures {
     bool dynamic_rendering_unused_attachments = false;
     bool transform_feedback = false, transform_feedback_queries = false;   // VK_EXT_transform_feedback (the feedback queries: transformFeedbackQueries)
     bool index_type_uint8 = false;        // VK_EXT/KHR_index_type_uint8 (8-bit index buffers, indexTypeUint8)
+    bool device_fault = false;                // VK_EXT_device_fault: after a device loss the driver can say what faulted (vk_renderer.cpp)
+    bool gpu_checkpoints = false;             // VK_NV_device_diagnostic_checkpoints, enabled by [gfx] gpu_checkpoints (nvn_checkpoints.cpp)
+    bool buffer_marker_amd = false;           // VK_AMD_buffer_marker, enabled by [gfx] gpu_checkpoints where the NVIDIA extension is missing
     bool buffer_float32_atomic_add = false;   // VK_EXT_shader_atomic_float: shaderBufferFloat32AtomicAdd (OpAtomicFAddEXT on storage buffers)
     bool debug_labels = false;            // VK_EXT_debug_utils is enabled on the instance (command buffer labels)
     bool occlusion_query = false, occlusion_query_precise = false, pipeline_statistics_query = false;
@@ -143,7 +175,7 @@ struct DeviceFeatures {
     bool anti_lag = false;                // VK_AMD_anti_lag (AMD Anti-Lag 2)
 };
 
-// Video memory workarounds, decided once at device creation (vk_device.cpp; the "gfx: GPU quirks" log line names those in effect).
+// GPU workarounds, decided once at device creation (vk_device.cpp; the "gfx: GPU quirks" log line names those in effect).
 // Each key takes auto (the default: on for Intel GPUs, vendor 0x8086), 1 (on for any GPU) or 0 (off).
 struct GpuQuirks {
     bool intel = false, intel_integrated = false;   // vendor 0x8086; integrated (UHD, Iris Xe, Core Ultra graphics) or discrete (Arc)
@@ -154,17 +186,27 @@ struct GpuQuirks {
     // texture_detail = half does), so scene loads stop pushing video memory past the budget, where Windows moves it to system memory
     // and the frame rate halves (#49).
     bool pressure_detail = false;
-    // [gfx] igpu_compat (auto: on for every Intel GPU): [nvn] lean_draws and [gfx] residency default to off. On an Arc B390
+    // [gfx] igpu_compat (auto: on for every Intel GPU): [nvn] push_uniforms_delta and [gfx] residency default to off. On an Arc B390
     // (#18) and an Arc 140V (#5) the device was lost on the title screen from 0.2.0 on: with the other paths added after 0.1.7 off,
-    // either of these two on alone was enough (#18), so turning off only one never helped (#5). The discrete Arc A770 and B580 lost
-    // the device in the first scene the same way and ran with it on (#45). A key set in the ini or the environment still wins.
+    // either lean_draws (whose only Vulkan command change is delta push descriptors in push_set0) or residency on alone was enough
+    // (#18), so turning off only one never helped (#5). The discrete Arc A770 and B580 lost the device in the first scene the same way
+    // and ran with it on (#45). The CPU-only lean_draws paths stay on; a key set in the ini or the environment still wins.
     bool igpu_compat = false;
+    // [gfx] borderless_only (auto: on for the AMD Radeon 8050S / 8060S, vendor 0x1002 device 0x1586, on Windows, not under Wine): windowed
+    // mode becomes borderless. On a Radeon 8060S the first frames of a windowed run never finished on the GPU (an amdkmdag.sys timeout),
+    // and so did a switch from borderless to windowed, with every GPU path switch tried (#81); borderless and fullscreen ran.
+    bool borderless_only = false;
 };
 const GpuQuirks& gpu_quirks();
 uint64_t video_budget_bytes();      // the OS's video memory budget for this process on the largest device-local heap (0: no device yet)
+// The device-lost report appends what this returns (nvn_checkpoints.cpp: the draws and dispatches the GPU was at). Set once; may be null.
+void set_device_lost_extra(std::string (*fn)());
 bool video_memory_pressure();       // [gfx] pressure_detail is on and the usage is over 90% of that budget (sampled at most every 250 ms)
 int video_usage_percent();          // this process' use of that budget in percent, on every GPU (sampled at most every 250 ms; -1: not known)
 int video_live_percent();           // the same less the room free inside VMA's blocks (reused by the next allocations): [gfx] residency
+// On a unified-memory GPU (integrated GPU whose device-local heap is shared system RAM, i.e. vk_guard_discount_heap < 0),
+// returns host physical RAM usage in percent (sampled at most every 250 ms); returns -1 on discrete GPUs or if unknown.
+int video_sysram_usage_percent();
 
 struct DeviceLimitsExt {
     uint64_t min_imported_host_alignment = 0;   // VK_EXT_external_memory_host (0: not available)
@@ -206,6 +248,8 @@ public:
     // Validation (debug builds, or [gfx] validation). The counters cover everything the layer reported since create/reset.
     bool validation_enabled() const { return validation_; }
     ValidationStats validation_stats() const;
+    // What the allocator holds and has handed out (video_alloc_stats.h). Walks the allocator: a few ms, once per load census.
+    void alloc_stats(VideoAllocStats* out) const;
     void validation_reset();
 
     // Image formats: every image is checked with vkGetPhysicalDeviceImageFormatProperties2 (format, type, tiling, usage,
@@ -214,6 +258,10 @@ public:
     bool image_supported(const ImageDesc& d, std::string* why = nullptr);
     VkResult create_image(const ImageDesc& d, Image* out, std::string* why = nullptr);   // VK_ERROR_FORMAT_NOT_SUPPORTED when refused
     void destroy_image(Image& img);
+    ImageBlockInfo image_block_info(const Image& img) const;
+    DemotablePoolStats demotable_pool_stats() const;
+    uint32_t reap_demotable_pools();        // destroys empty draining Demotable VmaPools (frees VMA's last cached block)
+    uint32_t advance_demotable_pool_gen();  // rotates active Demotable pools to draining so compaction never lands back in them
     FormatCheckStats format_check_stats() const;
 
     VkResult create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use, Buffer* out, const char* name = nullptr);

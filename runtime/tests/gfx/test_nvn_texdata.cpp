@@ -623,14 +623,18 @@ NXTEST(standin_first_skips_the_cache_entry) {
 NXTEST(standin_copy_equals_block_by_block) {
     if (!astctest::transcoder_or_skip()) return;
     no_cache();
-    struct Case { int target, w, h, depth, levels, format; };
+    struct Case { int target, w, h, depth, levels, format; bool bc1; };
     const Case cases[] = {
-        {NVN_TEXTURE_TARGET_2D, 4096, 4096, 1, 13, NVN_FORMAT_RGBA_ASTC_8x8_SRGB},
-        {NVN_TEXTURE_TARGET_2D, 1000, 600, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8},
-        {NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 3, 6, NVN_FORMAT_RGBA_ASTC_4x4},
-        {NVN_TEXTURE_TARGET_2D, 2048, 512, 1, 12, NVN_FORMAT_RGBA_ASTC_5x4_SRGB},
+        {NVN_TEXTURE_TARGET_2D, 4096, 4096, 1, 13, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, false},
+        {NVN_TEXTURE_TARGET_2D, 1000, 600, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8, false},
+        {NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 3, 6, NVN_FORMAT_RGBA_ASTC_4x4, false},
+        {NVN_TEXTURE_TARGET_2D, 2048, 512, 1, 12, NVN_FORMAT_RGBA_ASTC_5x4_SRGB, false},
+        {NVN_TEXTURE_TARGET_2D, 512, 512, 1, 1, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, false},
+        {NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 3, 6, NVN_FORMAT_RGBA_ASTC_4x4, true},
+        {NVN_TEXTURE_TARGET_2D, 512, 512, 1, 1, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, true},
     };
     for (const Case& c : cases) {
+        if (c.bc1 && !bc1_encoder_available()) continue;
         const TextureBuilderInfo info = make_info(c.target, c.w, c.h, c.depth, c.levels, c.format);
         Built bt;
         CHECK_MSG(begin_block_linear(bt, info), "layout");
@@ -641,7 +645,9 @@ NXTEST(standin_copy_equals_block_by_block) {
         TexCaps si;
         si.provisional = true;
         si.standin_first = true;
-        si.image_format = bt.L.fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+        si.image_format = c.bc1 ? (bt.L.fmt->srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK)
+                                : (bt.L.fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK);
+        const uint64_t bpb = c.bc1 ? 8u : 16u;
         PreparedTexture fast, slow;
         double ms_fast = 1e9, ms_slow = 1e9;
         for (int rep = 0; rep < 3; ++rep) {   // the best of three of each, alternating (the first call pays for fresh memory)
@@ -655,10 +661,12 @@ NXTEST(standin_copy_equals_block_by_block) {
             ms_slow = std::min(ms_slow, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         config_set("nvn", "standin_copy", "1");
-        std::printf("texdata: stand-in %dx%d x%d, %d levels (%zu KB): %.2f ms copied, %.2f ms block by block\n", c.w, c.h, c.depth, c.levels,
-                    fast.data.size() >> 10, ms_fast, ms_slow);
+        std::printf("texdata: %s stand-in %dx%d x%d, %d levels (%zu KB): %.2f ms copied, %.2f ms block by block\n", c.bc1 ? "BC1" : "BC7", c.w, c.h, c.depth,
+                    c.levels, fast.data.size() >> 10, ms_fast, ms_slow);
         CHECK(fast.provisional);
         CHECK(slow.provisional);
+        CHECK_EQ(fast.format, si.image_format);
+        CHECK_EQ(fast.block_bytes, bpb);
         CHECK_EQ(fast.data.size(), slow.data.size());
         CHECK(fast.data == slow.data);
 
@@ -672,17 +680,19 @@ NXTEST(standin_copy_equals_block_by_block) {
             CHECK_MSG(prepare_texture(*bt.tex, cs, compact), compact.error);
             ms_compact = std::min(ms_compact, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
-        std::printf("texdata: compact stand-in %dx%d: %zu KB in %.2f ms (whole: %zu KB)\n", c.w, c.h, compact.data.size() >> 10, ms_compact,
-                    fast.data.size() >> 10);
+        std::printf("texdata: compact %s stand-in %dx%d: %zu KB in %.2f ms (whole: %zu KB)\n", c.bc1 ? "BC1" : "BC7", c.w, c.h, compact.data.size() >> 10,
+                    ms_compact, fast.data.size() >> 10);
         CHECK(compact.provisional);
         CHECK(compact.compact);
+        CHECK_EQ(compact.format, si.image_format);
+        CHECK_EQ(compact.block_bytes, bpb);
         CHECK_EQ(compact.level.size(), fast.level.size());
         CHECK(compact.data.size() < fast.data.size());
         bool same = compact.level.size() == fast.level.size();
         for (size_t i = 0; same && i < fast.level.size(); ++i) {
             const PreparedLevel& f = fast.level[i];
             const PreparedLevel& k = compact.level[i];
-            const uint64_t row_bytes = static_cast<uint64_t>(f.row_blocks) * 16;
+            const uint64_t row_bytes = static_cast<uint64_t>(f.row_blocks) * bpb;
             const uint32_t bh = (f.height + 3) / 4;
             if (k.rows.empty()) {
                 same = k.size == f.size && std::memcmp(compact.data.data() + k.offset, fast.data.data() + f.offset, static_cast<size_t>(f.size)) == 0;
@@ -693,7 +703,7 @@ NXTEST(standin_copy_equals_block_by_block) {
                 for (uint32_t by = 0; same && by < bh; ++by) {
                     const uint64_t want = f.offset + (static_cast<uint64_t>(layer) * bh + by) * row_bytes;
                     const uint64_t got = k.rows[static_cast<size_t>(layer) * bh + by];
-                    same = got + row_bytes <= compact.data.size() && got % 16 == 0 &&
+                    same = got + row_bytes <= compact.data.size() && got % bpb == 0 &&
                            std::memcmp(compact.data.data() + got, fast.data.data() + want, static_cast<size_t>(row_bytes)) == 0;
                 }
         }
@@ -1170,3 +1180,198 @@ NXTEST(high_preset_bc7_error_not_above_fast_preset) {
     CHECK(high <= fast * 1.01);
 }
 #endif
+
+// Per-format GPU ASTC mask & skip_entries_mask (#315): handing off BC7 leaves BC1 on the GPU, and handed-off BC7 still reads disk cache entries.
+NXTEST(gpu_astc_mask_and_skip_entries_are_per_format) {
+    struct TempDir {
+        fs::path p;
+        TempDir() {
+            const auto tag = std::chrono::steady_clock::now().time_since_epoch().count();
+            p = fs::temp_directory_path() / ("nxrt_texdata_mask_" + std::to_string(tag));
+            fs::create_directories(p);
+            config_set("nvn", "bc7_cache", p.string().c_str());
+        }
+        ~TempDir() {
+            config_set("nvn", "bc7_cache", "");
+            std::error_code ec;
+            fs::remove_all(p, ec);
+        }
+    } cache;
+
+    auto make_astc_2d = [](Built& bt, bool opaque, uint32_t seed) {
+        TextureBuilderInfo info{};
+        info.target = NVN_TEXTURE_TARGET_2D;
+        info.format = NVN_FORMAT_RGBA_ASTC_8x8;
+        info.width = 64;
+        info.height = 64;
+        info.depth = 1;
+        info.levels = 4;
+        CHECK(begin_block_linear(bt, info));
+        for (size_t lvl = 0; lvl < bt.L.layout.levels.size(); ++lvl) {
+            std::vector<uint16_t> c;
+            fill_astc_void_level(bt, lvl, 0, c, seed + static_cast<uint32_t>(lvl));
+            if (opaque) {
+                const tegra::LevelLayout& lv = bt.L.layout.levels[lvl];
+                for (uint32_t y = 0; y < lv.blocks_y; ++y)
+                    for (uint32_t x = 0; x < lv.blocks_x; ++x) {
+                        uint8_t* blk = bt.lin.data() + lv.linear_offset + y * lv.linear_row_stride + x * 16;
+                        blk[14] = 0xFF;
+                        blk[15] = 0xFF;   // alpha = 65535 (opaque)
+                    }
+            } else {
+                uint8_t* blk = bt.lin.data() + bt.L.layout.levels[lvl].linear_offset;
+                blk[14] = 0x00;
+                blk[15] = 0x80;           // alpha < 65535 (non-opaque -> BC7)
+            }
+        }
+        finish_block_linear(bt, info);
+    };
+
+    Built bc7_tex, bc1_tex;
+    make_astc_2d(bc7_tex, false, 701);
+    make_astc_2d(bc1_tex, true, 709);
+
+    // Seed a GPU-encoded BC7 cache entry for bc7_tex.
+    PreparedTexture prep;
+    {
+        TexCaps caps;
+        caps.bc1 = true;
+        caps.gpu_astc_mask = kGpuAstcAll;
+        CHECK_MSG(prepare_texture(*bc7_tex.tex, caps, prep), prep.error);
+        CHECK(prep.gpu_astc && prep.format == VK_FORMAT_BC7_UNORM_BLOCK);
+        uint64_t bc7_bytes = 0;
+        for (const PreparedLevel& pl : prep.level) bc7_bytes += div_up(pl.width, 4) * div_up(pl.height, 4) * 16;
+        std::vector<uint8_t> blocks(static_cast<size_t>(bc7_bytes), 0xA5);
+        CHECK(cache_store_encoded(prep, std::move(blocks)));
+    }
+
+    // Simulate BC7 handed back to CPU while BC1 & RGBA8 stay on GPU (and fast GPU skips disk entries for active GPU formats).
+    TexCaps partial;
+    partial.bc1 = true;
+    partial.cache_only = true;
+    partial.gpu_astc_mask = static_cast<uint8_t>(kGpuAstcRgba | kGpuAstcBc1);
+    partial.skip_entries_mask = partial.gpu_astc_mask;
+
+    // BC7 is handed off to CPU: it must NOT skip its disk cache entry and must NOT return gpu_astc.
+    CHECK_MSG(prepare_texture(*bc7_tex.tex, partial, prep), prep.error);
+    CHECK(prep.from_cache && !prep.gpu_astc && prep.format == VK_FORMAT_BC7_UNORM_BLOCK);
+
+    // BC7 with no cache entry fails cache_only (goes to CPU path) instead of taking GPU path.
+    Built bc7_uncached;
+    make_astc_2d(bc7_uncached, false, 733);
+    CHECK(!prepare_texture(*bc7_uncached.tex, partial, prep));
+    CHECK(!prep.gpu_astc);
+
+    // Opaque texture stays on GPU BC1 path when bc1_encoder_available() is true.
+    if (bc1_encoder_available()) {
+        CHECK_MSG(prepare_texture(*bc1_tex.tex, partial, prep), prep.error);
+        CHECK(prep.gpu_astc && !prep.from_cache && prep.format == VK_FORMAT_BC1_RGB_UNORM_BLOCK);
+    }
+}
+
+// GPU ASTC disk cache with top mip omitted (level_drop = 1, [gfx] texture_detail = half):
+// stores and reads a drop-1 entry under its own key without polluting full-detail (level_drop = 0) loads, and falls back to a full entry.
+NXTEST(gpu_astc_drop1_cache_roundtrip_and_isolation) {
+    struct TempDir {
+        fs::path p;
+        TempDir() {
+            const auto tag = std::chrono::steady_clock::now().time_since_epoch().count();
+            p = fs::temp_directory_path() / ("nxrt_texdata_drop1_" + std::to_string(tag));
+            fs::create_directories(p);
+            config_set("nvn", "bc7_cache", p.string().c_str());
+        }
+        ~TempDir() {
+            config_set("nvn", "bc7_cache", "");
+            std::error_code ec;
+            fs::remove_all(p, ec);
+        }
+    } cache;
+
+    TextureBuilderInfo info{};
+    info.target = NVN_TEXTURE_TARGET_2D;
+    info.format = NVN_FORMAT_RGBA_ASTC_8x8_SRGB;
+    info.width = 256;
+    info.height = 256;
+    info.depth = 1;
+    info.levels = 9;
+    Built bt;
+    CHECK(begin_block_linear(bt, info));
+    for (size_t lvl = 0; lvl < bt.L.layout.levels.size(); ++lvl) {
+        std::vector<uint16_t> c;
+        fill_astc_void_level(bt, lvl, 0, c, 800 + static_cast<uint32_t>(lvl));
+    }
+    finish_block_linear(bt, info);
+
+    TexCaps gpu_half;
+    gpu_half.gpu_astc_mask = kGpuAstcAll;
+    gpu_half.level_drop = 1;
+    PreparedTexture prep;
+    CHECK_MSG(prepare_texture(*bt.tex, gpu_half, prep), prep.error);
+    CHECK(prep.gpu_astc && !prep.from_cache);
+    CHECK(!prep.gpu_cache_file.empty());
+    CHECK(!prep.gpu_drop1_cache_file.empty());
+    CHECK(prep.gpu_cache_key != prep.gpu_drop1_cache_key);
+    CHECK_EQ(prep.level.size(), static_cast<size_t>(9));
+
+    // Store a drop-1 GPU cache entry (levels 1..8: 128x128 down to 1x1).
+    PreparedTexture meta;
+    meta.format = prep.format;
+    meta.layers = prep.layers;
+    meta.block_w = prep.block_w;
+    meta.block_h = prep.block_h;
+    meta.block_bytes = prep.block_bytes;
+    meta.gpu_astc = true;
+    meta.level_drop = 1;
+    meta.gpu_cache_key = prep.gpu_drop1_cache_key;
+    meta.gpu_cache_file = prep.gpu_drop1_cache_file;
+    meta.level.assign(prep.level.begin() + 1, prep.level.end());
+    meta.levels = static_cast<uint32_t>(meta.level.size());
+    uint64_t drop1_bytes = 0;
+    for (const PreparedLevel& pl : meta.level) drop1_bytes += div_up(pl.width, 4) * div_up(pl.height, 4) * meta.block_bytes;
+    std::vector<uint8_t> drop1_blocks(static_cast<size_t>(drop1_bytes));
+    fill_random(drop1_blocks, 42);
+    const std::vector<uint8_t> expected_drop1 = drop1_blocks;
+    CHECK(cache_store_encoded(meta, std::move(drop1_blocks)));
+
+    // level_drop = 1 hits the drop-1 cache directly with levels [1..8].
+    PreparedTexture hit1;
+    CHECK_MSG(prepare_texture(*bt.tex, gpu_half, hit1), hit1.error);
+    CHECK(hit1.from_cache && !hit1.gpu_astc);
+    CHECK_EQ(hit1.level_drop, 1u);
+    CHECK_EQ(hit1.levels, 8u);
+    CHECK_EQ(hit1.level.size(), static_cast<size_t>(8));
+    CHECK_EQ(hit1.level[0].width, 128u);
+    CHECK_EQ(hit1.level[0].height, 128u);
+    CHECK(hit1.data == expected_drop1);
+
+    // Deeper drop (e.g. residency demotion to level_drop = 2) also reuses the drop-1 cache entry.
+    TexCaps gpu_drop2 = gpu_half;
+    gpu_drop2.level_drop = 2;
+    PreparedTexture hit2;
+    CHECK_MSG(prepare_texture(*bt.tex, gpu_drop2, hit2), hit2.error);
+    CHECK(hit2.from_cache && !hit2.gpu_astc && hit2.level_drop == 1u);
+
+    // Full-detail load (level_drop = 0) must NOT read the drop-1 entry.
+    TexCaps gpu_full;
+    gpu_full.gpu_astc_mask = kGpuAstcAll;
+    gpu_full.level_drop = 0;
+    PreparedTexture full_miss;
+    CHECK_MSG(prepare_texture(*bt.tex, gpu_full, full_miss), full_miss.error);
+    CHECK(full_miss.gpu_astc && !full_miss.from_cache && full_miss.level_drop == 0u);
+
+    // Remove drop-1 entry and store a full entry: level_drop = 1 falls back to reading the full entry (level_drop = 0).
+    std::error_code ec;
+    fs::remove(prep.gpu_drop1_cache_file, ec);
+    PreparedTexture full_meta = prep;
+    uint64_t full_bytes = 0;
+    for (const PreparedLevel& pl : full_meta.level) full_bytes += div_up(pl.width, 4) * div_up(pl.height, 4) * full_meta.block_bytes;
+    std::vector<uint8_t> full_blocks(static_cast<size_t>(full_bytes), 0x3C);
+    CHECK(cache_store_encoded(full_meta, std::move(full_blocks)));
+
+    PreparedTexture fallback_hit;
+    CHECK_MSG(prepare_texture(*bt.tex, gpu_half, fallback_hit), fallback_hit.error);
+    CHECK(fallback_hit.from_cache && !fallback_hit.gpu_astc);
+    CHECK_EQ(fallback_hit.level_drop, 0u);
+    CHECK_EQ(fallback_hit.levels, 9u);
+    CHECK_EQ(fallback_hit.level[0].width, 256u);
+}

@@ -21,6 +21,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nvn_astc_gpu.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_texup.h"
@@ -37,6 +38,7 @@ struct Entry {
     uint64_t due_ns = 0;                     // Waiting: when the job may start
     Ref<Texture> keep;                       // alive while a job or a result exists
     uint32_t job_gen = 0;                    // prep_gen the job read the storage at
+    VkFormat job_forced = VK_FORMAT_UNDEFINED;   // the image format the job makes its data in (UNDEFINED: no image yet, the content decides)
     uint64_t src_hash = 0;                   // hash of the storage the job read (before and after its work: equal, or the result is dropped)
     uint64_t seq = 0;                        // identifies the queued job (bumped to cancel it)
     bool again = false;                      // written again while the job ran: queue another when it ends
@@ -306,6 +308,10 @@ void worker_main() {
         e.fmt_known = false;
         e.job_gen = t->prep_gen.load(std::memory_order_acquire);
         const uint32_t gen = e.job_gen;
+        // The image's format was fixed by what the storage held when it was made. Data in another one (BC1 for content that is opaque now,
+        // the format of a cache entry) cannot be uploaded into it: the stand-in stayed and the job was queued again at every use (#146).
+        const VkFormat forced = t->fmt && t->fmt->astc ? static_cast<VkFormat>(t->image_format.load(std::memory_order_acquire)) : VK_FORMAT_UNDEFINED;
+        e.job_forced = forced;
         lk.unlock();
         set_entry_format_hook(entry_hook, t);
 
@@ -319,6 +325,8 @@ void worker_main() {
             // [gfx] astc_gpu (nvn_astc_gpu.h): a texture without a cache entry leaves the job as its ASTC blocks (ok, PreparedTexture::gpu_astc) for the
             // GPU to transcode at the upload, so the slow pass below is not entered
             TexCaps jc = s.caps;
+            jc.image_format = forced;
+            jc.level_drop = gpu::tex_expected_level_drop(t);
             if (!gpu::astc_gpu_ready()) {   // its pipelines are still being built (seconds at a first start): a take does not wait for this job
                 {
                     std::lock_guard<std::mutex> sl(s.mu);
@@ -326,10 +334,11 @@ void worker_main() {
                 }
                 s.cv_done.notify_all();
             }
-            jc.gpu_astc = gpu::astc_gpu_enabled(true);
-            if (jc.gpu_astc) {
+            jc.gpu_astc_mask = gpu::astc_gpu_enabled_mask(true);
+            if (jc.gpu_astc_mask) {
                 jc.upgrade = gpu::astc_gpu_upgrade();
-                jc.skip_entries = gpu::astc_gpu_skip_entries();
+                jc.skip_entries_mask = gpu::astc_gpu_skip_entries() ? jc.gpu_astc_mask : 0;
+                jc.skip_entry_probe = gpu::astc_gpu_probe_entry;
             }
             ok = prepare_guarded(*t, jc, *res, crashed);
             // no cache entry: the job transcodes it itself (one thread, below normal priority) and writes the entry; take does not wait for this
@@ -342,6 +351,7 @@ void worker_main() {
                 // without this it slept through the whole transcode (1.5-2 s render-thread stalls choosing body types at character creation).
                 s.cv_done.notify_all();
                 TexCaps full = s.caps;
+                full.image_format = forced;
                 full.cache_only = false;
                 full.encode_threads = 1;
                 const int prio = GetThreadPriority(GetCurrentThread());
@@ -458,7 +468,7 @@ void init_once() {
             return;
         }
         // 1024 MB (was 512): a 4K first visit registers several GB of textures; results evicted before their first use were read again
-        s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", 1024))) << 20;
+        s.budget = static_cast<uint64_t>(std::max<int64_t>(16, config_get_int("nvn", "tex_prep_mb", nxrt::mem::limit_by_ram(1024, 512, 256)))) << 20;
         s.min_bytes = static_cast<uint64_t>(std::max<int64_t>(0, config_get_int("nvn", "tex_prep_min_kb", 8))) << 10;
         // 64 KB (was 1024): with stand-ins ([nvn] tex_async) a texture whose job has not run is drawn blurry for a moment; starting the jobs of the
         // middle-sized textures at registration (long before their first draw) leaves fewer of those. In a 1.7 h session 70% of the BC7 cache files
@@ -585,6 +595,8 @@ bool peek_entry_format(Texture* t, VkFormat& entry) {
         auto it = s.map.find(t);
         if (it == s.map.end()) return false;
         Entry& e = it->second;
+        // A job that makes its data in an existing image's format says nothing about the format for a new one (tex_promote, a retry)
+        if (e.job_forced != VK_FORMAT_UNDEFINED) return false;
         if (e.st == Entry::Running && e.job_gen == t->prep_gen.load(std::memory_order_acquire)) {
             if (e.fmt_known) {          // the job has looked at the cache entry: its format is known before the job is done
                 entry = e.fmt_pub;
@@ -670,6 +682,7 @@ bool take(Texture* t, PreparedTexture& out, gfx::Buffer* staged, uint64_t* src_h
         // Done: usable when nothing was written since (generation) and the storage still holds the bytes the job read (content hash)
         bool good = e.job_gen == t->prep_gen.load(std::memory_order_acquire);
         const uint64_t want = e.src_hash;
+        const VkFormat forced = e.job_forced;
         std::unique_ptr<PreparedTexture> res = std::move(e.res);
         gfx::Buffer stage = e.stage;
         e.stage = gfx::Buffer{};
@@ -693,7 +706,11 @@ bool take(Texture* t, PreparedTexture& out, gfx::Buffer* staged, uint64_t* src_h
             }
             if (s.verify && !out.gpu_astc) {   // (ASTC blocks for the GPU transcode: nothing made here to compare)
                 PreparedTexture fresh;
-                const bool ok = prepare_texture(*t, s.caps, fresh);
+                TexCaps vc = s.caps;
+                vc.image_format = forced;
+                vc.level_drop = out.level_drop;
+                vc.cache_only = false;   // not every result has a cache entry (the cache off, RGBA8, BC1 data with alpha)
+                const bool ok = prepare_texture(*t, vc, fresh);
                 uint64_t after = 0;
                 const bool still = hash_guarded(*t, after) && after == want;     // the game may be writing the storage right now: then there is nothing to compare
                 lk.lock();
@@ -742,12 +759,17 @@ void provisional_uploaded(Texture* t) {
     auto it = s.map.find(t);
     if (it != s.map.end()) {
         Entry& e = it->second;
-        if (e.st == Entry::Done && e.job_gen == gen) {   // finished meanwhile: used at the next upload
+        const VkFormat cur = t->fmt && t->fmt->astc ? static_cast<VkFormat>(t->image_format.load(std::memory_order_acquire)) : VK_FORMAT_UNDEFINED;
+        if (e.st == Entry::Done && e.job_gen == gen && (cur == VK_FORMAT_UNDEFINED || (e.res && e.res->format == cur))) {   // finished meanwhile: used at the next upload
             t->cpu_dirty.store(true);
             gpu::pool_note_cpu_write(t);
             return;
         }
-        if (e.st == Entry::Running && e.job_gen == gen) return;                             // the worker marks the texture when it is done
+        if (e.st == Entry::Running && e.job_gen == gen) {
+            // Only re-run if the job was explicitly forced to a different format (e.g. BC5 remade as BC7), not when job_forced was UNDEFINED (started before image creation).
+            if (e.job_forced != VK_FORMAT_UNDEFINED && e.job_forced != cur) e.again = true;
+            return;
+        }
         if (e.st == Entry::Queued || e.st == Entry::Waiting) return;
     }
     // the stand-in stays until this job is done: it goes first and is not dropped for the budget
@@ -834,6 +856,12 @@ void release_staging() {
 
 void reopen_staging() {
     if (g_state) S().quiesced.store(false);
+}
+
+uint64_t held_bytes() {
+    if (!g_state) return 0;
+    std::lock_guard<std::mutex> lk(S().mu);
+    return S().held_bytes;
 }
 
 Stats stats() {
