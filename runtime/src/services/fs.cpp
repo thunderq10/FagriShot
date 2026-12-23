@@ -209,6 +209,19 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     return 0;
 }
 
+// Deletes a save. A commit that was decided but not finished goes first: the next save of the same name would otherwise take over its files.
+// The metadata goes last, so a save that could not be deleted (a file is in use) is still there.
+uint32_t delete_save(const std::string& key) {
+    const stdfs::path root = root_of(key);
+    std::error_code ec;
+    stdfs::remove(stdfs::path(root.string() + ".commit"), ec);
+    if (!ec) stdfs::remove_all(root, ec);
+    if (!ec) stdfs::remove(meta_of(key), ec);
+    if (!ec) return 0;
+    NXLOG_E("fs", "deleting the save data %s failed (error %d)", key.c_str(), ec.value());
+    return fs::rc::kTargetLocked;
+}
+
 std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only) {
     std::lock_guard<std::mutex> lk(st().mu);
     auto it = st().saves.find(key);
@@ -378,12 +391,24 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
             if ((mode & fs::kModeRead) && label.rfind("save:", 0) == 0 && game_info.save_guard_path &&
                 game_info.save_file_readable && p == game_info.save_guard_path) {
                 int64_t size = 0;
-                bool readable = f->get_size(&size) == 0 && size > 0 && size <= kMaxGuardedSaveBytes;
                 std::vector<uint8_t> bytes;
+                uint32_t failed = f->get_size(&size);
+                bool readable = !failed && size > 0 && size <= kMaxGuardedSaveBytes;
                 if (readable) {
                     bytes.resize(static_cast<size_t>(size));
-                    uint64_t got = 0;
-                    readable = f->read(0, bytes.data(), bytes.size(), &got) == 0 && got == bytes.size();
+                    // Another program can lock the file's bytes for a moment.
+                    for (int i = 0; i <= 20; ++i) {
+                        if (i) Sleep(50);
+                        uint64_t got = 0;
+                        failed = f->read(0, bytes.data(), bytes.size(), &got);
+                        if (!failed && got != bytes.size()) failed = fs::rc::kGenericFailure;
+                        if (!failed) break;
+                    }
+                }
+                if (failed) {
+                    // Not the same as damaged: told that there is no autosave, the game would start without it and save over it.
+                    NXLOG_E("fs", "OpenFile %s%s (mode %u): the save file cannot be read now (0x%x)", label.c_str(), p.c_str(), mode, failed);
+                    return fs::rc::kTargetLocked;
                 }
                 if (readable) readable = game_info.save_file_readable(label.c_str(), p.c_str(), bytes.data(), bytes.size());
                 if (!readable) {
@@ -759,10 +784,7 @@ std::shared_ptr<Service> make_fsp() {
             key = it->second;
             st().saves.erase(key);
         }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        return delete_save(key);
     });
     s->add_cmd(27, "IsExFatSupported", [](Request&, Response& rsp) -> uint32_t {
         rsp.push<uint8_t>(0);
@@ -776,10 +798,7 @@ std::shared_ptr<Service> make_fsp() {
             std::lock_guard<std::mutex> lk(st().mu);
             st().saves.erase(key);
         }
-        std::error_code ec;
-        stdfs::remove_all(root_of(key), ec);
-        stdfs::remove(meta_of(key), ec);
-        return 0;
+        return delete_save(key);
     });
     s->add_cmd(32, "ExtendSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
         std::string key;

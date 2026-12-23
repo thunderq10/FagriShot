@@ -615,3 +615,185 @@ NXTEST(multi_commit_manager_opens) {
     CHECK(fsys.call(10).ok());
     CHECK(stdfs::is_directory(f.save / "account" / "03000000000000000400000000000000" / "d"));
 }
+
+// ---- what a save has to survive (see test_svc_fs_volume.cpp) ----------------------------------------------------------------------------
+#include <algorithm>
+#include <atomic>
+#include <random>
+#include <thread>
+
+namespace {
+
+bool stress() { return std::getenv("NXRT_SAVE_STRESS") != nullptr; }
+
+std::string host_text(const stdfs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return "<missing>";
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// The way a game saves through fsp-srv; stops at the first error.
+uint32_t ipc_save(Session& fsys, const char* path, const std::string& data) {
+    Reply r = fs_call_path(fsys, 7, path);                                        // GetEntryType
+    if (r.result == kPathNotFound) {
+        r = fs_call_path(fsys, 0, path, Args().u32(0).pad(4).i64(0));             // CreateFile
+        if (!r.ok()) return r.result;
+    }
+    r = fs_call_path(fsys, 8, path, Args().u32(6));
+    if (!r.ok()) return r.result;
+    {
+        Session file = fsys.sub(r);
+        r = file.call(3, Args().i64(static_cast<int64_t>(data.size())));          // SetSize
+        if (!r.ok()) return r.result;
+        r = file.call(1, Args().u32(1).pad(4).i64(0).i64(static_cast<int64_t>(data.size())).buf_a(data.data(), data.size()));
+        if (!r.ok()) return r.result;
+    }
+    return fsys.call(10).result;                                                  // Commit
+}
+
+}  // namespace
+
+// One thread unmounts the save while another mounts it and saves. Every save that was reported as written must be on disk.
+NXTEST(save_remount_on_another_thread_keeps_the_save) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 0x1111, 0x2222);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    const stdfs::path slot = f.save / "account" / "11110000000000002222000000000000" / "slot";
+    int lost = 0, refused = 0, rounds = stress() ? 400 : 40, first_lost = -1;
+    for (int i = 0; i < rounds; ++i) {
+        Reply first = open_save(s, a);
+        REQUIRE(first.ok());
+        Session old_mount = s.sub(first);
+        std::atomic<bool> go{false};
+        std::thread closer([&] {
+            while (!go.load()) {}
+            old_mount.close();
+        });
+        uint32_t saved = 1;
+        const std::string data = "save " + std::to_string(i);
+        std::thread saver([&] {
+            Session mine = open_fsp();
+            while (!go.load()) {}
+            for (int spin = (i * 37) % 4000; spin; --spin) YieldProcessor();
+            Reply r = open_save(mine, a);
+            if (!r.ok()) return;
+            Session fsys = mine.sub(r);
+            saved = ipc_save(fsys, "/slot", data);
+        });
+        go = true;
+        closer.join();
+        saver.join();
+        if (saved) refused++;
+        else if (host_text(slot) != data) {
+            if (!lost++) first_lost = i;
+        }
+    }
+    std::printf("    %d rounds: %d reported as saved but not on disk (first in round %d), %d refused\n", rounds, lost, first_lost, refused);
+    CHECK_EQ(lost, 0);
+    CHECK_EQ(refused, 0);
+}
+
+// The autosave is fine, another program reads it at the moment the game opens it. The game must not be told that there is no autosave.
+NXTEST(save_busy_autosave_is_not_a_missing_one) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 0x1111, 0x2222);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    const stdfs::path slot = f.save / "account" / "11110000000000002222000000000000" / "000" / "Auto";
+    write_bytes(slot, slot_with_payload(std::string(0x4000, 'A')));
+    Session fsys = s.sub(open_save(s, a));
+    REQUIRE(fsys.valid());
+    uint32_t exclusive, locked;
+    {
+        HANDLE h = CreateFileW(slot.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        exclusive = fs_call_path(fsys, 8, "/000/Auto", Args().u32(1)).result;
+        CloseHandle(h);
+    }
+    {
+        HANDLE h = CreateFileW(slot.c_str(), GENERIC_READ, 7, nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        OVERLAPPED ov{};
+        REQUIRE(LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 16, 0, &ov));
+        locked = fs_call_path(fsys, 8, "/000/Auto", Args().u32(1)).result;
+        CloseHandle(h);
+    }
+    Reply later = fs_call_path(fsys, 8, "/000/Auto", Args().u32(1));
+    std::printf("    open while another program holds the file 0x%x, while it holds a lock on its bytes 0x%x, afterwards 0x%x\n", exclusive, locked, later.result);
+    CHECK(later.ok());
+    if (later.ok()) Session done = fsys.sub(later);
+    CHECK(exclusive != kPathNotFound);
+    CHECK(locked != kPathNotFound);
+}
+
+// DeleteSaveDataFileSystem while a file is busy, and with a decided commit pending: the new save of the same user starts empty.
+NXTEST(save_deleted_save_does_not_come_back) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 7, 8);
+    REQUIRE(create_save(s, a, 1 << 20, 1 << 18).ok());
+    const stdfs::path root = f.save / "account" / "07000000000000000800000000000000";
+    Fixture::write(root / "old_slot", "old");
+    stdfs::create_directories(stdfs::path(root.string() + ".work.4000000000"));
+    Fixture::write(stdfs::path(root.string() + ".work.4000000000") / "older_slot", "older");
+    Fixture::write(stdfs::path(root.string() + ".commit"), "V 2\nP 4000000000\nF older_slot\n");
+    Args args;
+    args.u8(1).pad(7).bytes(a.data(), a.size());
+    uint32_t deleted;
+    {
+        HANDLE h = CreateFileW((root / "old_slot").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        deleted = s.call(28, args).result;
+        CloseHandle(h);
+    }
+    const uint32_t made = create_save(s, a, 1 << 20, 1 << 18).result;
+    Reply r = open_save(s, a);
+    std::printf("    delete 0x%x, create 0x%x, open 0x%x; the new save holds old_slot '%s', older_slot '%s'\n", deleted, made, r.result,
+                host_text(root / "old_slot").c_str(), host_text(root / "older_slot").c_str());
+    if (r.ok()) Session done = s.sub(r);
+    if (deleted == 0) {
+        CHECK_EQ(host_text(root / "old_slot"), std::string("<missing>"));
+        CHECK_EQ(host_text(root / "older_slot"), std::string("<missing>"));
+    }
+}
+
+// The guard must let every valid slot through: payload sizes around the block and buffer sizes, compressible and random, with a checksum too.
+NXTEST(save_guard_accepts_valid_slots_of_every_size) {
+    const auto cb = nxrt::game::info().save_file_readable;
+    REQUIRE(cb != nullptr);
+    std::mt19937 rng(7);
+    int tried = 0, refused = 0;
+    for (size_t n : {size_t{1}, size_t{100}, size_t{65535}, size_t{65536}, size_t{65537}, size_t{131071}, size_t{131072}, size_t{131073}, size_t{262144},
+                     size_t{1} << 20, (size_t{3} << 20) + 17, size_t{16} << 20}) {
+        for (int kind = 0; kind < 3; ++kind)
+            for (int checksum = 0; checksum < 2; ++checksum) {
+                std::string payload(n, 'A');
+                if (kind) for (size_t i = 0; i < n; ++i) if (kind == 1 || (i / 5000) % 2) payload[i] = static_cast<char>(rng());
+                std::vector<uint8_t> frame(ZSTD_compressBound(n));
+                ZSTD_CCtx* c = ZSTD_createCCtx();
+                ZSTD_CCtx_setParameter(c, ZSTD_c_checksumFlag, checksum);
+                const size_t z = ZSTD_compress2(c, frame.data(), frame.size(), payload.data(), n);
+                ZSTD_freeCCtx(c);
+                REQUIRE(!ZSTD_isError(z));
+                frame.resize(z);
+                std::vector<uint8_t> raw(0x124);
+                put_u32(raw, 0, kSlotMagic);
+                put_u32(raw, 4, 0xE0);
+                raw.insert(raw.end(), frame.begin(), frame.end());
+                raw.insert(raw.end(), 13, uint8_t{0});       // padding after the frame
+                put_u32(raw, 0x104, kSlotMagic);
+                put_u32(raw, 0x108, static_cast<uint32_t>(z));
+                put_u32(raw, 0x10C, fnv1_32(reinterpret_cast<const uint8_t*>(payload.data()), n));
+                put_u32(raw, 8, fnv1a32(raw.data() + 0x1F, 0xE0));
+                tried++;
+                if (!cb("save:account/x", "/000/Auto", raw.data(), raw.size())) {
+                    refused++;
+                    std::printf("    refused: %zu bytes, kind %d, checksum %d\n", n, kind, checksum);
+                }
+            }
+    }
+    std::printf("    %d valid slots, %d refused\n", tried, refused);
+    CHECK_EQ(refused, 0);
+}
+
