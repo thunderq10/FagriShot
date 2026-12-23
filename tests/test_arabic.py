@@ -303,6 +303,7 @@ class ArabicPreviewTests(unittest.TestCase):
                 cli.launch({"romfs": self.root / "input"}, self.root / "cache", dirs)
                 env = game.call_args.kwargs["env"]
                 self.assertEqual(env.get("NXRT_SYSTEM_LANGUAGE"), "AmericanEnglish" if active else None)
+                self.assertEqual(env.get("NXRT_GFX_UI_LANGUAGE"), "ar" if active else None)
                 self.assertEqual(env.get("NXRT_FS_MODS"), str(mods) if active else None)
                 self.assertIn("language = French", ini.read_text())
             build.assert_called_once()

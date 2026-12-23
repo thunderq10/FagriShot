@@ -262,6 +262,8 @@ def launch(paths, cache, dirs):
         if movie_map.is_file():
             env["NXRT_FEFW_ARABIC_MOVIE_MAP"] = str(movie_map.resolve())
         env["NXRT_SYSTEM_LANGUAGE"] = "AmericanEnglish"
+        if ini.get("gfx", "ui_language").lower() in ("", "auto"):
+            env["NXRT_GFX_UI_LANGUAGE"] = "ar"      # The F1 menu. A language the player wrote into the ini stays.
     layers, names = mods.compose(dirs, PRIVATE, text, paths["romfs"])
     if layers:
         env["NXRT_FS_MODS"] = str(layers)
