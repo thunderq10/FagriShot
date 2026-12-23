@@ -73,3 +73,10 @@ class PlayerDistribution(unittest.TestCase):
                     verify_player.verify_imports(root, ["helper.exe"])
                 (root / "msvcp140.dll").touch()
                 self.assertEqual(verify_player.verify_imports(root, ["helper.exe"]), (1, []))
+
+    def test_the_engine_never_looks_for_releases_itself(self):
+        # The original project's game asks GitHub at every start when its build names a release. README: "What goes online".
+        text = (player.ROOT / "game-build/fefw/CMakeLists.txt").read_text(encoding="utf-8")
+        code = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+        self.assertNotRegex(code, r"\bset\s*\(\s*(NXRT_RELEASE_VERSION|NXRT_UPDATE_REPO)\b")
+        self.assertRegex(code, r"\bunset\s*\(\s*NXRT_RELEASE_VERSION\s+CACHE\s*\)")
