@@ -144,10 +144,12 @@ def load_state(settings):
         state = {}
     if not isinstance(state, dict) or state.get("schema") != 1:
         state = {}
-    order, on = state.get("order"), state.get("on")
+    order, on, pages = state.get("order"), state.get("on"), state.get("pages")
     return {"schema": 1, "enabled": state.get("enabled") is not False,
             "order": [i for i in order if isinstance(i, str)] if isinstance(order, list) else [],
-            "on": {k: v for k, v in on.items() if isinstance(v, bool)} if isinstance(on, dict) else {}}
+            "on": {k: v for k, v in on.items() if isinstance(v, bool)} if isinstance(on, dict) else {},
+            # The GameBanana number of a mod that was found there.
+            "pages": {k: v for k, v in pages.items() if isinstance(v, int)} if isinstance(pages, dict) else {}}
 
 
 def installed(dirs, state=None):
@@ -163,8 +165,8 @@ def installed(dirs, state=None):
 
 def save_state(dirs, state, mods):
     known = [m.id for m in mods]
-    write_json(dirs["settings"] / "mods.json", {**state, "order": known,
-                                                "on": {k: v for k, v in state["on"].items() if k in known}})
+    write_json(dirs["settings"] / "mods.json", {**state, "order": known, **{
+        part: {k: v for k, v in state[part].items() if k in known} for part in ("on", "pages")}})
 
 
 def pick(mods, key):
@@ -200,7 +202,7 @@ def overview(dirs, romfs=None, arabic=()):
         lost = Counter(winner[path] for path in files[mod.id] if winner[path] != mod.id) if mod.on else Counter()
         listed.append({"id": mod.id, **names[mod.id], "on": mod.on, "files": len(files[mod.id]),
                        "size": sum(files[mod.id].values()), "code": mod.exefs is not None,
-                       "in_game": belongs(files[mod.id], romfs), "picture": picture(mod.path),
+                       "in_game": belongs(files[mod.id], romfs), "picture": picture(mod.path), "page": state["pages"].get(mod.id),
                        "arabic_files": lost.pop(None, 0),
                        "replaced": [{"name": names[key]["name"], "files": n} for key, n in lost.most_common()]})
     return {"folder": str(dirs["mods"]), "enabled": state["enabled"], "mods": listed}
@@ -378,10 +380,10 @@ def session_folder(dirs, session):
     return staging(dirs) / session
 
 
-def inspect(dirs, source, romfs=None):
+def inspect(dirs, source, romfs=None, page=None):
     """Unpack or copy the chosen file to a private place and say what is in it. Nothing is added yet."""
     source = Path(source)
-    for old in folders(staging(dirs)):
+    for old in [*folders(staging(dirs)), *folders(dirs["caches"] / "mod-downloads")]:
         if time.time() - old.stat().st_mtime > 3600:
             shutil.rmtree(old, ignore_errors=True)
     is_folder = source.is_dir()
@@ -424,7 +426,7 @@ def inspect(dirs, source, romfs=None):
             offers.append({"id": mod.id, **about, "name": name, "files": len(files), "size": sum(files.values()),
                            "code": mod.exefs is not None, "in_game": belongs(files, romfs), "loose": loose is not None,
                            "installed": name.lower() in present})
-        write_json(area / "session.json", {"offers": offers})
+        write_json(area / "session.json", {"offers": offers, "page": page})
         return {"session": session, "source": source.name, "offers": offers}
     except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, NotImplementedError, EOFError) as exc:
         shutil.rmtree(area, ignore_errors=True)
@@ -452,10 +454,11 @@ def discard(dirs, session):
 def install(dirs, private, session, picks):
     """Add the chosen mods. One that is already there is replaced and keeps its place and its switch."""
     area = session_folder(dirs, session)
-    offers = {o["id"]: o for o in json.loads((area / "session.json").read_bytes())["offers"]}
+    saved = json.loads((area / "session.json").read_bytes())
+    offers = {o["id"]: o for o in saved["offers"]}
     if not isinstance(picks, list) or not picks or any(p not in offers for p in picks):
         raise ValueError("Choose at least one mod to add.")
-    added, new = [], []
+    added, new, placed = [], [], []
     with game_closed(private), build_lock(dirs["settings"] / "mods.lock"):
         dirs["mods"].mkdir(parents=True, exist_ok=True)
         present = {title(m).lower(): m.path for m in find(dirs["mods"])}
@@ -486,8 +489,13 @@ def install(dirs, private, session, picks):
                     old.rename(target)
                 raise
             added.append(offer["name"])
+            placed.append(target.relative_to(dirs["mods"]).as_posix())
         state = load_state(dirs["settings"])
         state["on"].update(dict.fromkeys(new, True))
+        for key in placed:
+            state["pages"].pop(key, None)
+        if saved.get("page"):
+            state["pages"].update(dict.fromkeys(placed, saved["page"]))
         mods = installed(dirs, state)
         save_state(dirs, state, [m for m in mods if m.id not in new] + [m for m in mods if m.id in new])
     shutil.rmtree(area, ignore_errors=True)
@@ -571,7 +579,20 @@ def request(dirs, private, text, romfs=None, arabic=()):
     if not isinstance(ask, dict):
         raise ValueError("Unknown request for mods.")
     action, answer = ask.get("action", "list"), {}
-    if action == "inspect":
+    if action in ("find", "about", "download"):
+        from . import browse
+        number = ask.get("id") if isinstance(ask.get("id"), int) else 0
+        if action == "find":
+            return browse.find(ask.get("page", 1), ask.get("sort"), ask.get("text"))
+        if action == "about":
+            return browse.about(number, {p.name.lower() for p in folders(romfs)} if romfs else ())
+        file = ask.get("file") if isinstance(ask.get("file"), int) else 0
+        packed = browse.download(dirs["caches"] / "mod-downloads", number, file, browse.report)
+        try:
+            answer["offer"] = inspect(dirs, packed, romfs, number)
+        finally:
+            shutil.rmtree(packed.parent, ignore_errors=True)
+    elif action == "inspect":
         answer["offer"] = inspect(dirs, str(ask.get("source", "")), romfs)
     elif action == "install":
         answer["added"] = install(dirs, private, ask.get("session"), ask.get("picks"))

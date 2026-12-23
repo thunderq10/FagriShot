@@ -54,14 +54,19 @@
 </dl></details>
 </div></section>
 
-<section id="mods" hidden><div class="card"><div class="row between"><label class="inline"><input id="mods-enabled" class="switch" type="checkbox"> <span data-t="mods.use"></span></label><span class="tag" id="mods-summary"></span></div>
+<section id="mods" hidden>
+<div class="tabs" role="tablist" data-t-label="nav.mods"><button id="tab-installed" role="tab" aria-selected="true" aria-controls="mods-installed" data-t="find.yours"></button><button id="tab-find" role="tab" aria-selected="false" aria-controls="mods-find" data-t="find.tab"></button></div>
+<div id="mods-installed" role="tabpanel"><div class="card"><div class="row between"><label class="inline"><input id="mods-enabled" class="switch" type="checkbox"> <span data-t="mods.use"></span></label><span class="tag" id="mods-summary"></span></div>
 <p data-t="mods.intro"></p>
 <div class="row"><button id="mods-add" class="primary" data-t="mods.add"></button><button id="mods-add-folder" data-t="mods.addFolder"></button><button data-open="mods" data-t="mods.open"></button><button id="mods-refresh" data-t="mods.refresh"></button></div>
 <progress id="mods-progress" hidden data-t-label="activity.running"></progress><p id="mods-message" role="status"></p></div>
 <div id="mods-offer" class="card" hidden></div>
 <p id="mods-order"></p>
 <ol id="mods-list"></ol>
-<div id="mods-empty" class="card empty" hidden><h2 data-t="mods.empty"></h2><p data-t="mods.emptyText"></p><button data-link="mods" data-t="mods.find"></button></div></section>
+<div id="mods-empty" class="card empty" hidden><h2 data-t="mods.empty"></h2><p data-t="mods.emptyText"></p><button id="mods-find-first" data-t="find.tab"></button></div></div>
+<div id="mods-find" role="tabpanel" hidden><div class="card"><p data-t="find.intro"></p>
+<form id="find-form" class="row"><input id="find-text" type="search" maxlength="60" data-t-label="find.search"><button class="primary" data-t="find.go"></button><select id="find-sort" data-t-label="find.sort"></select><button type="button" data-link="mods" data-t="find.site"></button></form></div>
+<ol id="find-list"></ol><div class="row"><span id="find-status" role="status"></span><button id="find-retry" data-t="find.retry" hidden></button><button id="find-more" data-t="find.more" hidden></button></div></div></section>
 
 <section id="data" hidden><div class="card"><h2 data-t="data.title"></h2><dl>
 <dt data-t="data.settings"></dt><dd><span id="loc-settings" dir="ltr"></span><button data-open="settings" data-t="data.open"></button></dd>

@@ -351,6 +351,27 @@ await session(fakeExe,[],path.join(run,'fixture-webview'),fakeData,async({evalua
     'selected Unicode locations reach one backend command', 'build phases stream visibly',
     'Cancel stops the running build and leaves Play disabled','retry builds and enables ready saved inputs',
     'changing a selected path disables Play', 'GUI Play uses the ready paths');
+
+  await click('nav [data-page=mods]');
+  await click('#tab-find');
+  await wait("document.querySelectorAll('#find-list li').length===1 && !document.querySelector('#find-more').hidden",'shared mods');
+  await click('#find-more');
+  await wait("document.querySelectorAll('#find-list li').length===2 && document.querySelector('#find-more').hidden",'second page');
+  await click('#find-list li button');
+  await wait("document.querySelectorAll('.find-file').length===4",'files of a shared mod');
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.find-file'),f=>{const b=f.querySelector('button');return b?!b.disabled:null})"),[true,true,null,false]);
+  await click('.find-file:nth-of-type(2) button');
+  await wait("document.querySelector('#find-bar')?.value===50",'download progress');
+  assert.equal(await evaluate("document.querySelector('#mods-add').disabled"),true);
+  await click('.find-progress button');
+  await wait("document.querySelector('#find-status').textContent==='The download was cancelled.' && !document.querySelector('#find-bar')",'cancelled download');
+  await click('.find-file button');
+  await wait("!document.querySelector('#mods-installed').hidden && !document.querySelector('#mods-offer').hidden && !document.querySelector('#mods-confirm').disabled",'downloaded mod offered');
+  await click('#tab-find');
+  await evaluate("document.querySelector('#find-text').value='nothing';document.querySelector('#find-form').requestSubmit()");
+  await wait("document.querySelector('#find-status').textContent==='No mods found.'",'empty search');
+  passed.push('shared mods are listed page by page and searched','only files that can work and are confirmed clean can be downloaded',
+    'a download shows its progress, can be cancelled, and is offered before anything is added');
 });
 if (direct) {
   const profile=path.join(run,'direct-success-webview');

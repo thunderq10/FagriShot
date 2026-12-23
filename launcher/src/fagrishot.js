@@ -3,6 +3,7 @@ import {getVersion} from '@tauri-apps/api/app';
 import {listen} from '@tauri-apps/api/event';
 import './fagrishot.css';
 import {backend, language, onLanguage, setLanguage, t, translatePage} from './language.js';
+import {bindFind, showFind} from './find-mods.js';
 import {bindMods, blockMods, refreshMods} from './mods-page.js';
 import {bindPreferences, blockPreferences, loadArabic, preferencesBusy} from './player-preferences.js';
 
@@ -215,7 +216,9 @@ onLanguage(() => {
 translatePage();
 showLanguage();
 bindPreferences(controls);
-bindMods(() => navigate('mods'));
+bindMods(() => { navigate('mods'); showFind(false); });
+bindFind();
+q('mods-find-first').onclick = () => showFind(true);
 loadArabic().then(refreshMods);
 navigate('setup');
 controls();
