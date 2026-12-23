@@ -302,20 +302,20 @@ def guides(payload, revision):
 3. Click Build game code. Keep the window open while the launcher builds the game and prepares its shaders.
 4. Click Play. Confirm the opening Autosave prompt with Enter or Space.
 
-Graphics settings is beside Play. The Arabic text option shows how many entries are reviewed or machine translated
-in your installed offline catalog. Its private game-text and font overlays are built from your verified RomFS on the next launch.
+Graphics settings is beside Play. Turn on Arabic text preview to play in Arabic. The first start with it prepares the
+text from your own game files. Mods lets you add, sort and switch mods. The launcher speaks English and Arabic.
 
 See README.md for controls, backup and troubleshooting. Windows 11 x64, WebView2 and a Vulkan 1.3 driver are required.
 
 دليل التشغيل السريع
 
 1. استخرج محتويات الملف المضغوط كاملة في مجلد تستطيع الكتابة فيه، ثم افتح FagriShotLauncher.exe.
-2. في Game setup، اختر مجلد ExeFS ومجلد RomFS المدمج من نسختك من التحديث 131072.
-3. اضغط Build game code واترك النافذة مفتوحة حتى يكتمل بناء اللعبة وتجهيز برامج التظليل.
-4. اضغط Play. عندما تظهر رسالة Autosave، اضغط Enter أو Space للمتابعة.
+2. في «إعداد اللعبة» (Game setup)، اختر مجلد ExeFS ومجلد RomFS المدمج من نسختك من التحديث 131072.
+3. اضغط «بناء اللعبة» (Build game code) واترك النافذة مفتوحة حتى يكتمل البناء وتجهيز برامج التظليل.
+4. اضغط «ابدأ اللعب» (Play). عندما تظهر رسالة الحفظ التلقائي، اضغط Enter أو المسافة للمتابعة.
 
-ستجد Graphics settings بجانب Play. يعرض خيار النص العربي عدد النصوص المراجعة والنصوص المترجمة آليا في الحزمة المثبتة.
-ينشئ المشغّل ملفات النصوص والخطوط محليًا عند التشغيل التالي باستخدام ملفات RomFS التي تحقّق منها.
+ستجد «إعدادات الرسوم» بجانب «ابدأ اللعب». فعّل «معاينة النص العربي» للعب بالعربية، ويجهّز المشغّل النصوص من ملفات لعبتك عند
+أول تشغيل. ومن «التعديلات» تضيف التعديلات وترتّبها وتوقفها. يمكنك تبديل لغة المشغّل من القائمة الجانبية.
 
 تجد شرح التحكم والنسخ الاحتياطي وحل المشكلات في README.ar.md.
 """

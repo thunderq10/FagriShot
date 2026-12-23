@@ -97,7 +97,7 @@ def verify(path):
                 raise ValueError("The player archive has duplicate or case-colliding paths.")
             marker = json.loads(archive.read("player-package.json"))
             files = marker["files"]
-            if (marker["schema"] != 1 or marker["product"] != "FagriShot" or marker["version"] not in {"0.2.0", "0.3.0", "0.3.1"}
+            if (marker["schema"] != 1 or marker["product"] != "FagriShot" or marker["version"] not in {"0.2.0", "0.3.0", "0.3.1", "0.4.0"}
                     or set(files) != set(names) - {"player-package.json"}):
                 raise ValueError("The player manifest does not cover the exact archive payload.")
             archive.extractall(install)
@@ -149,6 +149,18 @@ def verify(path):
             if not json.loads(run("enable Arabic preview", [launcher, "arabic-set", "--enabled", "on"]))["enabled"]:
                 raise ValueError("The Arabic preview preference was not saved.")
             run("disable Arabic preview", [launcher, "arabic-set", "--enabled", "off"])
+        if "fagrishot/mods.py" in files:
+            packed = area / "sample.zip"
+            with zipfile.ZipFile(packed, "w") as sample:
+                sample.writestr("Sample/romfs/UI/sample.bin", b"sample")
+            def ask(label, **request):
+                return json.loads(run(label, [launcher, "mods", json.dumps(request)]))
+            offer = ask("read a mod archive", action="inspect", source=str(packed))["offer"]
+            if ask("list mods of a new profile")["mods"] or [o["name"] for o in offer["offers"]] != ["Sample"]:
+                raise ValueError("A mod was added before the player confirmed it.")
+            added = ask("add a mod", action="install", session=offer["session"], picks=["Sample"])["mods"]
+            if [(m["id"], m["on"], m["files"]) for m in added] != [("Sample", True, 1)]:
+                raise ValueError("The player could not add a mod.")
         run("embedded Python libraries", [exe, "-I", "-c",
             "import capstone,elftools,lz4.block,unicorn,zbic,zstandard"])
         run("persistent folder selection", [launcher, "configure", "--exefs", area / "dump/exefs", "--romfs", area / "dump/romfs"])

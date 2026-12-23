@@ -7,12 +7,12 @@ With Microsoft Store Python, Windows can redirect this folder into the Python pa
 | Folder | Contents |
 | --- | --- |
 | build | Compiled game and prepared executable modules for the Windows player. Compatible installs under the same Windows account reuse this folder. |
-| settings | Selected input paths in `launcher.json`, runtime `fefw.ini`, controls and a save-operation lock. |
+| settings | Selected input paths in `launcher.json`, runtime `fefw.ini`, controls, the order and switches of mods in `mods.json`, and a save-operation lock. |
 | saves | The game’s local save tree. The launcher provides this root explicitly at launch. |
 | backups | Timestamped snapshots with per-file SHA-256 digests. Retention keeps the ten most recent verified snapshots. It also preserves damaged or unrecognized backup folders for inspection. |
-| caches | Shader corpus, validated SPIR-V, runtime pipeline and texture cache. A new identity gets a different namespace. |
+| caches | Shader corpus, validated SPIR-V, runtime pipeline and texture cache. A new identity gets a different namespace. Mods are downloaded and unpacked here before they are added. |
 | logs | Input fingerprints and the main runtime `FagriShot.log`. Runtime exception and hang reports default to the private game executable directory. |
-| mods | Reserved product namespace. Baseline launch disables file overrides and native mod DLLs. |
+| mods | The player's [mods](mods.md), one folder each. At Play, `build/mod-set` holds links to those that are on, followed by the Arabic text. Without mods the game starts with no file overrides. Native mod DLLs stay disabled. |
 
 On Linux the CLI maps configuration to `$XDG_CONFIG_HOME/fagrishot`, saves/backups/mods to `$XDG_DATA_HOME/fagrishot`, logs to `$XDG_STATE_HOME/fagrishot` and caches to `$XDG_CACHE_HOME/fagrishot`, with the standard home-directory defaults. Native Linux and Proton gameplay both await separate verification. The current game build and the distributed launcher target Windows x64.
 
