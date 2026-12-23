@@ -355,6 +355,8 @@ await session(fakeExe,[],path.join(run,'fixture-webview'),fakeData,async({evalua
   await click('nav [data-page=mods]');
   await click('#tab-find');
   await wait("document.querySelectorAll('#find-list li').length===1 && !document.querySelector('#find-more').hidden",'shared mods');
+  // What is typed without searching does not change the search that "Show more" continues.
+  await evaluate("document.querySelector('#find-text').value='typed only'");
   await click('#find-more');
   await wait("document.querySelectorAll('#find-list li').length===2 && document.querySelector('#find-more').hidden",'second page');
   await click('#find-list li button');
@@ -363,8 +365,15 @@ await session(fakeExe,[],path.join(run,'fixture-webview'),fakeData,async({evalua
   await click('.find-file:nth-of-type(2) button');
   await wait("document.querySelector('#find-bar')?.value===50",'download progress');
   assert.equal(await evaluate("document.querySelector('#mods-add').disabled"),true);
+  assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('.find-file > button'),b=>b.disabled)"),[true,true]);
   await click('.find-progress button');
   await wait("document.querySelector('#find-status').textContent==='The download was cancelled.' && !document.querySelector('#find-bar')",'cancelled download');
+  await wait("document.querySelectorAll('.find-file').length===4 && !document.querySelector('.find-file > button').disabled",'the same mod, asked again');
+  await evaluate("document.querySelector('#find-text').value=''");
+  await evaluate("var sort=document.querySelector('#find-sort');sort.value='newest';sort.dispatchEvent(new Event('change'))");
+  await wait("document.querySelector('#find-status').textContent==='' && document.querySelectorAll('#find-list li').length===1",'a new list without the old message');
+  await click('#find-list li button');
+  await wait("document.querySelectorAll('.find-file').length===4",'files again');
   await click('.find-file button');
   await wait("!document.querySelector('#mods-installed').hidden && !document.querySelector('#mods-offer').hidden && !document.querySelector('#mods-confirm').disabled",'downloaded mod offered');
   await click('#tab-find');

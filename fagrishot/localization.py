@@ -262,6 +262,15 @@ class MessageTable:
         return bytes(result)
 
 
+def unpack(packed, limit):
+    """Decompress one frame. The limit of zstandard itself does not count when the frame says how large it is."""
+    import zstandard
+
+    if zstandard.frame_content_size(packed) > limit:
+        raise LocalizationError("A compressed resource exceeds the size limit.")
+    return zstandard.ZstdDecompressor().decompress(packed, max_output_size=limit)
+
+
 def read_resource(path):
     import zstandard
 

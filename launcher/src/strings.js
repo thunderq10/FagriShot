@@ -79,7 +79,7 @@ export const en = {
   'mods.onlyCode': 'This mod contains only program code (exefs), which FagriShot cannot use.',
   'mods.foreign': 'None of its files exist in your game. It may be for another game or version, or it only adds new files.',
   'mods.offer': 'Add from {source}', 'mods.offerMany': 'This file contains several mods. Choose the ones you want.',
-  'mods.offerReplace': 'Already installed. Adding it replaces the copy you have.', 'mods.confirm': 'Add', 'mods.cancel': 'Cancel',
+  'mods.offerReplace': 'Already installed. Adding it replaces your copy, which goes to the Recycle Bin.', 'mods.confirm': 'Add', 'mods.cancel': 'Cancel',
 
   'find.yours': 'Your mods', 'find.tab': 'Find mods',
   'find.intro': 'Mods that players share on GameBanana. FagriShot contacts the site only while you use this page. Mods with a content warning are left out.',
@@ -196,7 +196,7 @@ export const ar = {
   'mods.onlyCode': 'لا يحتوي هذا التعديل إلا على شيفرة برمجية (exefs)، ولا يستطيع FagriShot استخدامها.',
   'mods.foreign': 'لا يوجد أي من ملفاته في لعبتك. قد يكون للعبة أخرى أو لإصدار آخر، أو أنه يضيف ملفات جديدة فقط.',
   'mods.offer': 'إضافة من {source}', 'mods.offerMany': 'يحتوي هذا الملف على عدة تعديلات. اختر ما تريده منها.',
-  'mods.offerReplace': 'هذا التعديل مثبّت، وإضافته تستبدل النسخة الموجودة لديك.', 'mods.confirm': 'إضافة', 'mods.cancel': 'إلغاء',
+  'mods.offerReplace': 'هذا التعديل مثبّت. إضافته تستبدل نسختك، وتُنقل النسخة القديمة إلى سلة المحذوفات.', 'mods.confirm': 'إضافة', 'mods.cancel': 'إلغاء',
 
   'find.yours': 'تعديلاتك', 'find.tab': 'البحث عن تعديلات',
   'find.intro': 'تعديلات ينشرها اللاعبون على GameBanana. لا يتصل FagriShot بالموقع إلا عند استخدامك هذه الصفحة. ولا تظهر هنا التعديلات التي تحمل تحذيرًا من محتواها.',
@@ -274,6 +274,10 @@ export const arBackend = [
   [/^This version of Windows cannot unpack (\S+) files\..*$/, 'لا يستطيع إصدار Windows هذا فكّ ضغط ملفات \u200e$1. فكّ ضغط الملف بنفسك ثم اضغط «إضافة مجلد».'],
   [/^(.*) contains only code, which FagriShot cannot use\.$/, 'لا يحتوي «$1» إلا على شيفرة برمجية، ولا يستطيع FagriShot استخدامها.'],
   [/^The file paths in (.*) are too long for Windows\..*$/, 'مسارات الملفات في «$1» أطول مما يسمح به Windows. اختر لمجلده اسمًا أقصر.'],
+  [/^FagriShot keeps its own data in this folder\..*$/, 'يحفظ FagriShot بياناته في هذا المجلد. اختر مجلد تعديل.'],
+  [/^Two of the chosen mods are called (.*)\. Choose one of them\.$/, 'اثنان من التعديلات المختارة اسمهما «$1». اختر واحدًا منهما.'],
+  [/^Windows could not move the files of (.*)\. Close any program.*$/, 'تعذّر على Windows نقل ملفات «$1». أغلق البرامج التي تستخدمها ثم حاول مجددًا. لم يُضف شيء.'],
+  [/^This mod is outside the mods folder\..*$/, 'هذا التعديل خارج مجلد التعديلات. أزله من مستكشف الملفات.'],
   [/^This selection has expired\..*$/, 'انتهت صلاحية هذا الاختيار. اختر التعديل مجددًا.'],
   [/^Choose at least one mod to add\.$/, 'اختر تعديلًا واحدًا على الأقل.'],
   [/^The mod (.*) is no longer in the mods folder\..*$/, 'لم يعد التعديل «$1» موجودًا في مجلده. اضغط «تحديث القائمة».'],

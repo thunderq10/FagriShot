@@ -7,6 +7,7 @@ the same way as an archive the player picks: unpacked to a private place, checke
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from html.parser import HTMLParser
+from http.client import HTTPException
 import json
 from pathlib import Path
 import re
@@ -17,6 +18,9 @@ import sys
 import time
 from urllib.parse import quote, urlencode
 import urllib.request
+
+from .mod_files import whole
+from .mods import other_game
 
 SITE = "https://gamebanana.com"
 GAME = 26274
@@ -55,7 +59,7 @@ def plain(html, limit):
     reader = Text()
     reader.feed(str(html or ""))
     lines = (" ".join(line.split()) for line in "".join(reader.parts).splitlines())
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    text = whole(re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip())
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " …"
 
 
@@ -77,7 +81,7 @@ def fetch(path):
     try:
         with connect(f"{SITE}/apiv11/{path}") as answer:
             data = answer.read(MAX_ANSWER + 1)
-    except OSError as exc:
+    except (OSError, HTTPException) as exc:
         raise ValueError("Could not reach GameBanana. Check your connection and try again.") from exc
     if len(data) > MAX_ANSWER:
         raise ValueError("GameBanana sent an answer that is too large.")
@@ -95,7 +99,7 @@ def ask(path):
 
 
 def word(value, limit=80):
-    return " ".join(value.split())[:limit] if isinstance(value, str) else ""
+    return whole(" ".join(value.split())[:limit]) if isinstance(value, str) else ""
 
 
 def count(value):
@@ -104,6 +108,13 @@ def count(value):
 
 def summary(record):
     """One mod of a list, or None for one that is not shown: replaced by its author, or with a content warning."""
+    try:
+        return _summary(record)
+    except (AttributeError, IndexError, KeyError, TypeError):
+        return None             # One odd record does not take the others with it.
+
+
+def _summary(record):
     if not isinstance(record, dict) or not count(record.get("_idRow")) or not word(record.get("_sName")):
         return None
     if record.get("_bIsObsolete") or record.get("_bHasContentRatings") or record.get("_aContentRatings"):
@@ -129,8 +140,8 @@ def find(page=1, sort="popular", text=""):
         answer = ask("Mod/Index?" + urlencode({"_nPerpage": PER_PAGE, "_nPage": page, "_aFilters[Generic_Game]": GAME,
                                                "_sSort": SORTS.get(sort, SORTS["popular"])}))
     records = answer.get("_aRecords") if isinstance(answer.get("_aRecords"), list) else []
-    return {"page": page, "mods": [m for m in map(summary, records) if m],
-            "more": bool(records) and not (answer.get("_aMetadata") or {}).get("_bIsComplete", True)}
+    state = answer.get("_aMetadata") if isinstance(answer.get("_aMetadata"), dict) else {}
+    return {"page": page, "mods": [m for m in map(summary, records) if m], "more": bool(records) and state.get("_bIsComplete") is False}
 
 
 def kind(listing, name, game=()):
@@ -138,12 +149,12 @@ def kind(listing, name, game=()):
     if Path(name).suffix.lower() not in (".zip", ".7z", ".rar"):
         return "unknown"
     names = [line.strip().replace("\\", "/").lower() for line in listing.splitlines() if line.strip()]
-    inside = [n.split("/") for n in names]
+    inside = [parts for parts in (n.split("/") for n in names) if not any(map(other_game, parts))]
     files = any("romfs" in parts[:-1] for parts in inside)
     if not files and game:
         # Packed without its romfs folder, as mods.loose_content accepts.
         files = any(parts[i] in game for parts in inside for i in range(min(len(parts) - 1, 4))) and not any("exefs" in p for p in inside)
-    code = any("exefs" in parts[:-1] or parts[-1].endswith((".ips", ".pchtxt", ".dll", ".nso")) for parts in inside)
+    code = any("exefs" in parts[:-1] or parts[-1].endswith((".ips", ".pchtxt", ".dll", ".nso", ".nsp")) for parts in inside)
     return "mixed" if files and code else "files" if files else "code" if code else "unknown"
 
 
@@ -211,7 +222,7 @@ def download(folder, mod, file_id, progress=lambda done, size: None):
             raise ValueError("The download is damaged. Try again.")
         progress(done, size)
         return target
-    except OSError as exc:
+    except (OSError, HTTPException) as exc:
         shutil.rmtree(target.parent, ignore_errors=True)
         raise ValueError("The download stopped. Check your connection and the free space on your drive, then try again.") from exc
     except BaseException:
