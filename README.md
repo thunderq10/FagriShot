@@ -35,7 +35,7 @@ The launcher itself is available in English and Arabic. It follows the language 
 
 Open **Mods** and drop a `.zip`, `.7z` or `.rar` file on the window, or choose **Add mod**. The launcher shows what is inside before it adds anything. You can switch each mod on or off and sort the list: if two mods change the same file, the game uses the one further down. The Arabic text always comes last, so it stays complete. Only a text that a mod adds or changes keeps the mod's words. Your own RomFS is never changed.
 
-**Find mods** lists what players share on GameBanana and says for each file, before you download it, whether FagriShot can use it. Mods that replace game files work. Mods that depend on program code (`exefs`, DLL files) do not work yet. [Mods in detail](docs/mods.md)
+**Find mods** lists what players share on GameBanana and says for each file, before you download it, whether FagriShot can use it. Mods that replace game files work. Mods that depend on program code (`exefs`, DLL files) do not work yet. [Mods in detail](docs/player-mods.md)
 
 ## Graphics settings
 

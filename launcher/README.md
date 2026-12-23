@@ -8,7 +8,7 @@ Open **Graphics settings** beside **Play**. Choose a window or full screen, an o
 
 TAAU and bilinear scaling are built in. NVIDIA DLSS requires an RTX GPU, a compatible driver and the four Streamline files `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll`. The launcher checks for them under `upscalers/streamline` in the player folder and in the game's other supported locations. The game checks GPU and driver support at startup. Enable **Arabic text preview** in Game setup to play with Arabic text.
 
-**Mods** lists, sorts and switches the player's mods, adds archives and folders, and finds shared mods on GameBanana. The work is done by `fagrishot/mods.py` and `fagrishot/browse.py`. The window passes requests as JSON through the `mods` command. [Mods](../docs/mods.md)
+**Mods** lists, sorts and switches the player's mods, adds archives and folders, and finds shared mods on GameBanana. The work is done by `fagrishot/mods.py` and `fagrishot/browse.py`. The window passes requests as JSON through the `mods` command. [Mods](../docs/player-mods.md)
 
 Every text of the window is in `src/strings.js`, in English and Arabic, together with the Arabic wording of the backend's messages. The window follows the language and the light or dark colours of Windows.
 
