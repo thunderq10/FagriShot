@@ -278,7 +278,7 @@ def add_arabic_campaign(payload, directory):
 
 
 def guides(payload, revision):
-    names = {"README.md", "README.ar.md", "docs/inputs.md", "docs/storage.md", "docs/status.md",
+    names = {"README.md", "README.ar.md", "docs/inputs.md", "docs/mods.md", "docs/storage.md", "docs/status.md",
              "docs/foundation.md", "docs/BUILDING.md", "docs/package.md", "docs/longshot.md",
              "docs/cpu-verification.md", "docs/runtime-verification.md", "docs/shader-verification.md"}
     for name in sorted(names):
