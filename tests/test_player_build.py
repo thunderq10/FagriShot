@@ -96,6 +96,37 @@ class PortableBuild(unittest.TestCase):
         self.assertEqual(self.backend.call_count, 2)
         self.assertNotEqual(old_stage, self.stage)
 
+    def test_new_workspace_takes_over_the_objects_and_the_old_game_stays_usable(self):
+        self.build()
+        old_stage = self.stage
+        (old_stage / "build/objcache/main").mkdir(parents=True)
+        (old_stage / "build/objcache/main/unit.key.hash.o").write_bytes(b"object")
+        old_compiler = self.resources["tools/build/zig/zig.exe"]
+        self.resources["tools/build/zig/zig.exe"] = b"new compiler"
+        self.revision.return_value = {"commit": "new engine"}
+        self.write_package()
+        self.build()
+        self.assertNotEqual(old_stage, self.stage)
+        self.assertEqual((self.stage / "build/objcache/main/unit.key.hash.o").read_bytes(), b"object")
+        self.assertFalse((old_stage / "build/objcache").exists())
+        # Back to the older release: its finished game is installed again without compiling.
+        self.resources["tools/build/zig/zig.exe"] = old_compiler
+        self.revision.return_value = {"commit": "fixture"}
+        self.write_package()
+        self.build()
+        self.assertEqual(self.backend.call_count, 2)
+
+    def test_objects_that_cannot_be_moved_do_not_stop_the_build(self):
+        self.build()
+        (self.stage / "build/objcache").mkdir(parents=True)
+        self.resources["tools/build/zig/zig.exe"] = b"new compiler"
+        self.revision.return_value = {"commit": "new engine"}
+        self.write_package()
+        with patch.object(Path, "rename", side_effect=PermissionError("held open")):
+            self.build()
+        self.assertEqual(self.backend.call_count, 2)
+        self.assertEqual(json.loads(self.stamp.read_bytes())["source"], {"commit": "new engine"})
+
     def test_changed_cache_is_recompiled_before_repair(self):
         self.build()
         (self.stage / "fefw.sites").write_bytes(b"stale")
