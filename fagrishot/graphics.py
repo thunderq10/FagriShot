@@ -122,7 +122,7 @@ def read(ini, game_dir, root):
         "upscaler": ini.get("dlss", "upscaler", "taau").lower(),
         "reflections": ini.get("fefw", "reflections", "full").lower(),
         "ray_reflections": "on" if ini.get("experimental", "rt_visible_reflections").lower() in {"true", "1", "yes", "on"} else "off",
-        "window": controls_file(ini).get("display", "window_mode", "windowed").lower(),
+        "window": controls_file(ini).get("display", "window_mode", "borderless").lower(),    # the runtime's default, play_types.h
         "installed": upscaler_files(ini, game_dir, root),
     }
 

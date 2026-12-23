@@ -283,6 +283,7 @@ struct G {
     std::atomic<float> vib[2][2] = {};   // [hand][low, high] amplitude
 
     // rebinding
+    FocusHold focus_hold;                // [tweaks] pause_unfocused; the frame boundary's thread only
     std::atomic<int> capture_state{0};   // 0 idle, 1 waiting for an input
     std::mutex cap_mu;
     bool cap_have = false;
@@ -972,12 +973,12 @@ int update_hook(::Ctx*, uint64_t, void*) {
     auto should_pause = [&]() {
         const bool ov = st.overlay && st.overlay->blocks_game();
         if (ov && st.settings.fastboot.pause_in_menu) return true;
-        const bool unfoc = st.window && !platform::focused();
+        const bool unfoc = st.window && st.focus_hold(platform::focused());
         if (unfoc && st.settings.fastboot.pause_unfocused) return true;
         return st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
     };
     if (should_pause()) {
-        const bool unfoc_start = st.window && !platform::focused();
+        const bool unfoc_start = st.window && st.focus_hold(platform::focused());
         const bool ext_start = !overlay_visible && !unfoc_start && st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
         NXLOG_I(kTag, "pause: entering runtime pause (%s)",
                 overlay_visible ? "F1 menu open" : (ext_start ? "Steam menu / external" : (unfoc_start ? "window unfocused" : "other")));

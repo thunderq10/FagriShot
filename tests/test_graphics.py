@@ -33,10 +33,12 @@ class GraphicsPreferences(unittest.TestCase):
         self.assertEqual(Ini(self.ini).get("fefw", "fps120"), "0")
 
     def test_window_mode_is_kept_with_the_controls_of_the_game(self):
-        self.assertEqual(self.graphics()["window"], "windowed")
-        self.graphics(window="borderless")
+        # A new player has no controls.ini yet: the launcher shows what the game will do, its own default.
+        source = Path(__file__).resolve().parents[1] / "runtime/src/gfx/play/play_types.h"
+        self.assertIn(f'std::string window_mode = "{self.graphics()["window"]}";', source.read_text(encoding="utf-8"))
+        self.graphics(window="windowed")
         controls = self.settings / "controls.ini"
-        self.assertEqual(controls.read_text(encoding="utf-8").split(), ["[display]", "window_mode", "=", "borderless"])
+        self.assertEqual(controls.read_text(encoding="utf-8").split(), ["[display]", "window_mode", "=", "windowed"])
         controls.write_text("[pad]\nrumble = 0\n\n[display]\nwindow_mode = borderless\nvsync = 1\n", encoding="utf-8")
         self.assertEqual(self.graphics(window="exclusive")["window"], "exclusive")
         self.assertEqual(controls.read_text(encoding="utf-8"), "[pad]\nrumble = 0\n\n[display]\nwindow_mode = exclusive\nvsync = 1\n")
