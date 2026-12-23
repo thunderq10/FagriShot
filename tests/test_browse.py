@@ -91,16 +91,32 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual([(f["id"], f["kind"], f["clean"]) for f in shown["files"]], [(7, "files", True), (8, "unknown", False)])
 
     def test_a_download_is_offered_like_a_file_of_the_player_and_remembers_its_page(self):
-        with self.site({"ProfilePage": record(1, _aFiles=[self.file]), "/dl/7": self.data}):
+        page = record(1, "Better title", _sVersion="1.5", _sDescription="Short <b>words</b>", _aFiles=[self.file])
+        with self.site({"ProfilePage": page, "/dl/7": self.data}):
             offer = self.ask(action="download", id=1, file=7)["offer"]
-        self.assertEqual((offer["source"], [o["name"] for o in offer["offers"]]), ("title_mod.zip", ["Title"]))
+        # The archive says nothing about itself, so the list shows what the page says.
+        self.assertEqual((offer["source"], [(o["name"], o["version"], o["author"], o["description"]) for o in offer["offers"]]),
+                         ("title_mod.zip", [("Better title", "1.5", "Someone", "Short words")]))
         self.assertIn(f"[download] {len(self.data)} {len(self.data)}", self.told)
         self.assertEqual((list((self.dirs["caches"] / "mod-downloads").iterdir()), list(self.dirs["mods"].iterdir())), ([], []))
-        self.assertEqual(self.ask(action="install", session=offer["session"], picks=["Title"])["mods"][0]["page"], 1)
+        self.assertEqual([(m["name"], m["page"]) for m in self.ask(action="install", session=offer["session"], picks=["Title"])["mods"]], [("Better title", 1)])
         # The same mod from a file of the player's no longer belongs to that page.
-        (self.root / "title.zip").write_bytes(self.data)
+        with zipfile.ZipFile(self.root / "title.zip", "w") as out:
+            out.writestr("Title/romfs/UI/title.bin", b"own")
+            out.writestr("Title/mod.json", b'{"name": "Better title"}')
         offer = self.ask(action="inspect", source=str(self.root / "title.zip"))["offer"]
-        self.assertIsNone(self.ask(action="install", session=offer["session"], picks=["Title"])["mods"][0]["page"])
+        self.assertEqual([(m["name"], m["page"]) for m in self.ask(action="install", session=offer["session"], picks=["Title"])["mods"]], [("Better title", None)])
+
+    def test_a_downloaded_mod_keeps_what_it_says_about_itself(self):
+        for files, names in (({"A/romfs/a": b"1", "A/mod.json": b'{"name": "Own name"}'}, ["Own name"]), ({"A/romfs/a": b"1", "B/romfs/a": b"2"}, ["A", "B"])):
+            packed = io.BytesIO()
+            with zipfile.ZipFile(packed, "w") as out:
+                for name, data in files.items():
+                    out.writestr(name, data)
+            data = packed.getvalue()
+            file = {**self.file, "_nFilesize": len(data), "_sMd5Checksum": hashlib.md5(data).hexdigest()}
+            with self.subTest(names), self.site({"ProfilePage": record(1, "Page", _aFiles=[file]), "/dl/7": data}):
+                self.assertEqual([o["name"] for o in self.ask(action="download", id=1, file=7)["offer"]["offers"]], names)
 
     def test_refuses_what_is_not_confirmed_or_does_not_match(self):
         cases = {"not confirmed": {"_sAvResult": "pending"}, "not confirmed ": {"_sAnalysisResult": "flagged"}, "no checksum": {"_sMd5Checksum": ""},

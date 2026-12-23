@@ -188,9 +188,17 @@ def about(mod, game=()):
         for f, names in zip(files, lists)]}
 
 
+def facts(profile):
+    """What the page says about a mod, in the form of a mod.json."""
+    shown = summary(profile) or {}
+    return {"name": shown.get("name", ""), "version": shown.get("version", ""), "author": shown.get("author", ""),
+            "description": plain(profile.get("_sDescription"), 600)}
+
+
 def download(folder, mod, file_id, progress=lambda done, size: None):
-    """Download one file of a mod below folder and return its path. The caller removes it."""
-    file = next((f for f in files_of(ask(f"Mod/{int(mod)}/ProfilePage")) if f["_idRow"] == int(file_id)), None)
+    """Download one file of a mod below folder. Returns its path, which the caller removes, and what the page says."""
+    profile = ask(f"Mod/{int(mod)}/ProfilePage")
+    file = next((f for f in files_of(profile) if f["_idRow"] == int(file_id)), None)
     if file is None:
         raise ValueError("This file is no longer offered. Open the mod again to see what is there now.")
     if not clean(file):
@@ -221,7 +229,7 @@ def download(folder, mod, file_id, progress=lambda done, size: None):
         if digest.hexdigest() != wanted:
             raise ValueError("The download is damaged. Try again.")
         progress(done, size)
-        return target
+        return target, facts(profile)
     except (OSError, HTTPException) as exc:
         shutil.rmtree(target.parent, ignore_errors=True)
         raise ValueError("The download stopped. Check your connection and the free space on your drive, then try again.") from exc
