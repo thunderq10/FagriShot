@@ -4,7 +4,7 @@
 
 Play *Fire Emblem: Fortune’s Weave* on Windows using files extracted from your own legally owned copy of the game. FagriShot supports the tested Nintendo Switch 2 update **131072** and its matching merged RomFS.
 
-**[Download FagriShot 0.3.0 for Windows x64](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)**
+**[Download FagriShot 0.3.1 for Windows x64](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)**
 
 ## Start playing
 
@@ -27,7 +27,7 @@ If setup stops, the launcher shows which step needs attention. For a folder mism
 
 In **Game setup**, select **Arabic text preview** before clicking **Play**. On the first Arabic launch, FagriShot generates the translated resources from your verified RomFS. Clear the checkbox before launching to return to your usual text language. Voices use the audio language you selected.
 
-The Arabic text for 0.3.0 covers all **64,503 visible message entries** in update 131072. **4,510 entries are in the edited catalog**. The other **59,993 were retranslated from English**: 10,110 interface entries (names, menus, tutorials, items and skills), and 49,883 entries of story, battle, support and quest text, which were then read against the English a second time. All of this text is machine-produced, the second reading included. None of it has been checked by a human reviewer. Dialogue appears from right to left. The release also translates the title logo, lettering in all 316 US-English tutorial illustrations, and place names in five map films. Small lettering inside some tutorial screenshots can still appear in English.
+The Arabic text for 0.3.1 covers all **64,503 visible message entries** in update 131072. **4,510 entries are in the edited catalog**. The other **59,993 were retranslated from English**: 10,110 interface entries (names, menus, tutorials, items and skills), and 49,883 entries of story, battle, support and quest text, which were then read against the English a second time. All of this text is machine-produced, the second reading included. None of it has been checked by a human reviewer. Dialogue appears from right to left. The release also translates the title logo, lettering in all 316 US-English tutorial illustrations, and place names in five map films. Small lettering inside some tutorial screenshots can still appear in English.
 
 ## Graphics settings
 
