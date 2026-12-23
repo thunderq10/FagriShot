@@ -69,7 +69,8 @@ def status(settings, root):
     total = count + drafted
     if total > ELIGIBLE_LABELS:
         raise ValueError("Arabic text coverage exceeds the verified game inventory.")
-    builders = ("arabic_font.py", "localization.py", "localization_flow.py", "localization_art.py", "localization_logo.py")
+    builders = ("arabic_font.py", "localization.py", "localization_flow.py", "localization_art.py", "localization_layout.py",
+                "localization_logo.py")
     available = bool(total and face.is_file() and all((root / "fagrishot" / p).is_file() for p in builders))
     illustrations = len(tutorial_art_outputs(root)) if (root / TUTORIAL_RECIPE).is_file() else 1
     active, warning = _preference(settings)
@@ -391,11 +392,12 @@ def overlay_files(root, names=None):
     """The RomFS paths that the Arabic text replaces."""
     from .arabic_font import FONT_NAMES
     from .localization_art import tutorial_art_outputs
+    from .localization_layout import PARAGRAPHS
     from .localization_logo import logo_outputs
     if names is None:
         names = catalog_data(assets(root)[0]).keys() | Campaign(root / "fagrishot/arabic_data/campaign").files.keys()
     return {*("Msg/USen/" + name for name in names), *("Font/" + name for name in FONT_NAMES),
-            *tutorial_art_outputs(root), *logo_outputs(root)}
+            *PARAGRAPHS, *tutorial_art_outputs(root), *logo_outputs(root)}
 
 
 def remove_older(cache, key, generation):
@@ -411,6 +413,7 @@ def remove_older(cache, key, generation):
 def prepare(romfs, private, input_key, root):
     from .arabic_font import font_advances, patch_fonts, visual_text
     from .localization_art import TUTORIAL_RECIPE, patch_tutorials
+    from .localization_layout import patch_layouts
     from .localization_logo import LOGO_RECIPE, patch_logos
     catalogs, face = assets(root)
     campaign = Campaign(root / "fagrishot/arabic_data/campaign")
@@ -425,7 +428,7 @@ def prepare(romfs, private, input_key, root):
     identity = [input_key, sha(face), campaign.digest, *(sha(p) if p.is_file() else "" for p in artwork),
                 *(sha(p) for p in catalogs),
                 *(sha(root / "fagrishot" / p) for p in ("arabic.py", "arabic_campaign.py", "arabic_font.py",
-                  "localization.py", "localization_flow.py", "localization_art.py", "localization_logo.py"))]
+                  "localization.py", "localization_flow.py", "localization_art.py", "localization_layout.py", "localization_logo.py"))]
     key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     expected = {"Arabic/romfs/" + path for path in overlay_files(root, names)}
     cache = private / "arabic"
@@ -502,6 +505,7 @@ def prepare(romfs, private, input_key, root):
             raise ValueError("One or more Arabic resources did not produce an override.")
         patch_tutorials(romfs, overlay, root)
         patch_logos(romfs, overlay, root)
+        patch_layouts(romfs, overlay)
         outputs = file_hashes(mods)
         if set(outputs) != expected:
             raise ValueError("The Arabic overlay is missing translated messages or font files.")

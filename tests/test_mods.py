@@ -96,8 +96,10 @@ class ModTests(unittest.TestCase):
             return {m["id"]: (m["replaced"], m["arabic_files"]) for m in answer["mods"]}
         self.assertEqual(shown(self.ask()), {"A": ([{"name": "B", "files": 1}], 0), "B": ([], 0)})
         self.assertEqual(shown(self.ask(action="order", order=["B", "A"])), {"B": ([{"name": "A", "files": 1}], 0), "A": ([], 0)})
-        answer = mods.request(self.dirs, self.private, "{}", self.romfs, ["Msg/USen/System.msbt.zst"])
-        self.assertEqual(shown(answer)["A"], ([], 1))
+        # A picture or a font is replaced by the Arabic text. A message table is combined with it (test_arabic_mods.py).
+        answer = mods.request(self.dirs, self.private, "{}", self.romfs, ["UI/title.bin", "Msg/USen/System.msbt.zst"])
+        self.assertEqual(shown(answer), {"B": ([], 1), "A": ([], 1)})
+        self.assertEqual([m["combined"] for m in answer["mods"]], [0, 1])
         self.assertEqual(shown(self.ask(action="switch", id="A", on=False)), {"B": ([], 0), "A": ([], 0)})
 
     def test_choices_last_and_never_rename_a_folder(self):

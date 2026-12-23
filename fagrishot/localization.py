@@ -237,6 +237,13 @@ class MessageTable:
             touched.add(index)
             if new != entry.raw:
                 replacements[index] = new
+        return self.rebuilt(replacements)
+
+    def raw_entry(self, index):
+        return self.txt[self.offsets[index]:self.offsets[index + 1]]
+
+    def rebuilt(self, replacements):
+        """The resource with the bytes of some messages replaced, given by their index."""
         if not replacements:
             return self.raw
         count = len(self.offsets) - 1

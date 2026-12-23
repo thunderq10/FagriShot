@@ -262,7 +262,7 @@ def launch(paths, cache, dirs):
         if movie_map.is_file():
             env["NXRT_FEFW_ARABIC_MOVIE_MAP"] = str(movie_map.resolve())
         env["NXRT_SYSTEM_LANGUAGE"] = "AmericanEnglish"
-    layers, names = mods.compose(dirs, PRIVATE, text)
+    layers, names = mods.compose(dirs, PRIVATE, text, paths["romfs"])
     if layers:
         env["NXRT_FS_MODS"] = str(layers)
     if names:

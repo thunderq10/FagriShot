@@ -7,7 +7,7 @@ FagriShot can lay the files of mods over the game. Your extracted RomFS stays as
 - **Add mod** takes a `.zip`, `.7z` or `.rar` file, **Add folder** an unpacked folder. You can also drop either on the window. The launcher unpacks it to a private place, checks it and shows what is inside. Nothing is added until you confirm.
 - **Play with mods** switches all mods at once. If the game misbehaves, turn it off and try again. Every start also keeps a [backup of your saves](storage.md).
 - The list is the load order. When two mods change the same file, the game uses the one further down. **Details** shows which files come from another mod instead.
-- With **Arabic text preview** on, the Arabic text, fonts and lettering come after all mods, so they stay complete.
+- With **Arabic text preview** on, the Arabic text comes after all mods. Where a mod changes the same text table or menu layout, both are combined: a text that the mod adds or changes keeps the mod's words, all others are Arabic. Arabic fonts and lettering replace those of a mod.
 - **Remove** moves the mod's folder to the Recycle Bin. You cannot add or remove mods while the game runs. Switching and sorting apply at the next start.
 
 **Find mods** shows what players share for this game on [GameBanana](https://gamebanana.com/games/26274). The launcher contacts the site only while you use that page. For each file it reads the site's list of contents and says whether it can be used:
