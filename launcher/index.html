@@ -3,37 +3,78 @@
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>FagriShot</title><link rel="icon" href="/icon.png"></head>
 <body><div id="shell"><aside><strong><img src="/icon.png" alt="">FagriShot</strong>
-<nav aria-label="Main"><button data-page="setup">Game setup</button><button data-page="data">Local files</button><button data-page="about">About</button></nav>
-<small>Windows x64 &middot; <span data-version></span> preview</small></aside>
-<main><header><h1 id="title">Game setup</h1></header>
-<section id="setup"><div class="card"><div class="row between"><h2>Fire Emblem: Fortune&rsquo;s Weave</h2><span class="tag" id="input-state"></span></div>
-<div id="direct-play-error" role="alert" hidden><h3>Play stopped</h3><pre id="play-diagnostic"></pre></div>
-<p>Choose the ExeFS and merged RomFS folders from your own copy of game update 131072. You can browse to either folder on any drive. To find them automatically, place <code>exefs</code> and <code>romfs</code> beside <code>FagriShotLauncher.exe</code>.</p>
-<details><summary>Windows requirements</summary><p>Use Windows x64, a CPU with SSE4.2, POPCNT and CMPXCHG16B, Microsoft Edge WebView2 Runtime, and a graphics driver with Vulkan 1.3 support. Install the latest compatible graphics driver from your laptop or GPU manufacturer.</p><p>Extract the entire Windows player ZIP before opening the launcher. The ZIP includes Python, the compiler and the shader tools. Open <strong>Local files → Run diagnostics</strong> to check this installation.</p></details>
+<nav data-t-label="nav.main"><button data-page="setup" data-t="nav.setup"></button><button data-page="mods" data-t="nav.mods"></button><button data-page="data" data-t="nav.data"></button><button data-page="about" data-t="nav.about"></button></nav>
+<button id="language" type="button"></button>
+<small>Windows x64 &middot; <span data-version></span> <span data-t="preview"></span></small></aside>
+<main><header><h1 id="title"></h1></header>
+
+<section id="setup"><div class="card"><div class="row between"><h2 dir="ltr">Fire Emblem: Fortune&rsquo;s Weave</h2><span class="tag" id="input-state"></span></div>
+<div id="direct-play-error" role="alert" hidden><h3 data-t="setup.stopped"></h3><pre id="play-diagnostic" dir="ltr"></pre></div>
+<p data-t="setup.introHtml"></p>
+<details><summary data-t="setup.requirements"></summary><p data-t="setup.requirements1"></p><p data-t="setup.requirements2Html"></p></details>
 <p id="settings-warning" role="alert" hidden></p>
-<label for="exefs">ExeFS folder</label><div class="field"><input id="exefs" spellcheck="false"><button data-pick="ExeFS" aria-label="Browse for ExeFS">Browse</button></div>
-<label for="romfs">RomFS folder</label><div class="field"><input id="romfs" spellcheck="false"><button data-pick="RomFS" aria-label="Browse for RomFS">Browse</button></div>
-<p id="build-help">Choose Build game code once to verify your files, compile the game and prepare shaders. On your next visit, choose Play.</p>
-<div class="row actions"><button id="build-code" data-action="build-and-prepare" class="primary" disabled>Build game code</button><button id="play" data-action="play" disabled>Play</button><button id="graphics-open" aria-expanded="false" aria-controls="graphics-panel" disabled>Graphics settings</button></div>
-<div id="build-progress" hidden><span id="build-phase" role="status"></span><progress aria-label="Building game code"></progress></div>
+<label for="exefs" data-t="setup.exefs"></label><div class="field"><input id="exefs" dir="ltr" spellcheck="false"><button data-pick="ExeFS" data-t="setup.browse" data-t-label="setup.browseExefs"></button></div>
+<label for="romfs" data-t="setup.romfs"></label><div class="field"><input id="romfs" dir="ltr" spellcheck="false"><button data-pick="RomFS" data-t="setup.browse" data-t-label="setup.browseRomfs"></button></div>
+<p id="build-help"></p>
+<div class="row actions"><button id="build-code" data-action="build-and-prepare" class="primary" data-t="setup.build" disabled></button><button id="play" data-action="play" data-t="setup.play" disabled></button><button id="graphics-open" aria-expanded="false" aria-controls="graphics-panel" data-t="setup.graphics" disabled></button></div>
+<div id="build-progress" hidden><span id="build-phase" role="status"></span><progress data-t-label="build.progress"></progress></div>
 <div id="graphics-panel" hidden>
-<h3>Graphics settings</h3><p>Changes apply the next time you start the game.</p>
+<h3 data-t="setup.graphics"></h3><p data-t="graphics.intro"></p>
 <div class="graphics-grid">
-<label>Output resolution<select id="graphics-output"></select></label>
-<label>3D render scale<select id="graphics-scale"></select></label>
-<label>Gameplay frame rate<select id="graphics-fps"></select></label>
-<label>Upscaler<select id="graphics-upscaler"></select></label>
-<label>Screen-space reflections<select id="graphics-reflections"></select></label>
-<label>Experimental ray-traced reflections<select id="graphics-ray_reflections" aria-describedby="graphics-rays"></select></label>
+<label><span data-t="graphics.window"></span><select id="graphics-window"></select></label>
+<label><span data-t="graphics.output"></span><select id="graphics-output"></select></label>
+<label><span data-t="graphics.scale"></span><select id="graphics-scale"></select></label>
+<label><span data-t="graphics.fps"></span><select id="graphics-fps"></select></label>
+<label><span data-t="graphics.upscaler"></span><select id="graphics-upscaler"></select></label>
+<label><span data-t="graphics.reflections"></span><select id="graphics-reflections"></select></label>
+<label><span data-t="graphics.ray_reflections"></span><select id="graphics-ray_reflections" aria-describedby="graphics-rays"></select></label>
 </div>
-<p id="graphics-size"></p><p id="graphics-vendor"></p><p id="graphics-rays">Ray tracing uses surfaces visible to the camera. It requires a Vulkan GPU with hardware ray-query support.</p>
-<div class="row"><button id="graphics-save" disabled>Save graphics settings</button><button id="graphics-close">Close</button></div>
+<p id="graphics-size"></p><p id="graphics-vendor"></p><p id="graphics-rays" data-t="graphics.rays"></p>
+<div class="row"><button id="graphics-save" data-t="graphics.save" disabled></button><button id="graphics-close" data-t="graphics.close"></button></div>
 <p id="graphics-message" role="status"></p>
 </div>
-<div class="language-preview"><label><input id="arabic-text" type="checkbox" aria-describedby="arabic-coverage" disabled> Arabic text preview</label><p id="arabic-coverage">Reading installed translation coverage…</p></div>
+<div class="language-preview"><label><input id="arabic-text" class="switch" type="checkbox" aria-describedby="arabic-coverage" disabled> <span data-t="arabic.label"></span></label><p id="arabic-coverage"></p></div>
+<p id="setup-mods" hidden><span id="setup-mods-text"></span> <button class="link" data-page="mods" data-t="setup.manageMods"></button></p>
+<details><summary data-t="keys.title"></summary><p data-t="keys.introHtml"></p>
+<dl class="keys">
+<div><dt data-t="keys.confirm"></dt><dd><kbd>Enter</kbd> <kbd data-t="keys.space"></kbd></dd></div>
+<div><dt data-t="keys.back"></dt><dd><kbd>Esc</kbd> <kbd>Backspace</kbd></dd></div>
+<div><dt data-t="keys.x"></dt><dd><kbd>R</kbd></dd></div>
+<div><dt data-t="keys.y"></dt><dd><kbd>F</kbd></dd></div>
+<div><dt data-t="keys.move"></dt><dd><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></dd></div>
+<div><dt data-t="keys.look"></dt><dd><kbd data-t="keys.arrows"></kbd></dd></div>
+<div><dt data-t="keys.pad"></dt><dd><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dd></div>
+<div><dt data-t="keys.menu"></dt><dd><kbd>Tab</kbd></dd></div>
+<div><dt data-t="keys.minus"></dt><dd><kbd>M</kbd></dd></div>
+<div><dt data-t="keys.shoulder"></dt><dd><kbd>Q</kbd> <kbd>E</kbd></dd></div>
+<div><dt data-t="keys.trigger"></dt><dd><kbd>Z</kbd> <kbd>C</kbd></dd></div>
+<div><dt data-t="keys.settings"></dt><dd><kbd>F1</kbd></dd></div>
+<div><dt data-t="keys.counter"></dt><dd><kbd>F2</kbd></dd></div>
+<div><dt data-t="keys.screen"></dt><dd><kbd>Alt</kbd> + <kbd>Enter</kbd></dd></div>
+</dl></details>
 </div></section>
-<section id="data" hidden><div class="card"><h2>FagriShot storage</h2><dl><dt>Settings</dt><dd id="loc-settings"></dd><dt>Saves</dt><dd id="loc-saves"></dd><dt>Logs and input inventory</dt><dd id="loc-logs"></dd></dl><div class="row"><button data-action="doctor">Run diagnostics</button><button data-action="backup">Back up saves</button><button data-action="backups">List backups</button></div><label for="snapshot">Restore backup</label><div class="row"><select id="snapshot" aria-label="Backup to restore"></select><button id="restore" data-action="restore" disabled>Restore</button></div></div></section>
-<section id="about" hidden><div class="card"><h2>FagriShot <span data-version></span></h2><p>Independent PC recompilation software owned and maintained by thunderq10. Based on the Fortune&rsquo;s Weave port created by Goldoire, its fork maintainers and contributors, and drakolordx7&rsquo;s nxrecomp work.</p><h3>Updates</h3><p>Extract a new Windows player release into a fresh folder. Your settings, saves and compatible builds live in your FagriShot data directory.</p>
-<h3>Credits and licenses</h3><p>FagriShot code and its original monogram are GPL-3.0-or-later. The runtime, Tauri, shader translator and other components retain their own notices. The included LICENSE and third-party notices identify the contributors and terms.</p></div></section>
-<footer aria-label="Activity"><div class="row between"><span role="status" id="feedback"></span><button id="retry" hidden>Retry loading status</button><button id="cancel" hidden>Cancel operation</button></div><pre id="output" tabindex="0" aria-label="Operation log"></pre></footer>
-</main></div><script type="module" src="/src/fagrishot.js"></script></body></html>
+
+<section id="mods" hidden><div class="card"><div class="row between"><label class="inline"><input id="mods-enabled" class="switch" type="checkbox"> <span data-t="mods.use"></span></label><span class="tag" id="mods-summary"></span></div>
+<p data-t="mods.intro"></p>
+<div class="row"><button id="mods-add" class="primary" data-t="mods.add"></button><button id="mods-add-folder" data-t="mods.addFolder"></button><button data-open="mods" data-t="mods.open"></button><button id="mods-refresh" data-t="mods.refresh"></button></div>
+<progress id="mods-progress" hidden data-t-label="activity.running"></progress><p id="mods-message" role="status"></p></div>
+<div id="mods-offer" class="card" hidden></div>
+<p id="mods-order"></p>
+<ol id="mods-list"></ol>
+<div id="mods-empty" class="card empty" hidden><h2 data-t="mods.empty"></h2><p data-t="mods.emptyText"></p><button data-link="mods" data-t="mods.find"></button></div></section>
+
+<section id="data" hidden><div class="card"><h2 data-t="data.title"></h2><dl>
+<dt data-t="data.settings"></dt><dd><span id="loc-settings" dir="ltr"></span><button data-open="settings" data-t="data.open"></button></dd>
+<dt data-t="data.saves"></dt><dd><span id="loc-saves" dir="ltr"></span><button data-open="saves" data-t="data.open"></button></dd>
+<dt data-t="data.mods"></dt><dd><span id="loc-mods" dir="ltr"></span><button data-open="mods" data-t="data.open"></button></dd>
+<dt data-t="data.logs"></dt><dd><span id="loc-logs" dir="ltr"></span><button data-open="logs" data-t="data.open"></button></dd></dl>
+<div class="row"><button data-action="doctor" data-t="data.doctor"></button><button data-action="backup" data-t="data.backup"></button><button data-action="backups" data-t="data.backups"></button></div><label for="snapshot" data-t="data.snapshot"></label><div class="row"><select id="snapshot" data-t-label="data.choose"></select><button id="restore" data-action="restore" data-t="data.restore" disabled></button></div></div></section>
+
+<section id="about" hidden><div class="card"><h2>FagriShot <span data-version></span></h2><p data-t="about.text"></p>
+<h3 data-t="about.updates"></h3><p data-t="about.updatesText"></p>
+<div class="row"><button id="update-check" data-t="about.check"></button><button id="update-open" data-link="releases" data-t="about.download" hidden></button><span id="update-result" role="status"></span></div>
+<h3 data-t="about.report"></h3><p data-t="about.reportText"></p><div class="row"><button data-link="issues" data-t="about.issues"></button><button data-open="logs" data-t="about.logs"></button></div>
+<h3 data-t="about.credits"></h3><p data-t="about.creditsText"></p></div></section>
+
+<footer data-t-label="activity"><div class="row between"><span role="status" id="feedback"></span><button id="retry" data-t="activity.retry" hidden></button><button id="cancel" data-t="activity.cancel" hidden></button></div><pre id="output" dir="ltr" tabindex="0" data-t-label="activity.log"></pre></footer>
+</main></div><div id="drop" hidden><strong data-t="mods.drop"></strong></div><script type="module" src="/src/fagrishot.js"></script></body></html>

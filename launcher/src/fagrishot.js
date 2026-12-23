@@ -2,19 +2,25 @@ import {invoke} from '@tauri-apps/api/core';
 import {getVersion} from '@tauri-apps/api/app';
 import {listen} from '@tauri-apps/api/event';
 import './fagrishot.css';
+import {backend, language, onLanguage, setLanguage, t, translatePage} from './language.js';
+import {bindMods, blockMods, refreshMods} from './mods-page.js';
 import {bindPreferences, blockPreferences, loadArabic, preferencesBusy} from './player-preferences.js';
 
 const q = id => document.getElementById(id);
-const headings = {setup:'Game setup', data:'Local files', about:'About FagriShot'};
-let status;
+const headings = {setup:'nav.setup', mods:'nav.mods', data:'nav.data', about:'title.about'};
+let status, page = 'setup', phase, feedback, update;
 let loadedLocations = false;
 let active;
 let picking = false;
 
-function navigate(page) {
-  q('title').textContent = headings[page];
+// Texts that appear while the window is open are kept as functions, so that they follow the language.
+function say(make) { feedback = make; q('feedback').textContent = make ? make() : ''; }
+
+function navigate(next) {
+  page = next;
+  q('title').textContent = t(headings[page]);
   for (const section of document.querySelectorAll('main section')) section.hidden = section.id !== page;
-  for (const button of document.querySelectorAll('[data-page]')) {
+  for (const button of document.querySelectorAll('nav [data-page]')) {
     button.setAttribute('aria-current', button.dataset.page === page ? 'page' : 'false');
   }
 }
@@ -22,6 +28,7 @@ function navigate(page) {
 function controls() {
   const externalBusy = !status || Boolean(active) || picking;
   blockPreferences(externalBusy);
+  blockMods(externalBusy);
   const blocked = externalBusy || preferencesBusy();
   const exefs = q('exefs').value;
   const romfs = q('romfs').value;
@@ -38,10 +45,13 @@ function controls() {
   q('cancel').hidden = !active?.canCancel;
   q('cancel').disabled = !active?.canCancel || active.cancelPending;
   if (status) {
-    q('input-state').textContent = !exefs.trim() && !romfs.trim() ? 'Choose both folders' :
-      !exefs.trim() ? 'Choose ExeFS' : !romfs.trim() ? 'Choose RomFS' :
-      !selected ? 'New folder selection' : status.play_ready ? 'Ready to play' : !status.exefs_present ? 'Awaiting ExeFS' :
-      !status.romfs_present ? 'Awaiting RomFS' : status.locations_detected ? 'Detected beside launcher' : 'Folders found';
+    q('input-state').textContent = t('state.' + (!exefs.trim() && !romfs.trim() ? 'both' :
+      !exefs.trim() ? 'exefs' : !romfs.trim() ? 'romfs' :
+      !selected ? 'new' : status.play_ready ? 'ready' : !status.exefs_present ? 'noExefs' :
+      !status.romfs_present ? 'noRomfs' : status.locations_detected ? 'detected' : 'found'));
+    q('play').classList.toggle('primary', status.play_ready === true);
+    q('build-code').classList.toggle('primary', status.play_ready !== true);
+    q('build-help').textContent = t(status.play_ready ? 'setup.helpReady' : status.build_available ? 'setup.helpBuild' : 'setup.helpPackage');
   }
 }
 
@@ -55,27 +65,24 @@ async function refresh(reloadLocations = false) {
   }
   loadedLocations = true;
   status = next;
-  for (const key of ['settings','saves','logs']) q('loc-'+key).textContent = status[key];
-  q('settings-warning').textContent = [status.settings_warning, status.setup_error, status.cpu_error].filter(Boolean).join(' ');
+  for (const key of ['settings','saves','mods','logs']) q('loc-'+key).textContent = status[key];
+  q('settings-warning').textContent = [status.settings_warning, status.setup_error, status.cpu_error].filter(Boolean).map(backend).join(' ');
   q('settings-warning').hidden = !q('settings-warning').textContent;
   const snapshots = q('snapshot');
   const previous = snapshots.value;
   snapshots.replaceChildren();
   for (const id of [...status.backup_ids].reverse()) snapshots.add(new Option(id,id));
   if (status.backup_ids.includes(previous)) snapshots.value = previous;
-  if (!snapshots.options.length) snapshots.add(new Option('No backups yet',''));
-  q('build-help').textContent = status.play_ready ? 'Your build is ready. Choose Play to start the game.' :
-    status.build_available ? 'Choose Build game code once to verify your files, compile the game and prepare shaders. On your next visit, choose Play.' :
-    'To build the game, extract the complete FagriShot Windows player ZIP and open its launcher.';
+  if (!snapshots.options.length) snapshots.add(new Option(t('data.none'),''));
   q('retry').hidden = true;
   controls();
 }
 
 function statusFailed(error) {
   status = undefined;
-  q('settings-warning').textContent = String(error);
+  q('settings-warning').textContent = backend(error);
   q('settings-warning').hidden = false;
-  q('feedback').textContent = 'Could not load launcher status.';
+  say(() => t('activity.noStatus'));
   q('retry').hidden = false;
   controls();
 }
@@ -86,22 +93,27 @@ function log(line) {
   while (out.childNodes.length > 400) out.firstChild.remove();
   out.scrollTop = out.scrollHeight;
   if (active?.action === 'build-and-prepare') {
-    const phase = /^\[setup (\d+)\/(\d+)\]\s+(.+)$/.exec(line);
-    if (phase) q('build-phase').textContent = `Step ${phase[1]} of ${phase[2]} · ${phase[3]}`;
+    const step = /^\[setup (\d+)\/(\d+)\]\s+(.+)$/.exec(line);
+    if (step) { phase = step; showPhase(); }
   }
+}
+
+function showPhase() {
+  q('build-phase').textContent = phase ? t('build.step', {step: phase[1], steps: phase[2], phase: backend(phase[3])}) : t('build.starting');
 }
 
 async function run(action) {
   const trigger = document.querySelector(`[data-action="${action}"]`);
   if (active || trigger.disabled) return;
   const backupId = q('snapshot').value;
-  if (action === 'restore' && !window.confirm(`Restore snapshot ${backupId}? FagriShot will back up your current saves first.`)) return;
+  if (action === 'restore' && !window.confirm(t('data.confirm', {id: backupId}))) return;
   active = {action, canCancel:false, cancelPending:false};
   const building = action === 'build-and-prepare';
   q('build-progress').hidden = !building;
-  if (building) q('build-phase').textContent = 'Starting build…';
+  phase = undefined;
+  showPhase();
   controls();
-  q('feedback').textContent = action === 'play' ? 'Opening your built game…' : 'Running\u2026';
+  say(() => t(action === 'play' ? 'activity.opening' : 'activity.running'));
   q('output').replaceChildren();
   try {
     await invoke('action',{action, exefs:q('exefs').value, romfs:q('romfs').value, backupId});
@@ -109,9 +121,10 @@ async function run(action) {
     if (building || ['restore','backup','backups'].includes(action)) {
       try { await refresh(building); } catch (error) { statusFailed(error); return; }
     }
-    q('feedback').textContent = building && status?.play_ready ? 'Build complete. Your game is ready to play.' : 'Finished.';
+    const built = building && status?.play_ready;
+    say(() => t(built ? 'activity.built' : 'activity.finished'));
   } catch (error) {
-    q('feedback').textContent = String(error);
+    say(() => backend(error));
     if (building || action === 'play') {
       try { await refresh(); } catch (refreshError) { statusFailed(refreshError); log(String(error)); }
     }
@@ -128,7 +141,7 @@ for (const button of document.querySelectorAll('[data-pick]')) button.onclick = 
   try {
     const value = await invoke('pick',{kind:button.dataset.pick});
     if (value) q(button.dataset.pick.toLowerCase()).value = value;
-  } catch (error) { q('feedback').textContent = String(error); }
+  } catch (error) { say(() => backend(error)); }
   finally { picking = false; controls(); }
 };
 q('cancel').onclick = async () => {
@@ -139,10 +152,10 @@ q('cancel').onclick = async () => {
   try {
     if (await invoke('cancel') && active === operation) {
       operation.canCancel = false;
-      q('feedback').textContent = 'Cancelling\u2026';
+      say(() => t('activity.cancelling'));
     }
   } catch (error) {
-    if (active === operation) q('feedback').textContent = String(error);
+    if (active === operation) say(() => backend(error));
   } finally {
     operation.cancelPending = false;
     controls();
@@ -157,13 +170,53 @@ async function loadStatus() {
       if (active?.action === event.payload) { active.canCancel = true; controls(); }
     });
     await refresh();
-    q('feedback').textContent = '';
+    say(null);
   } catch (error) { statusFailed(error); }
   finally { q('retry').disabled = false; }
 }
 q('retry').onclick = loadStatus;
+for (const button of document.querySelectorAll('[data-open]')) {
+  button.onclick = () => invoke('open_folder', {folder: button.dataset.open}).catch(error => say(() => backend(error)));
+}
+for (const button of document.querySelectorAll('[data-link]')) {
+  button.onclick = () => invoke('open_page', {page: button.dataset.link}).catch(error => say(() => backend(error)));
+}
+function showUpdate() {
+  q('update-open').hidden = !update?.newer;
+  q('update-result').textContent = !update ? '' : update.checking ? t('about.checking') : update.error ? backend(update.error) :
+    t(update.newer ? 'about.newer' : 'about.latest', {version: update.latest, current: update.current, date: update.published});
+}
+q('update-check').onclick = async () => {
+  q('update-check').disabled = true;
+  update = {checking: true};
+  showUpdate();
+  try { update = await invoke('updates'); }
+  catch (error) { update = {error}; }
+  finally { q('update-check').disabled = false; showUpdate(); }
+};
+function showLanguage() {
+  // The button names the other language in that language.
+  q('language').textContent = language === 'ar' ? 'English' : 'العربية';
+  q('language').lang = language === 'ar' ? 'en' : 'ar';
+  for (const button of document.querySelectorAll('#data [data-open]')) {
+    button.setAttribute('aria-label', t('data.openFolder', {name: t('data.' + button.dataset.open)}));
+  }
+}
+q('language').onclick = () => setLanguage(language === 'ar' ? 'en' : 'ar');
+onLanguage(() => {
+  navigate(page);
+  showLanguage();
+  showPhase();
+  showUpdate();
+  say(feedback);
+  if (status && !status.backup_ids.length) q('snapshot').replaceChildren(new Option(t('data.none'), ''));
+  controls();
+});
+translatePage();
+showLanguage();
 bindPreferences(controls);
-loadArabic();
+bindMods(() => navigate('mods'));
+loadArabic().then(refreshMods);
 navigate('setup');
 controls();
 getVersion().then(version => {

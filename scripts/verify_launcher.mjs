@@ -73,6 +73,7 @@ async function session(binary,args,profile,data,check) {
 
 // Read first-open state directly from the supplied installation with an empty player profile.
 await session(exe,[],path.join(run,'first-webview'),local,async({evaluate,wait,cdp})=>{
+  await evaluate("localStorage.setItem('language','en')");
   await wait("!document.querySelector('[data-pick=ExeFS]').disabled && document.querySelector('aside [data-version]').textContent==="+JSON.stringify(version),'first launch');
   assert.equal(await evaluate("document.querySelector('#title').textContent"),'Game setup');
   assert.equal(await evaluate("document.querySelector('#romfs').value+document.querySelector('#exefs').value"),'');
@@ -165,7 +166,7 @@ await session(isolatedExe,direct?['--play-game']:[],path.join(run,'webview'),loc
   await wait("!document.querySelector('#graphics-output').disabled && document.querySelector('#graphics-scale').value==='fixed'",'graphics settings');
   assert.equal(await evaluate("document.querySelector('#graphics-upscaler option[value=dlss]').disabled"),true);
   assert.equal(await evaluate("document.querySelector('#graphics-ray_reflections').value"),'off');
-  for (const [key,value] of Object.entries({output:'2160p',scale:'1.0',fps:'60',reflections:'reduced',upscaler:'auto',ray_reflections:'on'})) {
+  for (const [key,value] of Object.entries({output:'2160p',scale:'1.0',fps:'60',reflections:'reduced',upscaler:'auto',ray_reflections:'on',window:'borderless'})) {
     await evaluate(`var option=document.querySelector('#graphics-${key}'); option.value=${JSON.stringify(value)}; option.dispatchEvent(new Event('change'))`);
   }
   await click('#graphics-save');
@@ -178,6 +179,8 @@ await session(isolatedExe,direct?['--play-game']:[],path.join(run,'webview'),loc
   await wait("!document.querySelector('#graphics-output').disabled && document.querySelector('#graphics-fps').value==='60'",'stored graphics on reopen');
   assert.equal(await evaluate("document.querySelector('#graphics-scale').value"),'1.0');
   assert.equal(await evaluate("document.querySelector('#graphics-ray_reflections').value"),'on');
+  assert.equal(await evaluate("document.querySelector('#graphics-window').value"),'borderless');
+  assert.match(await fs.readFile(path.join(path.dirname(settingsFile),'controls.ini'),'utf8'),/\[display\]\s+window_mode = borderless/);
   assert.equal(await evaluate("document.querySelector('#play').disabled"),true);
   await evaluate("document.querySelector('#graphics-panel').scrollIntoView({block:'center'})");
   await fs.writeFile(path.join(run,'graphics.png'),Buffer.from((await cdp('Page.captureScreenshot')).data,'base64'));
@@ -218,6 +221,71 @@ await session(isolatedExe,direct?['--play-game']:[],path.join(run,'webview'),loc
   assert.ok((await evaluate("document.querySelector('#about').innerText")).includes('thunderq10'));
   passed.push('diagnostics and credits','snapshots are listed without changing the chosen restore target',
     'declined and confirmed restore','unsaved Unicode paths survive backup');
+
+  // Mods: real archives, dropped on the window through the same event Windows sends.
+  const samples=path.join(run,'samples'), modsFolder=path.join(local,'FagriShot/mods');
+  const archive=async (name,files)=>{
+    const folder=path.join(samples,name+'-files');
+    for (const [file,data] of Object.entries(files)) {
+      await fs.mkdir(path.dirname(path.join(folder,file)),{recursive:true});
+      await fs.writeFile(path.join(folder,file),data);
+    }
+    const target=path.join(samples,name);
+    await promisify(execFile)(path.join(process.env.SystemRoot,'System32/tar.exe'),['-a','-cf',target,'-C',folder,...await fs.readdir(folder)],{windowsHide:true});
+    return target;
+  };
+  const drop=file=>evaluate(`window.__TAURI_INTERNALS__.invoke('plugin:event|emit_to',{target:{kind:'Webview',label:'main'},
+    event:'tauri://drag-drop',payload:{paths:[${JSON.stringify(file)}],position:{x:1,y:1}}})`);
+  const rows=()=>evaluate("Array.from(document.querySelectorAll('#mods-list li'),li=>li.dataset.mod+(li.querySelector('.switch').checked?'+':'-')).join('|')");
+  const settled="!document.querySelector('#mods-add').disabled";
+  await click('nav [data-page=mods]');
+  await wait(settled+" && !document.querySelector('#mods-empty').hidden",'empty mods page');
+  await drop(await archive('first.zip',{'First – é/romfs/UI/a.bin':'one','First – é/mod.json':JSON.stringify({name:'First – é',version:'1.0'})}));
+  await wait("document.querySelectorAll('.offer').length===1 && !document.querySelector('#mods-confirm').disabled",'one mod offered');
+  assert.equal(await exists(path.join(modsFolder,'First – é')),false);
+  await click('#mods-confirm');
+  await wait(settled+" && document.querySelectorAll('#mods-list li').length===1",'first mod added');
+  assert.equal(await fs.readFile(path.join(modsFolder,'First – é/romfs/UI/a.bin'),'utf8'),'one');
+  await drop(await archive('pack.zip',{'Second/romfs/UI/a.bin':'two','Third/exefs/main.ips':'code'}));
+  await wait("document.querySelectorAll('.offer').length===2",'a pack');
+  assert.equal(await evaluate("document.querySelectorAll('.offer input')[1].disabled"),true);
+  await click('#mods-confirm');
+  await wait(settled+" && document.querySelectorAll('#mods-list li').length===2",'second mod added');
+  assert.equal(await rows(),'First – é+|Second+');
+  assert.ok((await evaluate("document.querySelector('#mods-list li details').textContent")).includes('Second'));
+  await click('#mods-list li:last-child .mod-order button');
+  await wait(settled+" && document.querySelector('#mods-list li').dataset.mod==='Second'",'new order');
+  await click('#mods-list li .switch');
+  await wait(settled+" && !document.querySelector('#mods-list li .switch').checked",'mod switched off');
+  await click('#mods-enabled');
+  await wait(settled+" && document.querySelector('#mods-list').classList.contains('unused')",'all mods switched off');
+  const stored=JSON.parse(await fs.readFile(path.join(path.dirname(settingsFile),'mods.json'),'utf8'));
+  assert.deepEqual([stored.enabled,stored.order,stored.on.Second],[false,['Second','First – é'],false]);
+  await click('#mods-refresh');
+  await wait(settled,'refreshed list');
+  assert.equal(await rows(),'Second-|First – é+');
+  await evaluate("window.confirm=()=>false;document.querySelector('#mods-list li .remove').click()");
+  assert.equal(await exists(path.join(modsFolder,'Second')),true);
+  await drop(path.join(samples,'pack.zip-files/Second/romfs/UI/a.bin'));
+  await wait(settled+" && document.querySelector('#mods-message').textContent.startsWith('Choose a .zip')",'unsupported file');
+  await fs.writeFile(path.join(run,'mods.png'),Buffer.from((await cdp('Page.captureScreenshot')).data,'base64'));
+  passed.push('dropped archives are offered before anything is added','mods can be sorted, switched and kept, one by one and all together',
+    'code-only mods cannot be chosen','declined removal keeps the mod','an unsupported file is explained');
+
+  // The Arabic window: every page reads from right to left, and nothing is wider than the window.
+  await click('#language');
+  assert.deepEqual(await evaluate("[document.documentElement.lang,document.documentElement.dir]"),['ar','rtl']);
+  for (const page of ['setup','mods','data','about']) {
+    await click('nav [data-page='+page+']');
+    assert.equal(await evaluate("Array.from(document.querySelectorAll('[data-t]')).filter(e=>!e.textContent.trim()).length"),0);
+    assert.equal(await evaluate('document.documentElement.scrollWidth<=document.documentElement.clientWidth'),true);
+    assert.match(await evaluate("document.querySelector('#title').textContent"),/[\u0600-\u06FF]/);
+    await fs.writeFile(path.join(run,'arabic-'+page+'.png'),Buffer.from((await cdp('Page.captureScreenshot')).data,'base64'));
+  }
+  assert.match(await evaluate("document.querySelector('#mods-message').textContent"),/[\u0600-\u06FF]/);
+  await click('#language');
+  assert.equal(await evaluate("document.documentElement.dir+document.querySelector('#title').textContent"),'ltrAbout FagriShot');
+  passed.push('the window switches between English and Arabic, right to left, without cut-off pages');
 });
 
 // The fixture replaces the expensive private game build with the same phase and status protocol.

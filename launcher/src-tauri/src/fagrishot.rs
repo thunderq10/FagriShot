@@ -96,9 +96,51 @@ fn command(args: &[String]) -> Result<Command, String> {
 
 #[tauri::command]
 async fn pick(app: tauri::AppHandle, kind: String) -> Option<String> {
-    if kind != "ExeFS" && kind != "RomFS" { return None; }
-    app.dialog().file().set_title(format!("Select extracted {kind}")).blocking_pick_folder()
-        .and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+    let dialog = app.dialog().file();
+    let chosen = match kind.as_str() {
+        "ExeFS" | "RomFS" => dialog.set_title(format!("Select extracted {kind}")).blocking_pick_folder(),
+        "mod-folder" => dialog.set_title("Select the folder of a mod").blocking_pick_folder(),
+        "mod-file" => dialog.set_title("Select a mod").add_filter("Mods (.zip, .7z, .rar)", &["zip", "7z", "rar"]).blocking_pick_file(),
+        _ => None,
+    };
+    chosen.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+#[cfg(windows)]
+fn show(target: &std::ffi::OsStr) -> Result<(), String> {
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let opened = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    // ShellExecute reports success with a value above 32.
+    if opened.0 as usize > 32 { Ok(()) } else { Err("Windows could not open it.".into()) }
+}
+#[cfg(not(windows))]
+fn show(target: &std::ffi::OsStr) -> Result<(), String> {
+    Command::new("xdg-open").arg(target).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// The window can open these pages and no others.
+#[tauri::command]
+fn open_page(page: String) -> Result<(), String> {
+    let address = match page.as_str() {
+        "releases" => "https://github.com/thunderq10/FagriShot/releases/latest",
+        "issues" => "https://github.com/thunderq10/FagriShot/issues",
+        "mods" => "https://gamebanana.com/games/26274",
+        _ => return Err("Unknown page.".into()),
+    };
+    show(address.as_ref())
+}
+
+/// Folders are named, not passed in: the backend says where they are.
+#[tauri::command]
+async fn open_folder(folder: String) -> Result<(), String> {
+    if !["settings", "saves", "logs", "mods"].contains(&folder.as_str()) { return Err("Unknown folder.".into()); }
+    let status = json_command(vec!["status".into(), "--json".into()]).await?;
+    let path = PathBuf::from(status[&folder].as_str().unwrap_or_default());
+    if !path.is_absolute() { return Err("Unknown folder.".into()); }
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    show(path.as_os_str())
 }
 
 async fn json_command(args: Vec<String>) -> Result<serde_json::Value, String> {
@@ -124,10 +166,18 @@ async fn overview() -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn mods(request: serde_json::Value) -> Result<serde_json::Value, String> {
+    json_command(vec!["mods".into(), request.to_string()]).await
+}
+
+#[tauri::command]
+async fn updates() -> Result<serde_json::Value, String> { json_command(vec!["updates".into()]).await }
+
+#[tauri::command]
 async fn graphics(changes: BTreeMap<String, String>) -> Result<serde_json::Value, String> {
     let mut args = vec!["graphics".into()];
     for (name, value) in changes {
-        if !["output", "scale", "fps", "upscaler", "reflections", "ray_reflections"].contains(&name.as_str()) {
+        if !["output", "scale", "fps", "upscaler", "reflections", "ray_reflections", "window"].contains(&name.as_str()) {
             return Err("Unknown graphics setting.".into());
         }
         args.push(format!("--{name}={value}"));
@@ -249,7 +299,7 @@ fn main() {
         .on_window_event(|win, ev| {
             if matches!(ev, tauri::WindowEvent::Destroyed) { let _ = stop(&win.state::<Task>()); }
         })
-        .invoke_handler(tauri::generate_handler![overview, graphics, arabic_text, pick, action, cancel, startup_play_error])
+        .invoke_handler(tauri::generate_handler![overview, graphics, arabic_text, mods, updates, open_page, open_folder, pick, action, cancel, startup_play_error])
         .run(tauri::generate_context!());
     if let Err(error) = startup {
         let detail = format!("{}Could not open Game setup. Check that Microsoft Edge WebView2 Runtime is working and your Windows profile is writable.\n{error}\n\nWebView2 help: https://developer.microsoft.com/microsoft-edge/webview2/",
