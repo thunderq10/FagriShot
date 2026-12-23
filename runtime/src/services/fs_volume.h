@@ -8,6 +8,8 @@
 //     the rename on the commit is decided; (2) the changes are applied (deletions, folders, files moved over the committed ones) and the
 //     marker is removed. A process killed in phase 1 leaves the committed state untouched; one killed in phase 2 leaves the marker and
 //     the next open of the save finishes the apply (roll forward). Work folders and journals of dead processes are discarded.
+//     The marker (version three): "V 3", "P <pid>", then "D <path>", "M <path>" and "F <check of the contents> <path>" records, and
+//     "E <number of records>". Version-two markers, of releases up to 0.4.0, have neither checks nor the last line and are still finished.
 // The idea (committed folder + copy-on-write work folder + tombstones + a decided-by-rename two-phase commit) is from smo-recomp
 // runtime/fs/nnfs.c (GPL-3.0); the code is new.
 #pragma once
@@ -82,6 +84,8 @@ public:
     // Applies a decided-but-unfinished commit of `root` and discards work folders / journals of processes that no longer run.
     // Called by the constructor of a journalled volume; exposed for tests (a simulated crash between the phases).
     static bool recover(const std::string& root);       // false keeps the pending transaction for a later retry
+    // Deletes the save folder `root` with a commit that waits for it: all of it, or nothing (kTargetLocked) while a program holds one of its files.
+    static uint32_t destroy(const std::string& root);
     // Test hook: when set to 1 commit() stops after phase 1 (the marker is written, nothing applied); 2 stops inside phase 2 after the
     // first applied change. The volume object is left as a crashed process would leave the folders.
     static void set_crash_point_for_tests(int point);

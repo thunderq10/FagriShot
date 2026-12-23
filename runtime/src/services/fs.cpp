@@ -209,17 +209,14 @@ uint32_t create_save(const SaveAttr& a, int64_t size, int64_t journal, uint64_t 
     return 0;
 }
 
-// Deletes a save. A commit that was decided but not finished goes first: the next save of the same name would otherwise take over its files.
-// The metadata goes last, so a save that could not be deleted (a file is in use) is still there.
+// Deletes a save. One that could not be deleted (a file is in use) is still there, whole, and so is the mount that the game has of it.
 uint32_t delete_save(const std::string& key) {
-    const stdfs::path root = root_of(key);
+    if (const uint32_t r = Volume::destroy(root_of(key).string())) return r;
     std::error_code ec;
-    stdfs::remove(stdfs::path(root.string() + ".commit"), ec);
-    if (!ec) stdfs::remove_all(root, ec);
-    if (!ec) stdfs::remove(meta_of(key), ec);
-    if (!ec) return 0;
-    NXLOG_E("fs", "deleting the save data %s failed (error %d)", key.c_str(), ec.value());
-    return fs::rc::kTargetLocked;
+    stdfs::remove(meta_of(key), ec);          // without the folder it says nothing, and the next save of this name writes its own
+    std::lock_guard<std::mutex> lk(st().mu);
+    st().saves.erase(key);
+    return 0;
 }
 
 std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only) {
@@ -782,7 +779,6 @@ std::shared_ptr<Service> make_fsp() {
             auto it = st().ids.find(req.arg<uint64_t>(8));
             if (it == st().ids.end()) return fs::rc::kTargetNotFound;
             key = it->second;
-            st().saves.erase(key);
         }
         return delete_save(key);
     });
@@ -794,10 +790,6 @@ std::shared_ptr<Service> make_fsp() {
         if (req.in_size < 0x48) return fs::rc::kInvalidArgument;
         const std::string key = save_key(parse_attr(req.in + 8));
         if (!save_exists(key)) return fs::rc::kTargetNotFound;
-        {
-            std::lock_guard<std::mutex> lk(st().mu);
-            st().saves.erase(key);
-        }
         return delete_save(key);
     });
     s->add_cmd(32, "ExtendSaveDataFileSystem", [](Request& req, Response&) -> uint32_t {
