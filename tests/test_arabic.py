@@ -273,13 +273,23 @@ class ArabicPreviewTests(unittest.TestCase):
         self.assertEqual((rows["label"], rows["heading"], rows["pause"]), (["<الإصدار >"], ["<: >"], ["<، >"]))
         self.assertIn("ص", glyphs)
 
+    def test_only_the_text_in_use_is_kept(self):
+        cache = self.root / "cache"
+        for name in ("overlay-old", "overlay-new", ".building-stopped", "other"):
+            (cache / name / "mods").mkdir(parents=True)
+        for name in ("old", "new"):
+            (cache / (name + ".json")).write_text("{}")
+        arabic.remove_older(cache, "new", "overlay-new")
+        self.assertEqual(sorted(p.name for p in cache.iterdir()), ["new.json", "other", "overlay-new"])
+
     def test_player_switch_changes_only_the_runtime_environment(self):
-        dirs = {key: self.root / key for key in ("settings", "saves", "logs")}
+        dirs = {key: self.root / key for key in ("settings", "saves", "logs", "mods")}
         dirs["settings"].mkdir()
         ini = dirs["settings"] / "fefw.ini"
         ini.write_text("[system]\nlanguage = French\n")
         mods = self.root / "private/overlay"
-        with (patch.object(cli, "ROOT", self.root), patch.object(arabic, "prepare", return_value=mods) as build,
+        with (patch.object(cli, "ROOT", self.root), patch.object(cli, "PRIVATE", self.root / "private"),
+              patch.object(arabic, "prepare", return_value=mods) as build,
               patch("fagrishot.saves.snapshot"), patch.object(cli.subprocess, "run") as game):
             for active in (True, False):
                 arabic.set_enabled(dirs["settings"], self.root, active)

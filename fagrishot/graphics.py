@@ -14,6 +14,7 @@ OPTIONS = {
     "upscaler": ("taau", "auto", "bilinear", "dlss", "fsr3", "xess"),
     "reflections": ("full", "reduced", "off"),
     "ray_reflections": ("off", "on"),
+    "window": ("windowed", "borderless", "exclusive"),
 }
 STREAMLINE = ("sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "nvngx_dlss.dll")
 SECTION = re.compile(r"^\s*\[([^\]]+)]")
@@ -74,9 +75,14 @@ class Ini:
             temporary.unlink(missing_ok=True)
 
 
+def controls_file(game_ini):
+    """The file of the in-game menu. The runtime adds its own defaults for every key that is missing."""
+    return Ini(game_ini.path.parent / game_ini.get("play", "controls", "controls.ini"))
+
+
 def upscaler_files(game_ini, game_dir, root):
     settings = game_ini.path.parent
-    controls = Ini(settings / game_ini.get("play", "controls", "controls.ini"))
+    controls = controls_file(game_ini)
     def folders(folder, option):
         custom = controls.get("upscale", option + "_dll")
         if custom:
@@ -116,6 +122,7 @@ def read(ini, game_dir, root):
         "upscaler": ini.get("dlss", "upscaler", "taau").lower(),
         "reflections": ini.get("fefw", "reflections", "full").lower(),
         "ray_reflections": "on" if ini.get("experimental", "rt_visible_reflections").lower() in {"true", "1", "yes", "on"} else "off",
+        "window": controls_file(ini).get("display", "window_mode", "windowed").lower(),
         "installed": upscaler_files(ini, game_dir, root),
     }
 
@@ -143,6 +150,10 @@ def preferences(settings, game_dir, root, changes):
                 ini.set("fefw", "render_ratio", value)
             elif key == "upscaler":
                 ini.set("dlss", "upscaler", value)
+            elif key == "window":
+                controls = controls_file(ini)
+                controls.set("display", "window_mode", value)
+                controls.save()
             elif key == "ray_reflections":
                 ini.set("experimental", "rt_visible_reflections", "true" if value == "on" else "false")
             else:
