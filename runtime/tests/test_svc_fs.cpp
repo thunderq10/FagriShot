@@ -797,3 +797,63 @@ NXTEST(save_guard_accepts_valid_slots_of_every_size) {
     CHECK_EQ(refused, 0);
 }
 
+// ---- from the second independent review of the save code ------------------------------------------------------------------------------
+
+// DeleteSaveDataFileSystem stops at a busy file and says so. The save it leaves must be the whole one, not a part of it.
+NXTEST(save2_failed_delete_leaves_a_whole_save) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 7, 8);
+    REQUIRE(create_save(s, a, 1 << 20, 1 << 18).ok());
+    const stdfs::path root = f.save / "account" / "07000000000000000800000000000000";
+    stdfs::create_directories(root / "000");
+    for (const char* n : {"Auto", "Global", "Slot1"}) Fixture::write(root / "000" / n, "progress");
+    Args args;
+    args.u8(1).pad(7).bytes(a.data(), a.size());
+    uint32_t deleted;
+    {
+        HANDLE h = CreateFileW((root / "000" / "Global").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        deleted = s.call(28, args).result;
+        CloseHandle(h);
+    }
+    Reply r = open_save(s, a);
+    int left = 0;
+    for (const char* n : {"Auto", "Global", "Slot1"}) left += stdfs::exists(root / "000" / n) ? 1 : 0;
+    std::printf("    delete 0x%x, open 0x%x, %d of 3 files are left (Auto '%s')\n", deleted, r.result, left, host_text(root / "000" / "Auto").c_str());
+    if (r.ok()) Session done = s.sub(r);
+    CHECK(left == 0 || left == 3);
+}
+
+// The delete is refused while the game has the save mounted; it goes on with the mount it has and opens the save once more elsewhere.
+NXTEST(save2_failed_delete_keeps_the_mount) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 7, 8);
+    REQUIRE(create_save(s, a, 1 << 20, 1 << 18).ok());
+    const stdfs::path root = f.save / "account" / "07000000000000000800000000000000";
+    Session one = s.sub(open_save(s, a));
+    REQUIRE(ipc_save(one, "/slot", "one") == 0);
+    Args args;
+    args.u8(1).pad(7).bytes(a.data(), a.size());
+    // the game has staged a change of the save it has open
+    {
+        Reply r = fs_call_path(one, 8, "/slot", Args().u32(6));
+        REQUIRE(r.ok());
+        Session file = one.sub(r);
+        const std::string data = "two";
+        REQUIRE(file.call(1, Args().u32(1).pad(4).i64(0).i64(static_cast<int64_t>(data.size())).buf_a(data.data(), data.size())).ok());
+    }
+    uint32_t deleted;
+    {
+        HANDLE h = CreateFileW((root / "slot").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        deleted = s.call(28, args).result;
+        CloseHandle(h);
+    }
+    Reply again = open_save(s, a);
+    const uint32_t committed = one.call(10).result;
+    std::printf("    delete 0x%x, open again 0x%x, the first mount commits 0x%x, on disk '%s'\n", deleted, again.result, committed, host_text(root / "slot").c_str());
+    if (again.ok()) Session done = s.sub(again);
+    if (deleted && !committed) CHECK_EQ(host_text(root / "slot"), std::string("two"));
+}
