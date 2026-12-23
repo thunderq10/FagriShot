@@ -4,8 +4,8 @@ A mod is a folder below the FagriShot mods folder that holds romfs/, the layout 
 mod.json (name, version, author, description) and thumb.png beside it are optional. Which mods are on and their order
 are kept in settings/mods.json, so switching or sorting never renames a player's folders.
 
-At Play the runtime gets one folder of links: the mods that are on, in their order, and the Arabic text after them. Only
-romfs/ is linked. Code in a mod (exefs/) has to be compiled into the game or runs as a DLL with the player's rights.
+At Play the runtime gets one folder of links: the mods that are on, in their order, and the Arabic text after them. A text
+table or layout that both change is combined (arabic_mods.py). Only romfs/ is linked. Code in a mod (exefs/) has to be compiled into the game or runs as a DLL with the player's rights.
 FagriShot does neither, and the list says so.
 """
 import base64
@@ -187,6 +187,7 @@ def belongs(files, romfs):
 
 def overview(dirs, romfs=None, arabic=()):
     """The list for the launcher. arabic: paths of the Arabic text when it is on; it is laid over every mod."""
+    from .arabic_mods import combinable
     state = load_state(dirs["settings"])
     mods = installed(dirs, state)
     names, files, winner = {}, {}, {}
@@ -196,7 +197,9 @@ def overview(dirs, romfs=None, arabic=()):
         files[mod.id] = content(mod.romfs)
         if mod.on:
             winner.update(dict.fromkeys(files[mod.id], mod.id))
-    winner.update(dict.fromkeys((path.lower() for path in arabic), None))
+    arabic = {path.lower() for path in arabic}
+    combined = {path for path in arabic if combinable(path)}
+    winner.update(dict.fromkeys(arabic - combined, None))
     listed = []
     for mod in mods:
         lost = Counter(winner[path] for path in files[mod.id] if winner[path] != mod.id) if mod.on else Counter()
@@ -204,6 +207,7 @@ def overview(dirs, romfs=None, arabic=()):
                        "size": sum(files[mod.id].values()), "code": mod.exefs is not None,
                        "in_game": belongs(files[mod.id], romfs), "picture": picture(mod.path), "page": state["pages"].get(mod.id),
                        "arabic_files": lost.pop(None, 0),
+                       "combined": sum(winner[path] == mod.id for path in files[mod.id] if path in combined) if mod.on else 0,
                        "replaced": [{"name": names[key]["name"], "files": n} for key, n in lost.most_common()]})
     return {"folder": str(dirs["mods"]), "enabled": state["enabled"], "mods": listed}
 
@@ -229,7 +233,18 @@ def clear_links(folder):
         entry.rmdir()
 
 
-def compose(dirs, private, arabic=None):
+def shared_files(chosen, arabic):
+    """{path: file} of what the chosen mods and the Arabic text both change and can be combined. The last mod counts."""
+    from .arabic_mods import combinable
+    found = {}
+    for mod in chosen:
+        for path in content(mod.romfs):
+            if combinable(path) and (arabic / path).is_file():
+                found[path] = mod.romfs / path
+    return found
+
+
+def compose(dirs, private, arabic=None, romfs=None):
     """The folder for the runtime's [fs] mods at this start, and the names of the mods in it.
 
     arabic is the folder with the generated Arabic text, or None. Without mods it is passed on as it is.
@@ -241,7 +256,16 @@ def compose(dirs, private, arabic=None):
     if not chosen:
         return arabic, []
     names = [title(m) for m in chosen]
-    layers = [*zip(names, (m.romfs for m in chosen)), *([("Arabic", arabic / "Arabic" / "romfs")] if arabic else [])]
+    layers = [*zip(names, (m.romfs for m in chosen))]
+    if arabic:
+        from .arabic_mods import combine
+        text, both = arabic / "Arabic" / "romfs", private / "mod-text"
+        layers.append(("Arabic", text))
+        failed = combine(romfs, text, shared_files(chosen, text), both)
+        if failed:
+            print(f"Could not combine {', '.join(failed)} with the Arabic text. The Arabic version is used.", flush=True)
+        if both.exists():
+            layers.append(("Arabic with mods", both))
     width = max(3, len(str(len(layers))))
     try:
         for number, (name, source) in enumerate(layers, 1):

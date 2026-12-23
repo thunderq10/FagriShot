@@ -62,6 +62,7 @@ function row(mod, index) {
   for (const [kind, label] of badges(mod)) heading.append(element('span', 'badge ' + kind, t(label)));
   about.append(heading, facts(mod));
   const notes = [...badges(mod).map(b => t(b[2])), ...mod.replaced.map(r => amount('mods.replaced', r.files, {name: isolated(r.name)}))];
+  if (mod.combined) notes.push(amount('mods.combined', mod.combined));
   if (mod.arabic_files) notes.push(amount('mods.replacedArabic', mod.arabic_files));
   const details = element('details'), remove = button(t('mods.remove'), () => removeMod(mod), t('mods.remove') + ' ' + mod.name);
   details.open = opened.has(mod.id);

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from fagrishot import arabic
 from fagrishot import __main__ as cli
+from fagrishot.localization_layout import PARAGRAPHS
 from fagrishot.arabic_font import FONT_NAMES
 
 
@@ -90,7 +91,7 @@ class ArabicPreviewTests(unittest.TestCase):
         (self.root / "fonts").mkdir()
         (self.root / "fonts/DejaVuSans.ttf").write_bytes(b"font fixture")
         for name in ("arabic.py", "arabic_campaign.py", "arabic_font.py", "localization.py", "localization_flow.py",
-                     "localization_art.py", "localization_logo.py"):
+                     "localization_art.py", "localization_layout.py", "localization_logo.py"):
             (self.root / "fagrishot" / name).touch()
         self.entry = {"source_sha256": "1"*64, "parts": ["اختبار"]}
         (self.catalogs / "first.json").write_text(json.dumps({"System.msbt.zst": {"one": self.entry}}))
@@ -129,7 +130,12 @@ class ArabicPreviewTests(unittest.TestCase):
             target = output / "Layout/Textures/Tutorial/USen/TUT_Hub_AutoSave_001.bntx.zst"
             target.parent.mkdir(parents=True)
             target.write_bytes(b"synthetic autosave graphic")
+        def layouts(source, output):
+            for path in PARAGRAPHS:
+                (output / path).parent.mkdir(parents=True, exist_ok=True)
+                (output / path).write_bytes(b"synthetic layout")
         with (patch.object(arabic, "write_override_tables", side_effect=messages) as generate,
+              patch("fagrishot.localization_layout.patch_layouts", side_effect=layouts),
               patch("fagrishot.arabic_font.visual_text", side_effect=lambda s: s),
               patch("fagrishot.arabic_font.patch_fonts", side_effect=fonts),
               patch("fagrishot.localization_art.patch_tutorials", side_effect=artwork)):
@@ -140,6 +146,7 @@ class ArabicPreviewTests(unittest.TestCase):
             second = arabic.prepare(romfs, private, "verified", self.root)
             self.assertNotEqual(first, second)
             self.assertEqual(generate.call_count, 2)
+            self.assertFalse(first.exists())
 
     def test_offline_draft_integrity_and_reviewed_precedence(self):
         import zstandard
