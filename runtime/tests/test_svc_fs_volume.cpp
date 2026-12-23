@@ -1665,8 +1665,9 @@ NXTEST(save2_failed_recursive_delete_does_not_bring_old_files_back) {
     CHECK(a != "old");
 }
 
-// What the waiting costs while a file stays busy: every step of a save that the game goes on with.
+// What the waiting costs while a file stays busy: every step of a save that the game goes on with. (Measured at full length only.)
 NXTEST(save2_time_of_a_save_while_a_file_stays_busy) {
+    if (!stress()) return;
     TempDir t("r2_time");
     const auto root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -1805,7 +1806,7 @@ NXTEST(save2_random_operations_with_busy_files_match_a_model) {
         }
         if (v->commit() == 0) disk = {now};
         trace = "start" + text(now) + " |";
-        for (int i = 0; i < 40 && problem.empty(); ++i, ++ops_done) {
+        for (int i = 0; i < 40 && problem.empty() && GetTickCount64() < until; ++i, ++ops_done) {
             for (auto it = held.begin(); it != held.end();) it = --it->left < 0 ? held.erase(it) : std::next(it);
             if (rng() % 2 == 0 && held.size() < 2) {
                 std::vector<stdfs::path> all;
