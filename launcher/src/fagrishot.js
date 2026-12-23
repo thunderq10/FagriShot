@@ -56,6 +56,19 @@ function controls() {
   }
 }
 
+// A backup is named after its time in UTC, such as 20261126T102006838211Z-78a53bb3. Players see it in their own time.
+function backupTime(id) {
+  const part = /^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)\d*Z-/.exec(id)?.slice(1).map(Number);
+  if (!part) return id;
+  return new Date(Date.UTC(part[0], part[1] - 1, ...part.slice(2))).toLocaleString(language === 'ar' ? 'ar-u-nu-latn' : 'en', {dateStyle: 'medium', timeStyle: 'medium'});
+}
+function showBackups() {
+  const snapshots = q('snapshot'), previous = snapshots.value;
+  snapshots.replaceChildren(...[...status.backup_ids].reverse().map(id => new Option(backupTime(id), id)));
+  if (status.backup_ids.includes(previous)) snapshots.value = previous;
+  if (!snapshots.options.length) snapshots.add(new Option(t('data.none'), ''));
+}
+
 async function refresh(reloadLocations = false) {
   const next = await invoke('overview');
   for (const key of ['exefs','romfs']) {
@@ -69,12 +82,7 @@ async function refresh(reloadLocations = false) {
   for (const key of ['settings','saves','mods','logs']) q('loc-'+key).textContent = status[key];
   q('settings-warning').textContent = [status.settings_warning, status.setup_error, status.cpu_error].filter(Boolean).map(backend).join(' ');
   q('settings-warning').hidden = !q('settings-warning').textContent;
-  const snapshots = q('snapshot');
-  const previous = snapshots.value;
-  snapshots.replaceChildren();
-  for (const id of [...status.backup_ids].reverse()) snapshots.add(new Option(id,id));
-  if (status.backup_ids.includes(previous)) snapshots.value = previous;
-  if (!snapshots.options.length) snapshots.add(new Option(t('data.none'),''));
+  showBackups();
   q('retry').hidden = true;
   controls();
 }
@@ -107,7 +115,7 @@ async function run(action) {
   const trigger = document.querySelector(`[data-action="${action}"]`);
   if (active || trigger.disabled) return;
   const backupId = q('snapshot').value;
-  if (action === 'restore' && !window.confirm(t('data.confirm', {id: backupId}))) return;
+  if (action === 'restore' && !window.confirm(t('data.confirm', {id: backupTime(backupId)}))) return;
   active = {action, canCancel:false, cancelPending:false};
   const building = action === 'build-and-prepare';
   q('build-progress').hidden = !building;
@@ -210,7 +218,7 @@ onLanguage(() => {
   showPhase();
   showUpdate();
   say(feedback);
-  if (status && !status.backup_ids.length) q('snapshot').replaceChildren(new Option(t('data.none'), ''));
+  if (status) showBackups();
   controls();
 });
 translatePage();

@@ -121,7 +121,9 @@ footer { color: var(--muted); margin-top: 8px; }
 .mod-facts { margin: 0; font-size: 13px; display: flex; flex-wrap: wrap; gap: 0 14px; }
 .mod details { margin: 8px 0 0; font-size: 14px; }
 .mod details p { margin: 6px 0; }
-.mod .path { font: 12px Consolas, monospace; overflow-wrap: anywhere; text-align: start; }
+.mod .path { font: 12px Consolas, monospace; overflow-wrap: anywhere; }
+/* A path runs from left to right, but it belongs to the text on the right. */
+:root[dir=rtl] .mod .path { text-align: right; }
 .mod-order { display: flex; gap: 4px; margin-top: 8px; }
 .mod-order button { padding: 5px 11px; }
 .remove { padding: 5px 12px; margin-top: 4px; }
