@@ -482,3 +482,881 @@ NXTEST(journal_busy_staged_file_is_never_decided) {
     CHECK_EQ(read_all(again, "/other"), std::string("other"));
     CHECK_EQ(read_all(again, "/third"), std::string("3"));
 }
+
+// ---- what a save has to survive -----------------------------------------------------------------------------------------------------
+// Found by an independent review of the save code. Each case states what must hold; one that fails shows a way to lose or mix up a save.
+#include <winioctl.h>
+
+#include <atomic>
+#include <memory>
+#include <functional>
+#include <map>
+#include <random>
+#include <thread>
+
+namespace {
+
+// These cases run for a few seconds. After a change to the save code run them at full length: NXRT_SAVE_STRESS=1.
+bool stress() { return std::getenv("NXRT_SAVE_STRESS") != nullptr; }
+
+std::string host_text(const stdfs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return "<missing>";
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// Another program's handle on a file or folder. Share mode 0 shuts everybody out; read | write is what Python's open() and many tools use.
+struct OtherProgram {
+    HANDLE h;
+    OtherProgram(const stdfs::path& p, DWORD share, DWORD access = GENERIC_READ)
+        : h(CreateFileW(p.c_str(), access, share, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)) {}
+    ~OtherProgram() { close(); }
+    bool ok() const { return h != INVALID_HANDLE_VALUE; }
+    void close() {
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        h = INVALID_HANDLE_VALUE;
+    }
+};
+
+bool make_junction(const stdfs::path& link, const stdfs::path& target) {
+    std::error_code ec;
+    stdfs::create_directories(link, ec);
+    HANDLE h = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const std::wstring print = stdfs::absolute(target).wstring(), sub = L"\\??\\" + print;
+    struct {
+        DWORD tag;
+        WORD len, reserved, sub_off, sub_len, print_off, print_len;
+        wchar_t path[1024];
+    } b{};
+    b.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    b.sub_len = static_cast<WORD>(sub.size() * 2);
+    b.print_off = static_cast<WORD>(b.sub_len + 2);
+    b.print_len = static_cast<WORD>(print.size() * 2);
+    std::memcpy(b.path, sub.data(), b.sub_len);
+    std::memcpy(b.path + sub.size() + 1, print.data(), b.print_len);
+    b.len = static_cast<WORD>(8 + b.sub_len + 2 + b.print_len + 2);
+    DWORD n = 0;
+    const bool ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &b, b.len + 8u, nullptr, 0, &n, nullptr) != FALSE;
+    CloseHandle(h);
+    return ok;
+}
+
+// The way a game saves: open for writing, write, close, commit; it stops at the first error.
+uint32_t game_save(Volume& v, const std::string& path, const std::string& data) {
+    {
+        uint32_t type = 0;
+        if (v.entry_type(path, &type) == rc::kPathNotFound)
+            if (const uint32_t r = v.create_file(path, 0)) return r;
+        std::shared_ptr<VFile> f;
+        if (const uint32_t r = v.open_file(path, kModeWrite | kModeAppend, &f)) return r;
+        if (const uint32_t r = f->set_size(static_cast<int64_t>(data.size()))) return r;
+        if (const uint32_t r = f->write(0, data.data(), data.size())) return r;
+        if (const uint32_t r = f->flush()) return r;
+    }
+    return v.commit();
+}
+
+stdfs::path own_work(const stdfs::path& root) { return stdfs::path(root.string() + ".work." + std::to_string(GetCurrentProcessId())); }
+
+}  // namespace
+
+// A marker that is refused because a folder of the save is a junction (or, the same attribute, a file kept by OneDrive or another cloud drive).
+NXTEST(save_refused_marker_is_not_a_successful_save) {
+    TempDir t("rev_reparse");
+    const auto root = t.p / "save", elsewhere = t.p / "other_drive";
+    stdfs::create_directories(root);
+    stdfs::create_directories(elsewhere);
+    std::ofstream(elsewhere / "slot") << "old";
+    REQUIRE(make_junction(root / "000", elsewhere));
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    REQUIRE(read_all(v, "/000/slot") == "old");
+    REQUIRE(put(v, "/000/slot", "new", false));
+    const uint32_t first = v.commit(), second = v.commit();
+    std::printf("    commit 0x%x, commit again 0x%x, on disk '%s', the game reads '%s'\n", first, second, host_text(elsewhere / "slot").c_str(),
+                read_all(v, "/000/slot").c_str());
+    if (first == 0 || second == 0) CHECK_EQ(host_text(elsewhere / "slot"), std::string("new"));
+}
+
+// The same when a part of it was applied before: it stays, the save does not open half old and half new, and the rest follows later.
+NXTEST(save_refused_marker_after_a_partial_apply_does_not_mix) {
+    TempDir t("rev_mix");
+    const auto root = t.p / "save", elsewhere = t.p / "other_drive";
+    stdfs::create_directories(elsewhere);
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(put(v, "/a", "1"));
+        REQUIRE(put(v, "/b", "1"));
+        REQUIRE(v.create_dir("/c") == 0);
+        REQUIRE(put(v, "/c/x", "1"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(put(v, "/a", "2", false));
+        REQUIRE(put(v, "/b", "2", false));
+        REQUIRE(put(v, "/c/x", "2", false));
+        OtherProgram backup(root / "b", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(backup.ok());
+        CHECK(v.commit() != 0);           // a is moved, b is busy
+        backup.close();
+        // the player (or a sync program) turns the folder into a link before the next attempt
+        stdfs::rename(root / "c" / "x", elsewhere / "x");
+        stdfs::remove(root / "c");
+        REQUIRE(make_junction(root / "c", elsewhere));
+        CHECK(v.commit() != 0);
+    }
+    {
+        Volume blocked(root.string(), true, false, 0);
+        CHECK(!blocked.ok());             // the save is half old, half new: the game does not get to see it
+    }
+    CHECK(stdfs::exists(t.p / "save.commit"));
+    // the link is gone again: the rest follows
+    stdfs::remove(root / "c");
+    stdfs::create_directories(root / "c");
+    stdfs::rename(elsewhere / "x", root / "c" / "x");
+    Volume again(root.string(), true, false, 0);
+    REQUIRE(again.ok());
+    CHECK_EQ(host_text(root / "a"), std::string("2"));
+    CHECK_EQ(host_text(root / "b"), std::string("2"));
+    CHECK_EQ(host_text(root / "c" / "x"), std::string("2"));
+}
+
+// A backup program holds the old file for a moment while the game saves. The lock is gone long before the next save.
+NXTEST(save_brief_lock_does_not_end_saving_for_the_session) {
+    TempDir t("rev_latch");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(game_save(v, "/auto", "1") == 0);
+        {
+            OtherProgram backup(root / "auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(backup.ok());
+            CHECK(game_save(v, "/auto", "2") != 0);
+        }
+        for (int i = 3; i <= 6; ++i) {
+            const uint32_t r = game_save(v, "/auto", std::to_string(i));
+            std::printf("    save %d -> 0x%x\n", i, r);
+            CHECK_EQ(r, 0u);
+        }
+    }
+    Volume next(root.string(), true, false, 0);
+    std::printf("    after the restart the game reads '%s'\n", read_all(next, "/auto").c_str());
+    CHECK_EQ(read_all(next, "/auto"), std::string("6"));
+}
+
+// The same when only clearing the work folder fails: the save is complete on disk, yet the session cannot save any more.
+NXTEST(save_busy_work_folder_does_not_end_saving_for_the_session) {
+    TempDir t("rev_latch2");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.create_dir("/000") == 0);
+    REQUIRE(game_save(v, "/000/auto", "1") == 0);
+    uint32_t r2;
+    {
+        std::shared_ptr<VFile> f;
+        REQUIRE(v.open_file("/000/auto", kModeWrite | kModeAppend, &f) == 0);   // makes <work>/000
+        f.reset();
+        OtherProgram scanner(own_work(root) / "000", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(scanner.ok());
+        r2 = game_save(v, "/000/auto", "2");
+    }
+    const uint32_t r3 = game_save(v, "/000/auto", "3");
+    std::printf("    save 2 -> 0x%x (on disk '%s'), save 3 -> 0x%x\n", r2, host_text(root / "000" / "auto").c_str(), r3);
+    CHECK_EQ(r2, 0u);
+    CHECK_EQ(r3, 0u);
+    CHECK_EQ(read_all(v, "/000/auto"), std::string("3"));
+}
+
+// The staged files are gone (another mount's destructor, a cleaning tool): Commit must not say that they were saved.
+NXTEST(save_commit_without_the_staged_files_is_not_a_success) {
+    TempDir t("rev_gone");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(game_save(v, "/slot", "one") == 0);
+    REQUIRE(put(v, "/slot", "two", false));
+    stdfs::remove_all(own_work(root));
+    const uint32_t r = v.commit();
+    std::printf("    commit 0x%x, on disk '%s'\n", r, host_text(root / "slot").c_str());
+    CHECK(r != 0);
+}
+
+// open_save_volume makes a new Volume as soon as the last reference to the old one is gone, while the old destructor may still run on another
+// thread. Both use the work folder of the process id.
+NXTEST(save_closing_the_old_mount_keeps_the_files_of_the_new_one) {
+    TempDir t("rev_two");
+    const auto root = t.p / "save";
+    auto old_mount = std::make_unique<Volume>(root.string(), true, false, 0);
+    REQUIRE(game_save(*old_mount, "/slot", "one") == 0);
+    Volume new_mount(root.string(), true, false, 0);
+    REQUIRE(new_mount.ok());
+    REQUIRE(put(new_mount, "/slot", "two", false));
+    old_mount.reset();
+    const uint32_t r = new_mount.commit();
+    std::printf("    commit 0x%x, on disk '%s'\n", r, host_text(root / "slot").c_str());
+    if (r == 0) CHECK_EQ(host_text(root / "slot"), std::string("two"));
+}
+
+// The same with real threads, as tight as it gets: the new Volume is made the moment the weak pointer has expired.
+NXTEST(save_remount_race) {
+    TempDir t("rev_race");
+    const auto root = t.p / "save";
+    int lost = 0, refused = 0, first_lost = -1;
+    const int rounds = stress() ? 1500 : 60;
+    for (int i = 0; i < rounds; ++i) {
+        auto old_mount = std::make_shared<Volume>(root.string(), true, false, 0);
+        std::weak_ptr<Volume> weak = old_mount;
+        std::thread closer([m = std::move(old_mount)]() mutable { m.reset(); });
+        while (!weak.expired()) YieldProcessor();
+        uint32_t r = 1;
+        const std::string data = std::to_string(i);
+        {
+            Volume v(root.string(), true, false, 0);
+            if (v.ok()) r = game_save(v, "/slot", data);
+        }
+        closer.join();
+        if (r) refused++;
+        else if (host_text(root / "slot") != data && !lost++) first_lost = i;
+    }
+    std::printf("    %d rounds: %d reported as saved but not on disk (first in round %d), %d refused\n", rounds, lost, first_lost, refused);
+    CHECK_EQ(lost, 0);
+    CHECK_EQ(refused, 0);
+}
+
+// Delete a committed folder, create a file of the same name.
+NXTEST(save_file_in_place_of_a_deleted_folder) {
+    TempDir t("rev_type");
+    const auto root = t.p / "save";
+    uint32_t r = 0;
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.create_dir("/d") == 0);
+        REQUIRE(put(v, "/d/x", "x"));
+        REQUIRE(put(v, "/slot", "progress"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(v.delete_dir_recursive("/d") == 0);
+        REQUIRE(put(v, "/d", "now a file"));
+        r = v.commit();
+    }
+    Volume next(root.string(), true, false, 0);
+    std::printf("    commit 0x%x, the next start opens the save: %s\n", r, next.ok() ? "yes" : "no");
+    CHECK_EQ(r, 0u);
+    CHECK(next.ok());
+}
+
+// A committed file with the read-only attribute (copied back from a disc or a backup, or set by the player to keep a save).
+NXTEST(save_read_only_file_in_the_save) {
+    TempDir t("rev_ro");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(put(v, "/slot", "one"));
+        REQUIRE(put(v, "/other", "one"));
+        REQUIRE(v.commit() == 0);
+    }
+    SetFileAttributesW((root / "slot").c_str(), FILE_ATTRIBUTE_READONLY);
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.ok());
+        const uint32_t slot = game_save(v, "/slot", "two"), other = game_save(v, "/other", "two");
+        std::printf("    saving the read-only file 0x%x, then another file 0x%x (on disk '%s')\n", slot, other, host_text(root / "other").c_str());
+        CHECK(slot != rc::kPathNotFound);
+        CHECK_EQ(other, 0u);
+    }
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.ok());
+        REQUIRE(v.delete_file("/slot") == 0);
+        REQUIRE(put(v, "/slot", "three"));
+        const uint32_t r = v.commit();
+        std::printf("    delete, create and commit 0x%x (on disk '%s')\n", r, host_text(root / "slot").c_str());
+        CHECK_EQ(r, 0u);
+    }
+    {
+        Volume v(root.string(), true, false, 0);
+        std::printf("    the next start opens the save: %s\n", v.ok() ? "yes" : "no");
+        CHECK(v.ok());
+    }
+    SetFileAttributesW((root / "slot").c_str(), FILE_ATTRIBUTE_NORMAL);
+}
+
+// The listing of a folder fails for a moment. That is not an empty folder.
+NXTEST(save_unreadable_folder_is_not_an_empty_one) {
+    TempDir t("rev_scan");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.create_dir("/d") == 0);
+    REQUIRE(put(v, "/d/x", "progress"));
+    REQUIRE(v.commit() == 0);
+    uint32_t listed = 0, deleted = 0;
+    std::vector<DirItem> items;
+    {
+        OtherProgram backup(root / "d", 0);
+        REQUIRE(backup.ok());
+        listed = v.list_dir("/d", &items);
+        deleted = v.delete_dir("/d");          // the console refuses: the folder is not empty
+    }
+    const uint32_t r = v.commit();
+    std::printf("    list 0x%x (%zu entries), delete_dir 0x%x, commit 0x%x, /d/x on disk '%s'\n", listed, items.size(), deleted, r,
+                host_text(root / "d" / "x").c_str());
+    CHECK(listed != 0);
+    CHECK(deleted != 0);
+    CHECK_EQ(host_text(root / "d" / "x"), std::string("progress"));
+}
+
+// rename_dir copies the committed files first; a listing that fails half way must not count as all of them.
+NXTEST(save_rename_of_an_unreadable_folder_keeps_its_files) {
+    TempDir t("rev_ren");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.create_dir("/d") == 0);
+    REQUIRE(put(v, "/d/x", "progress"));
+    REQUIRE(v.commit() == 0);
+    uint32_t renamed = 0;
+    {
+        OtherProgram backup(root / "d", 0);
+        REQUIRE(backup.ok());
+        renamed = v.rename_dir("/d", "/e");
+    }
+    const uint32_t r = v.commit();
+    std::printf("    rename_dir 0x%x, commit 0x%x, d/x '%s', e/x '%s'\n", renamed, r, host_text(root / "d" / "x").c_str(), host_text(root / "e" / "x").c_str());
+    CHECK(host_text(root / "d" / "x") == "progress" || host_text(root / "e" / "x") == "progress");
+}
+
+// A file another program has open exclusively is there. "Path not found" tells the game that the player has no such save.
+NXTEST(save_busy_file_is_not_a_missing_one) {
+    TempDir t("rev_busy");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "progress"));
+    REQUIRE(v.commit() == 0);
+    OtherProgram backup(root / "slot", 0);
+    REQUIRE(backup.ok());
+    std::shared_ptr<VFile> f;
+    const uint32_t r = v.open_file("/slot", kModeRead, &f), w = v.open_file("/slot", kModeWrite, &f);
+    std::printf("    open for reading 0x%x, for writing 0x%x\n", r, w);
+    CHECK(r != 0 && r != rc::kPathNotFound);
+}
+
+// Deleting a staged file that another program holds.
+NXTEST(save_failed_delete_is_not_a_success) {
+    TempDir t("rev_del");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "one"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/slot", "two", false));
+    uint32_t r = 0, type = 9, there = 0;
+    {
+        OtherProgram scanner(own_work(root) / "slot", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(scanner.ok());
+        r = v.delete_file("/slot");
+        there = v.entry_type("/slot", &type);
+    }
+    const uint32_t c = v.commit();
+    std::printf("    delete 0x%x, entry type after it 0x%x, commit 0x%x, on disk '%s'\n", r, there, c, host_text(root / "slot").c_str());
+    if (r == 0) CHECK_EQ(host_text(root / "slot"), std::string("<missing>"));
+}
+
+// What the runtime before this one leaves behind: its recovery deleted the work folder of the dead process although a busy file had stopped the
+// commit, and kept the marker. The next start must open the save.
+NXTEST(save_old_marker_without_its_work_folder_still_opens) {
+    TempDir t("rev_oldmarker");
+    const auto root = t.p / "save", work = t.p / "save.work.4000000000", marker = t.p / "save.commit";
+    stdfs::create_directories(root);
+    std::ofstream(root / "auto") << "old";
+    std::ofstream(marker) << "W " << work.string() << "\nR " << root.string() << "\nF auto\nF new_slot\n";
+    Volume v(root.string(), true, false, 0);
+    std::printf("    the save opens: %s, marker still there: %s\n", v.ok() ? "yes" : "no", stdfs::exists(marker) ? "yes" : "no");
+    CHECK(v.ok());
+}
+
+// The folder holds the committed state and is never written outside commit().
+NXTEST(save_write_handle_open_across_a_commit) {
+    TempDir t("rev_handle");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "one"));
+    std::shared_ptr<VFile> f;
+    REQUIRE(v.open_file("/slot", kModeWrite, &f) == 0);
+    REQUIRE(v.commit() == 0);
+    const uint32_t r = f->write(0, "TWO", 3);      // not committed
+    std::printf("    write after the commit 0x%x, committed file '%s'\n", r, host_text(root / "slot").c_str());
+    f.reset();
+    CHECK_EQ(host_text(root / "slot"), std::string("one"));
+}
+
+
+// CreateFile that fails (no room) leaves nothing on the console. Here the empty file stays and the next commit saves it.
+NXTEST(save_failed_create_leaves_no_file) {
+    TempDir t("rev_create");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "progress"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(v.delete_file("/slot") == 0);
+    const uint32_t r = v.create_file("/slot", int64_t{1} << 46);     // more than the drive holds
+    uint32_t type = 9;
+    const uint32_t there = v.entry_type("/slot", &type);
+    std::printf("    create 0x%x, entry type after it 0x%x\n", r, there);
+    CHECK(r != 0);
+    CHECK_EQ(there, rc::kPathNotFound);
+}
+
+// ---- kill the writer at any moment ----
+namespace {
+
+// Every generation g changes a set of files in different ways; a consistent save shows one generation everywhere.
+std::string generation_text(int g, char file) { return std::to_string(g) + ":" + std::string(1 + (g * 7919 + file * 104729) % 60000, file); }
+
+uint32_t write_generation(Volume& v, int g) {
+    const auto rewrite = [&](const std::string& p, const std::string& data) -> uint32_t {
+        std::shared_ptr<VFile> f;
+        if (const uint32_t r = v.open_file(p, kModeWrite | kModeAppend, &f)) return r;
+        if (const uint32_t r = f->set_size(static_cast<int64_t>(data.size()))) return r;
+        return f->write(0, data.data(), data.size());
+    };
+    const auto create = [&](const std::string& p, const std::string& data) -> uint32_t {
+        if (const uint32_t r = v.create_file(p, 0)) return r;
+        return rewrite(p, data);
+    };
+    if (g == 1) {
+        if (const uint32_t r = v.create_dir("/000")) return r;
+        if (const uint32_t r = create("/000/a", generation_text(g, 'a'))) return r;
+        if (const uint32_t r = create("/000/b", generation_text(g, 'b'))) return r;
+        if (const uint32_t r = create("/000/r1", generation_text(g, 'r'))) return r;
+        if (const uint32_t r = v.create_dir("/dir")) return r;
+        return create("/dir/n1", generation_text(g, 'n'));
+    }
+    if (const uint32_t r = rewrite("/000/a", generation_text(g, 'a'))) return r;                                   // copy on write
+    if (const uint32_t r = v.delete_file("/000/b")) return r;                                                      // delete, create
+    if (const uint32_t r = create("/000/b", generation_text(g, 'b'))) return r;
+    if (const uint32_t r = v.rename_file("/000/r" + std::to_string(g - 1), "/000/r" + std::to_string(g))) return r;   // new name
+    if (const uint32_t r = rewrite("/000/r" + std::to_string(g), generation_text(g, 'r'))) return r;
+    if (g % 3 == 0) {                                                                                             // a folder emptied by a rename
+        if (const uint32_t r = v.rename_dir("/dir", "/gone")) return r;
+        if (const uint32_t r = v.delete_dir_recursive("/gone")) return r;
+    } else if (const uint32_t r = v.delete_dir_recursive("/dir")) {
+        return r;
+    }
+    if (const uint32_t r = v.create_dir("/dir")) return r;
+    return create("/dir/n" + std::to_string(g), generation_text(g, 'n'));
+}
+
+// The generation the save shows; 0: empty save, -1: mixed (`why` says how).
+int read_generation(Volume& v, std::string* why) {
+    std::vector<DirItem> top;
+    if (v.list_dir("/", &top)) { *why = "no listing"; return -1; }
+    if (top.empty()) return 0;
+    const int g = std::atoi(read_all(v, "/000/a").c_str());
+    const std::string n = std::to_string(g);
+    if (read_all(v, "/000/a") != generation_text(g, 'a')) *why += " a";
+    if (read_all(v, "/000/b") != generation_text(g, 'b')) *why += " b";
+    if (read_all(v, "/000/r" + n) != generation_text(g, 'r')) *why += " r";
+    if (read_all(v, "/dir/n" + n) != generation_text(g, 'n')) *why += " n";
+    if (!names_are(v, "/", {"000", "dir"})) *why += " top";
+    if (!names_are(v, "/000", {"a", "b", ("r" + n).c_str()})) *why += " 000";
+    if (!names_are(v, "/dir", {("n" + n).c_str()})) *why += " dir";
+    if (!why->empty()) *why = "a says " + n + ", wrong:" + *why;
+    return why->empty() ? g : -1;
+}
+
+HANDLE start_child(const std::string& args) {
+    char exe[32768];
+    GetModuleFileNameA(nullptr, exe, sizeof exe);
+    std::string cmd = std::string("\"") + exe + "\" --child " + args;
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return nullptr;
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
+}  // namespace
+
+NXTEST_CHILD(save_save_writer) {
+    if (argc < 2) return 90;
+    Volume v(argv[0], true, false, 0);
+    if (!v.ok()) return 3;
+    std::string why;
+    int g = read_generation(v, &why);
+    if (g < 0) return 5;
+    HANDLE ack = CreateFileA(argv[1], GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
+    for (;;) {
+        ++g;
+        if (write_generation(v, g)) return 6;
+        if (v.commit()) return 7;
+        DWORD n = 0;
+        OVERLAPPED at{};
+        WriteFile(ack, &g, sizeof g, &n, &at);       // the game was told that generation g is saved
+    }
+}
+
+NXTEST(save_kill_at_any_moment_keeps_a_complete_save) {
+    TempDir t("rev_kill");
+    const auto root = t.p / "save", ack = t.p / "ack";
+    std::mt19937 rng(20261223);
+    int kills = 0, mixed = 0, lost = 0, not_open = 0, last = 0, rolled = 0, own_exit = 0;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 90000 : 7000);
+    while (kills < 400 && GetTickCount64() < until) {
+        HANDLE p = start_child("save_save_writer \"" + root.string() + "\" \"" + ack.string() + "\"");
+        REQUIRE(p != nullptr);
+        LARGE_INTEGER freq, a, b;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&a);
+        const double wait_ms = 40 + (rng() % 360000) / 1000.0;
+        do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000.0 / freq.QuadPart < wait_ms);
+        TerminateProcess(p, 99);
+        WaitForSingleObject(p, INFINITE);
+        DWORD code = 0;
+        GetExitCodeProcess(p, &code);
+        CloseHandle(p);
+        if (code != 99) { own_exit++; std::printf("    the writer ended by itself with %lu\n", code); }
+        kills++;
+        if (stdfs::exists(t.p / "save.commit")) rolled++;
+        int acked = 0;
+        { std::ifstream in(ack, std::ios::binary); in.read(reinterpret_cast<char*>(&acked), sizeof acked); }
+        Volume v(root.string(), true, (kills % 2) != 0, 0);
+        if (!v.ok()) { not_open++; break; }
+        std::string why;
+        const int g = read_generation(v, &why);
+        if (g < 0) { mixed++; std::printf("    mixed after kill %d: %s\n", kills, why.c_str()); break; }
+        if (g < acked || g < last) { lost++; std::printf("    generation %d, reported as saved %d, before %d\n", g, acked, last); }
+        last = g;
+    }
+    std::printf("    %d kills, %d with a decided commit pending, generation %d; mixed %d, lost %d, not opened %d, writer errors %d\n", kills, rolled, last, mixed,
+                lost, not_open, own_exit);
+    CHECK_EQ(mixed + lost + not_open + own_exit, 0);
+}
+
+// Two processes save different files of one save; each pair of files belongs together.
+NXTEST_CHILD(save_pair_writer) {
+    if (argc < 3) return 90;
+    const std::string name = argv[2];
+    Volume v(argv[0], true, false, 0);
+    if (!v.ok()) return 3;
+    HANDLE ack = CreateFileA(argv[1], GENERIC_WRITE, 7, nullptr, OPEN_ALWAYS, 0, nullptr);
+    const ULONGLONG until = GetTickCount64() + (stress() ? 5000 : 1500);
+    int g = 0;
+    while (GetTickCount64() < until) {
+        ++g;
+        for (const char* side : {"1", "2"}) {
+            const std::string p = "/" + name + side, data = generation_text(g, side[0]);
+            if (g == 1 && v.create_file(p, 0)) return 6;
+            std::shared_ptr<VFile> f;
+            if (v.open_file(p, kModeWrite | kModeAppend, &f)) return 6;
+            if (f->set_size(static_cast<int64_t>(data.size())) || f->write(0, data.data(), data.size())) return 6;
+        }
+        if (v.commit()) return 7;
+        DWORD n = 0;
+        OVERLAPPED at{};
+        WriteFile(ack, &g, sizeof g, &n, &at);
+    }
+    return 0;
+}
+
+NXTEST(save_two_processes_save_at_once) {
+    TempDir t("rev_pair");
+    const auto root = t.p / "save";
+    HANDLE p[2];
+    for (int i = 0; i < 2; ++i)
+        p[i] = start_child("save_pair_writer \"" + root.string() + "\" \"" + (t.p / ("ack" + std::to_string(i))).string() + "\" " + (i ? "y" : "x"));
+    REQUIRE(p[0] && p[1]);
+    int opened = 0, refused = 0;
+    while (WaitForSingleObject(p[0], 0) == WAIT_TIMEOUT || WaitForSingleObject(p[1], 0) == WAIT_TIMEOUT) {
+        Volume reader(root.string(), true, true, 0);
+        reader.ok() ? opened++ : refused++;
+        Sleep(3);
+    }
+    DWORD code[2] = {};
+    int acked[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        GetExitCodeProcess(p[i], &code[i]);
+        CloseHandle(p[i]);
+        std::ifstream in(t.p / ("ack" + std::to_string(i)), std::ios::binary);
+        in.read(reinterpret_cast<char*>(&acked[i]), sizeof(int));
+    }
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    std::printf("    writers ended with %lu and %lu after %d and %d saves; a read-only mount opened %d times, refused %d\n", code[0], code[1], acked[0], acked[1],
+                opened, refused);
+    CHECK(code[0] == 0 && code[1] == 0);
+    for (int i = 0; i < 2; ++i)
+        for (const char* side : {"1", "2"})
+            CHECK_MSG(read_all(v, std::string("/") + (i ? "y" : "x") + side) == generation_text(acked[i], side[0]), "not the last save");
+    CHECK_EQ(refused, 0);
+}
+
+// Copy on write fails half way (another program locks part of the committed file, or the drive is full). No half file may stay behind.
+NXTEST(save_failed_copy_leaves_no_half_file) {
+    TempDir t("rev_copy");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    const std::string big(6u << 20, 'p');
+    REQUIRE(put(v, "/slot", big));
+    REQUIRE(v.commit() == 0);
+    uint32_t w;
+    {
+        OtherProgram other(root / "slot", FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+        REQUIRE(other.ok());
+        OVERLAPPED at{};
+        at.Offset = 5u << 20;
+        REQUIRE(LockFileEx(other.h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 4096, 0, &at));
+        std::shared_ptr<VFile> f;
+        w = v.open_file("/slot", kModeWrite, &f);
+    }
+    std::error_code ec;
+    const bool left = stdfs::exists(own_work(root) / "slot", ec);
+    const std::string seen = read_all(v, "/slot");
+    std::printf("    open for writing 0x%x, staged file left behind: %s, the game now reads %zu of %zu bytes%s\n", w, left ? "yes" : "no", seen.size(), big.size(),
+                seen == big ? "" : " (different)");
+    CHECK(seen == big);
+}
+
+// Somebody still has the committed file open for reading while the new one is committed: the game itself, a read-only mount, or another program
+// that shares everything (FILE_SHARE_DELETE too).
+NXTEST(save_commit_over_a_file_open_for_reading) {
+    const char* who[] = {"the game's own read handle", "a read-only mount", "another program, sharing read, write and delete"};
+    for (int i = 0; i < 3; ++i) {
+        TempDir t("rev_open");
+        const auto root = t.p / "save";
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(game_save(v, "/slot", "one") == 0);
+        uint32_t r;
+        {
+            Volume mount(root.string(), true, true, 0);
+            std::shared_ptr<VFile> f;
+            std::unique_ptr<OtherProgram> other;
+            if (i == 0) REQUIRE(v.open_file("/slot", kModeRead, &f) == 0);
+            if (i == 1) REQUIRE(mount.open_file("/slot", kModeRead, &f) == 0);
+            if (i == 2) other = std::make_unique<OtherProgram>(root / "slot", FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+            r = game_save(v, "/slot", "two");
+        }
+        const uint32_t next = game_save(v, "/slot", "three");
+        std::printf("    %s: commit 0x%x; closed, the next save 0x%x, on disk '%s'\n", who[i], r, next, host_text(root / "slot").c_str());
+        CHECK_EQ(r, 0u);
+        CHECK_EQ(next, 0u);
+    }
+}
+
+// The staged file itself is being read by another program (the usual moment for a scan: it was just written).
+NXTEST(save_brief_lock_on_the_staged_file) {
+    TempDir t("rev_staged");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(game_save(v, "/auto", "1") == 0);
+    REQUIRE(put(v, "/auto", "2", false));
+    uint32_t r2;
+    {
+        OtherProgram scanner(own_work(root) / "auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(scanner.ok());
+        r2 = v.commit();
+    }
+    const uint32_t r3 = game_save(v, "/auto", "3");
+    std::printf("    save 2 -> 0x%x, save 3 -> 0x%x, on disk '%s'\n", r2, r3, host_text(root / "auto").c_str());
+    CHECK_EQ(r3, 0u);
+}
+
+// A marker that says nothing, and one whose staged files are gone: the save opens with what its folder holds.
+NXTEST(save_unusable_markers_do_not_block_the_save) {
+    TempDir t("rev_marker");
+    {
+        const auto root = t.p / "save1", marker = t.p / "save1.commit";
+        stdfs::create_directories(root);
+        std::ofstream(root / "slot") << "old";
+        std::ofstream(marker).flush();
+        Volume v(root.string(), true, false, 0);
+        std::printf("    empty marker: opens %s, slot '%s'\n", v.ok() ? "yes" : "no", host_text(root / "slot").c_str());
+        CHECK(v.ok());
+    }
+    {
+        const auto root = t.p / "save3", marker = t.p / "save3.commit";
+        stdfs::create_directories(root);
+        std::ofstream(root / "slot") << "old";
+        std::ofstream(marker) << "V 2\nP 4000000000\nF slot\nF missing\n";      // no work folder at all: nothing of this can be done
+        Volume v(root.string(), true, false, 0);
+        std::printf("    marker of this version without its work folder: opens %s, slot '%s'\n", v.ok() ? "yes" : "no", host_text(root / "slot").c_str());
+        CHECK(v.ok());
+    }
+}
+
+// One start of the game that saves "auto" and "new_slot" and is killed. Run with the test program of an older version, it leaves what that version
+// leaves (work/review: the volume code of 3086483 linked with these tests).
+NXTEST_CHILD(save_old_runtime_start) {
+    if (argc < 2) return 90;
+    Volume v(argv[0], true, false, 0);
+    if (!std::strcmp(argv[1], "first")) {
+        if (!put(v, "/auto", "1") || v.commit()) return 2;
+    } else if (!std::strcmp(argv[1], "save")) {
+        if (!put(v, "/auto", "2", false) || !put(v, "/new_slot", "2")) return 3;
+        std::printf("    old version: commit 0x%x\n", v.commit());
+    }
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
+
+// Random operations against a model of the console's rules, with commits, dropped mounts and crashes in the middle of a commit.
+NXTEST(save_random_operations_match_a_model) {
+    using Tree = std::map<std::string, std::string>;       // path -> content; a folder is "<dir>"
+    const std::string dir = "<dir>";
+    std::mt19937 rng(99);
+    int histories = 0, ops_done = 0, bad = 0, crashes = 0, other = 0;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 45000 : 4000);
+    while (GetTickCount64() < until && histories < 3000) {
+        ++histories;
+        TempDir t("rev_model");
+        const std::string root = t.root("save");
+        auto v = std::make_unique<Volume>(root, true, false, 0);
+        Tree now{{"/", dir}}, saved = now;
+        std::string trace;
+        const auto parent = [](const std::string& p) { const size_t i = p.rfind('/'); return i ? p.substr(0, i) : std::string("/"); };
+        const auto below = [](const std::string& p, const std::string& q) { return q.size() > p.size() && q.compare(0, p.size(), p) == 0 && q[p.size()] == '/'; };
+        const auto pick = [&] {
+            static const char* n[] = {"a", "b"};
+            std::string p;
+            for (int d = rng() % 10 < 5 ? 1 : rng() % 10 < 8 ? 2 : 3; d; --d) p += std::string("/") + n[rng() % 2];
+            return p;
+        };
+        std::function<void(const std::string&, Tree*)> walk = [&](const std::string& p, Tree* out) {
+            (*out)[p] = dir;
+            std::vector<DirItem> items;
+            if (v->list_dir(p, &items)) { (*out)[p] = "<unlisted>"; return; }
+            for (const DirItem& it : items) {
+                const std::string c = (p == "/" ? "" : p) + "/" + it.name;
+                if (it.is_dir) walk(c, out);
+                else (*out)[c] = read_all(*v, c);
+            }
+        };
+        std::string problem;
+        for (int i = 0; i < 40 && problem.empty(); ++i, ++ops_done) {
+            const std::string p = pick(), q = pick();
+            const auto it = now.find(p);
+            const bool there = it != now.end(), is_dir = there && it->second == dir, room = now.count(parent(p)) && now[parent(p)] == dir;
+            bool want = false;
+            uint32_t got = 0;
+            Tree next = now;
+            const int op = static_cast<int>(rng() % 13);
+            // the case of save_file_in_place_of_a_deleted_folder, left out of every second history so that others show
+            if (op <= 1 && (histories & 1) && !there && saved.count(p) && saved[p] == dir) continue;
+            if (op <= 1) {
+                trace += " create " + p;
+                want = !there && room;
+                if (want) next[p] = "";
+                got = v->create_file(p, 0);
+            } else if (op == 2) {
+                trace += " mkdir " + p;
+                want = !there && room;
+                if (want) next[p] = dir;
+                got = v->create_dir(p);
+            } else if (op == 3) {
+                trace += " delete " + p;
+                want = there && !is_dir;
+                if (want) next.erase(p);
+                got = v->delete_file(p);
+            } else if (op == 4) {
+                trace += " rmdir " + p;
+                want = is_dir;
+                for (auto& kv : now) if (below(p, kv.first)) want = false;
+                if (want) next.erase(p);
+                got = v->delete_dir(p);
+            } else if (op == 5) {
+                trace += " rmtree " + p;
+                want = is_dir;
+                if (want) for (auto k = next.begin(); k != next.end();) k = (k->first == p || below(p, k->first)) ? next.erase(k) : std::next(k);
+                got = v->delete_dir_recursive(p);
+            } else if (op == 6) {
+                trace += " mv " + p + " " + q;
+                const bool q_room = now.count(parent(q)) && now[parent(q)] == dir;
+                if (there && !is_dir) {
+                    want = p == q || (!now.count(q) && q_room);
+                    if (want && p != q) { next[q] = next[p]; next.erase(p); }
+                    got = v->rename_file(p, q);
+                } else {
+                    want = is_dir && (p == q || (!below(p, q) && !now.count(q) && q_room));
+                    if (want && p != q)
+                        for (const auto& kv : now)
+                            if (kv.first == p || below(p, kv.first)) { next.erase(kv.first); next[q + kv.first.substr(p.size())] = kv.second; }
+                    got = v->rename_dir(p, q);
+                }
+            } else if (op <= 9) {
+                const std::string data = std::to_string(rng() % 100000);
+                trace += " write " + p;
+                want = there && !is_dir;
+                if (want) next[p] = data;
+                got = put(*v, p, data, false) ? 0 : 1;
+            } else if (op <= 11) {
+                const int crash = static_cast<int>(rng() % 4);
+                trace += crash == 1 || crash == 2 ? " commit(crash)" : " commit";
+                want = true;
+                if (crash == 1 || crash == 2) {
+                    ++crashes;
+                    Volume::set_crash_point_for_tests(crash);
+                    v->commit();
+                    Volume::set_crash_point_for_tests(0);
+                    v.reset();
+                    v = std::make_unique<Volume>(root, true, false, 0);
+                    got = v->ok() ? 0 : 1;
+                } else {
+                    got = v->commit();
+                }
+                saved = now;
+            } else {
+                trace += " remount";
+                want = true;
+                v.reset();
+                v = std::make_unique<Volume>(root, true, false, 0);
+                got = v->ok() ? 0 : 1;
+                next = saved;
+            }
+            if ((got == 0) != want) problem = "result " + std::to_string(got) + ", wanted " + (want ? "success" : "an error");
+            if (problem.empty()) {
+                now = next;
+                Tree seen;
+                walk("/", &seen);
+                if (seen != now) {
+                    problem = "tree differs:";
+                    for (auto& kv : seen) if (!now.count(kv.first) || now[kv.first] != kv.second) problem += " +" + kv.first + "=" + kv.second;
+                    for (auto& kv : now) if (!seen.count(kv.first)) problem += " -" + kv.first;
+                }
+            }
+        }
+        if (!problem.empty()) {
+            if (histories & 1) ++other;
+            if (++bad <= 4 || (histories & 1)) std::printf("    history %d: %s\n      after:%s\n", histories, problem.c_str(), trace.size() > 420 ? trace.substr(trace.size() - 420).c_str() : trace.c_str());
+        }
+        v.reset();
+    }
+    std::printf("    %d histories, %d operations, %d crashes inside a commit, %d histories went wrong, %d of them without a file in place of a deleted folder\n",
+                histories, ops_done, crashes, bad, other);
+    CHECK_EQ(bad, 0);
+}
+
+// Links left in place of work folders, or inside folders that are deleted: only the link goes.
+NXTEST(save_links_are_never_followed_by_deletions) {
+    TempDir t("rev_links");
+    const auto root = t.p / "save", outside = t.p / "outside";
+    stdfs::create_directories(outside);
+    std::ofstream(outside / "keep") << "keep";
+    stdfs::create_directories(t.p / "save.work.4000000001");
+    REQUIRE(make_junction(t.p / "save.work.4000000000", outside));
+    REQUIRE(make_junction(t.p / "save.work.4000000001" / "in", outside));
+    REQUIRE(make_junction(own_work(root), outside));
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.ok());
+        REQUIRE(v.create_dir("/d") == 0);
+        REQUIRE(put(v, "/d/x", "x"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(make_junction(root / "d" / "link", outside));
+        CHECK_EQ(v.delete_dir_recursive("/d"), 0u);
+        CHECK_EQ(v.commit(), 0u);
+    }
+    // a decided marker whose work folder is a link
+    REQUIRE(make_junction(t.p / "save.work.4000000002", outside));
+    std::ofstream(t.p / "save.commit") << "V 2\nP 4000000002\nF keep\n";
+    Volume again(root.string(), true, false, 0);
+    CHECK(again.ok());
+    CHECK(!stdfs::exists(root / "d"));
+    CHECK_EQ(host_text(root / "keep"), std::string("<missing>"));
+    CHECK_EQ(host_text(outside / "keep"), std::string("keep"));
+}
+
