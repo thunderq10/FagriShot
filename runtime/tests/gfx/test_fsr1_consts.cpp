@@ -25,12 +25,25 @@ uint32_t as_uint(float f) {
     return u;
 }
 
+// The engine learns its sizes while it runs. With sizes known at build time, link-time optimization works the whole call out in
+// advance and rounds a * b - c once, where the engine's machine code (x64 without FMA) and the header's CPU code round twice.
+float at_run_time(float f) {
+    volatile float v = f;
+    return v;
+}
+
+void easu(uint32_t c0[4], uint32_t c1[4], uint32_t c2[4], uint32_t c3[4], float in_view_w, float in_view_h, float in_tex_w, float in_tex_h,
+          float out_w, float out_h) {
+    nxrt::extras::fsr1_easu_consts(c0, c1, c2, c3, at_run_time(in_view_w), at_run_time(in_view_h), at_run_time(in_tex_w),
+                                   at_run_time(in_tex_h), at_run_time(out_w), at_run_time(out_h));
+}
+
 }  // namespace
 
 // 1280x720 -> 1920x1080, source texture the same size as the viewport.
 NXTEST(easu_720p_to_1080p) {
     uint32_t c0[4], c1[4], c2[4], c3[4];
-    nxrt::extras::fsr1_easu_consts(c0, c1, c2, c3, 1280.0f, 720.0f, 1280.0f, 720.0f, 1920.0f, 1080.0f);
+    easu(c0, c1, c2, c3, 1280.0f, 720.0f, 1280.0f, 720.0f, 1920.0f, 1080.0f);
 
     // con0: viewport/output scale and the half-pixel offset of the first tap, as in the header (left to right).
     CHECK(std::fabs(as_float(c0[0]) - 0.66666666f) < 1e-7f);
@@ -60,7 +73,7 @@ NXTEST(easu_720p_to_1080p) {
 // The viewport is smaller than the texture (960x540 inside a 1024x576 texture): each input must land in its own slot.
 NXTEST(easu_viewport_inside_larger_texture) {
     uint32_t c0[4], c1[4], c2[4], c3[4];
-    nxrt::extras::fsr1_easu_consts(c0, c1, c2, c3, 960.0f, 540.0f, 1024.0f, 576.0f, 1920.0f, 1080.0f);
+    easu(c0, c1, c2, c3, 960.0f, 540.0f, 1024.0f, 576.0f, 1920.0f, 1080.0f);
     CHECK_EQ(as_float(c0[0]), 0.5f);
     CHECK_EQ(as_float(c0[1]), 0.5f);
     CHECK_EQ(c0[2], as_uint(0.5f * 960.0f * (1.0f / 1920.0f) - 0.5f));
