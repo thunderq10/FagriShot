@@ -1,4 +1,5 @@
 """Look for a newer player on GitHub. This runs only when the player asks for it and sends nothing about them."""
+from http.client import HTTPException
 import json
 import re
 import ssl
@@ -23,7 +24,7 @@ def check(version, address=LATEST):
             release = json.loads(answer.read(2_000_000))
         newest = number(release["tag_name"])
         published = str(release.get("published_at") or "")[:10]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
         raise ValueError("Could not reach GitHub. Check your connection and try again.") from exc
     if newest is None:
         raise ValueError("The newest release on GitHub has no version number. Open the download page to see it.")

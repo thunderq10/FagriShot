@@ -9,7 +9,7 @@ import unittest
 import test_localization as fixtures
 from fagrishot import localization_layout as layout, mods
 from fagrishot.arabic_mods import combinable, merge_messages
-from fagrishot.localization import LocalizationError, MessageTable
+from fagrishot.localization import LocalizationError, MessageTable, unpack
 
 
 def table(**messages):
@@ -137,12 +137,26 @@ class PlayTests(unittest.TestCase):
 
     def test_a_file_that_cannot_be_combined_leaves_the_arabic_one(self):
         (self.dirs["mods"] / "A/romfs/Msg/USen").mkdir(parents=True)
-        for damaged in (b"not packed", self.pack(b"not a table"), self.pack(MergeTests.game[:-40])):
+        # The last one says that it holds 2 ** 60 bytes.
+        for damaged in (b"not packed", self.pack(b"not a table"), self.pack(MergeTests.game[:-40]), b"\x28\xb5\x2f\xfd\xe0" + struct.pack("<Q", 1 << 60) + bytes(9)):
             (self.dirs["mods"] / "A/romfs/Msg/USen/Job.msbt.zst").write_bytes(damaged)
             names, used, told = self.play()
             self.assertEqual(names, ["001-A", "002-Arabic"])
             self.assertEqual(texts(MergeTests.arabic), texts(self.unpack(self.text / "Arabic/romfs/Msg/USen/Job.msbt.zst")))
             self.assertIn("Could not combine msg/usen/job.msbt.zst", told)
+
+    def test_a_damaged_layout_does_not_stop_play(self):
+        for damaged in (LayoutTests.raw[:-60], LayoutTests.raw[:60], b"SARC"):
+            self.put(self.dirs["mods"] / "A/romfs", "Layout/Common.arc.zst", damaged)
+            names, _, told = self.play()
+            self.assertEqual(names, ["001-A", "002-Arabic"])
+            self.assertIn("Could not combine layout/common.arc.zst", told)
+
+    def test_the_size_limit_counts_what_a_frame_says_about_itself(self):
+        packed = self.pack(bytes(5000))
+        self.assertEqual(unpack(packed, 5000), bytes(5000))
+        with self.assertRaisesRegex(LocalizationError, "size limit"):
+            unpack(packed, 4999)
 
     def test_nothing_is_left_from_the_last_start(self):
         self.put(self.dirs["mods"] / "A/romfs", "Msg/USen/Job.msbt.zst", table(sword="Blade"))

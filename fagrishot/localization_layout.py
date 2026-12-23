@@ -8,7 +8,7 @@ other end of a wide field they would stand apart from what they belong to.
 import struct
 from pathlib import Path
 
-from .localization import LocalizationError, _ordinary, _separate
+from .localization import LocalizationError, _ordinary, _separate, unpack
 
 # {archive: {layout: {text pane: how far the field itself moves sideways}}}
 PARAGRAPHS = {
@@ -41,8 +41,10 @@ def layouts(raw):
     for i in range(count):
         _, attribute, start, end = struct.unpack_from("<IIII", raw, table + 12 + 16 * i)
         place = names + (attribute & 0xFFFFFF) * 4
-        name = bytes(raw[place:raw.index(b"\0", place)]).decode("utf-8")
-        if name.endswith(".bflyt") and data + end <= len(raw) and end - start >= 20:
+        name = bytes(raw[place:raw.index(b"\0", place, place + 512)]).decode("utf-8")
+        if not start <= end <= len(raw) - data:
+            raise LocalizationError("The layout archive is cut off.")
+        if name.endswith(".bflyt") and end - start >= 20:
             found[name.rsplit("/", 1)[-1][:-6]] = data + start
     return found
 
@@ -83,8 +85,7 @@ def align_archive(packed, path):
     """The same for a compressed archive, given its path in the RomFS."""
     import zstandard
 
-    raw = zstandard.ZstdDecompressor().decompress(packed, max_output_size=MAX_ARCHIVE)
-    result, changed = align(raw, PARAGRAPHS[path])
+    result, changed = align(unpack(packed, MAX_ARCHIVE), PARAGRAPHS[path])
     return zstandard.ZstdCompressor(level=3).compress(result), changed
 
 

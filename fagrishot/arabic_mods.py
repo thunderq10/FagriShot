@@ -11,8 +11,9 @@ Pictures and fonts of the Arabic text replace those of a mod.
 from pathlib import Path
 import re
 import shutil
+import struct
 
-from .localization import MAX_RESOURCE, MessageTable
+from .localization import MAX_RESOURCE, MessageTable, unpack
 from .localization_layout import PARAGRAPHS, align_archive
 
 _MESSAGES = re.compile(r"msg/usen/[a-z0-9_-]+\.msbt\.zst")
@@ -33,11 +34,6 @@ def merge_messages(game, arabic, modded):
     return changed.rebuilt(entries)
 
 
-def _read(path):
-    import zstandard
-    return zstandard.ZstdDecompressor().decompress(Path(path).read_bytes(), max_output_size=MAX_RESOURCE)
-
-
 def combine(romfs, arabic, files, target):
     """Write the combined files below target. files: {path as the game compares it: file of the mod that is used}.
 
@@ -47,6 +43,9 @@ def combine(romfs, arabic, files, target):
 
     if target.exists():
         shutil.rmtree(target)
+    def table(folder, name):
+        return unpack((Path(folder) / name).read_bytes(), MAX_RESOURCE)
+
     failed = []
     for path, source in sorted(files.items()):
         try:
@@ -55,8 +54,9 @@ def combine(romfs, arabic, files, target):
             else:
                 name = Path("Msg/USen") / source.name
                 packed = zstandard.ZstdCompressor(level=3).compress(
-                    merge_messages(_read(Path(romfs) / name), _read(arabic / name), _read(source)))
-        except (OSError, ValueError, IndexError, UnicodeDecodeError, zstandard.ZstdError):
+                    merge_messages(table(romfs, name), table(arabic, name), table(source.parent, source.name)))
+        except (OSError, ValueError, IndexError, MemoryError, struct.error, zstandard.ZstdError):
+            # A damaged file of a mod must not stop Play.
             failed.append(path)
             continue
         out = target / (_LAYOUTS.get(path) or Path("Msg/USen") / source.name)

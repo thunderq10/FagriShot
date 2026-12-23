@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from fagrishot import __main__ as cli, mods, updates
+from fagrishot import __main__ as cli, mod_files, mods, updates
 from fagrishot.storage import build_lock, write_json
 
 
@@ -24,6 +24,12 @@ class ModTests(unittest.TestCase):
         for path in self.dirs.values():
             path.mkdir(parents=True)
         self.private = self.dirs["build"]
+        # No test may reach the Recycle Bin of the person who runs it.
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        recycle = patch.object(mods, "recycle", side_effect=self.recycle)
+        self.recycled = recycle.start()
+        self.addCleanup(recycle.stop)
         self.romfs = self.write(self.root / "game/romfs", {"UI/title.bin": b"game", "Msg/USen/System.msbt.zst": b"text",
                                                           "Sound/theme.bin": b"music"})
 
@@ -33,6 +39,16 @@ class ModTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         return folder
+
+    def recycle(self, path):
+        if mod_files.is_link(path):
+            os.unlink(path)
+        else:
+            path.rename(self.bin / path.name)
+
+    def add(self, source, *picks):
+        offer = self.ask(action="inspect", source=str(source))["offer"]
+        return self.ask(action="install", session=offer["session"], picks=list(picks) or [offer["offers"][0]["id"]])
 
     def mod(self, name, files=("UI/title.bin",), /, **about):
         folder = self.write(self.dirs["mods"] / name, {"romfs/" + f: name.encode() for f in files})
@@ -185,9 +201,10 @@ class ModTests(unittest.TestCase):
 
     def test_adds_a_folder_without_moving_it_and_a_mod_packed_without_romfs(self):
         source = self.write(self.root / "Night theme", {"Sound/theme.bin": b"night"})
-        offer = self.ask(action="inspect", source=str(source))["offer"]
-        self.assertTrue(offer["offers"][0]["loose"])
-        self.ask(action="install", session=offer["session"], picks=[offer["offers"][0]["id"]])
+        self.write(source, {"mod.json": b'{"version": "3"}', "thumb.png": b"\x89PNG"})
+        for _ in range(2):          # The second time it replaces the first copy.
+            answer = self.add(source)
+            self.assertEqual([(m["id"], m["version"], m["files"], bool(m["picture"])) for m in answer["mods"]], [("Night theme", "3", 1, True)])
         self.assertEqual((self.dirs["mods"] / "Night theme/romfs/Sound/theme.bin").read_bytes(), b"night")
         self.assertTrue((source / "Sound/theme.bin").is_file())
         with self.assertRaisesRegex(ValueError, "already in the mods folder"):
@@ -203,6 +220,8 @@ class ModTests(unittest.TestCase):
         answer = self.ask(action="install", session=offer["session"], picks=["."])
         self.assertEqual([(m["id"], m["on"], m["version"]) for m in answer["mods"]], [("01-title", False, "2"), ("Z", True, "")])
         self.assertEqual((self.dirs["mods"] / "01-title/romfs/UI/title.bin").read_bytes(), b"v2")
+        # The old copy, with anything the player kept in it, can be brought back.
+        self.assertEqual([(p / "romfs/UI/title.bin").read_bytes() for p in self.bin.iterdir()], [b"01-title"])
 
     def test_a_pack_offers_each_mod_and_does_not_overwrite_other_folders(self):
         self.write(self.dirs["mods"] / "Red", {"notes.txt": b"mine"})
@@ -231,7 +250,7 @@ class ModTests(unittest.TestCase):
     def test_a_folder_with_a_link_is_not_followed(self):
         source = self.write(self.root / "Linked", {"romfs/UI/title.bin": b"x"})
         mods.link(self.romfs, source / "romfs/Everything")
-        with patch.object(mods.shutil, "copytree") as copy, self.assertRaisesRegex(ValueError, "link to another place"):
+        with patch.object(mod_files.shutil, "copytree") as copy, self.assertRaisesRegex(ValueError, "link to another place"):
             self.ask(action="inspect", source=str(source))
         copy.assert_not_called()
 
@@ -239,7 +258,8 @@ class ModTests(unittest.TestCase):
         link = zipfile.ZipInfo("romfs/link")
         link.external_attr = (stat.S_IFLNK | 0o777) << 16
         cases = {"escape": {"../../romfs/x": b"x"}, "drive": {"C:/romfs/x": b"x"}, "root": {"/romfs/x": b"x"},
-                 "stream": {"romfs/x:y": b"x"}, "device": {"romfs/NUL.txt": b"x"}, "dots": {"romfs/x./y": b"x"},
+                 "stream": {"romfs/x:y": b"x"}, "device": {"romfs/NUL.txt": b"x"}, "devices": {"romfs/COM¹ .txt": b"x"},
+                 "console": {"romfs/conout$": b"x"}, "dots": {"romfs/x./y": b"x"},
                  "link": {link: b"../../x"}, "case": {"romfs/a": b"1", "romfs/A": b"2"}}
         for name, files in cases.items():
             with self.subTest(name), self.assertRaisesRegex(ValueError, "Nothing was added"):
@@ -249,8 +269,9 @@ class ModTests(unittest.TestCase):
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
                 self.ask(action="inspect", source=str(self.archive(name + ".zip", files)))
         (self.root / "bad.zip").write_bytes(b"not an archive")
+        (self.root / "list.7z").write_bytes(b"#mtree\n./M/romfs/x type=file contents=C:/private.txt\n")
         (self.root / "mod.exe").write_bytes(b"MZ")
-        for name, message in (("bad.zip", "damaged"), ("mod.exe", "Choose a .zip"), ("missing.zip", "Could not open")):
+        for name, message in (("bad.zip", "damaged"), ("list.7z", "damaged"), ("mod.exe", "Choose a .zip"), ("missing.zip", "Could not open")):
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):
                 self.ask(action="inspect", source=str(self.root / name))
         self.assertEqual((list(mods.staging(self.dirs).iterdir()), list(self.dirs["mods"].iterdir())), ([], []))
@@ -258,7 +279,7 @@ class ModTests(unittest.TestCase):
     def test_limits_count_what_comes_out_of_the_archive(self):
         source = self.archive("large.zip", {f"romfs/{i}": b"x" * 100 for i in range(5)})
         for limit, value in (("MAX_BYTES", 300), ("MAX_FILES", 3)):
-            with self.subTest(limit), patch.object(mods, limit, value), self.assertRaisesRegex(ValueError, "Nothing was added"):
+            with self.subTest(limit), patch.object(mod_files, limit, value), self.assertRaisesRegex(ValueError, "Nothing was added"):
                 self.ask(action="inspect", source=str(source))
         with patch.object(mods, "MAX_PATH", len(str(self.dirs["mods"])) + 10):
             offer = self.ask(action="inspect", source=str(source))["offer"]
@@ -275,9 +296,105 @@ class ModTests(unittest.TestCase):
             self.skipTest("This Windows cannot write .7z files")
         offer = self.ask(action="inspect", source=str(source))["offer"]
         self.assertEqual(self.ask(action="install", session=offer["session"], picks=["Music"])["added"], ["Music"])
+        source.rename(self.root / "misnamed.zip")       # A file is opened as what it is.
+        self.assertEqual(self.add(self.root / "misnamed.zip")["added"], ["Music"])
         (self.root / "bad.rar").write_bytes(b"Rar!\x1a\x07\x01\x00broken")
         with self.assertRaisesRegex(ValueError, "Unpack it yourself"):
             self.ask(action="inspect", source=str(self.root / "bad.rar"))
+
+    def test_a_number_in_a_name_is_kept_unless_it_only_sorts(self):
+        for name in ("30 FPS UI", "60_FPS_UI", "120 FPS"):
+            self.add(self.archive(name + ".zip", {"romfs/UI/title.bin": name.encode()}))
+        self.assertEqual([m["name"] for m in self.ask()["mods"]], ["30 FPS UI", "60 FPS UI", "120 FPS"])
+        self.assertEqual([mods.plain_name(n) for n in ("01-Title", "_007 Title", "10-Title", "-Title", "_", "01-")], ["Title", "Title", "10-Title", "Title", "_", "01-"])
+
+    def test_a_folder_behind_a_link_is_never_replaced_or_removed(self):
+        work = self.write(self.root / "work", {"MyMod/romfs/UI/title.bin": b"mine", "MyMod/notes.txt": b"mine"})
+        mods.link(work, self.dirs["mods"] / "Dev")
+        answer = self.add(self.archive("MyMod.zip", {"romfs/UI/title.bin": b"new"}))
+        self.assertEqual(sorted(self.ids(answer)), ["Dev/MyMod", "MyMod"])
+        with self.assertRaisesRegex(ValueError, "outside the mods folder"):
+            self.ask(action="remove", id="Dev/MyMod")
+        self.assertEqual(((work / "MyMod/romfs/UI/title.bin").read_bytes(), (work / "MyMod/notes.txt").read_bytes()), (b"mine", b"mine"))
+        self.recycled.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows refuses to move files in use")
+    def test_an_install_that_fails_halfway_changes_nothing(self):
+        self.mod("Alpha", name="Alpha")
+        self.ask(action="switch", id="Alpha", on=False)
+        before = (self.dirs["settings"] / "mods.json").read_bytes()
+        source = self.archive("pack.zip", {"Alpha/romfs/UI/title.bin": b"new", "Beta/romfs/UI/title.bin": b"beta"})
+        offer = self.ask(action="inspect", source=str(source))["offer"]
+        packed = mods.staging(self.dirs) / offer["session"] / "content/Beta/romfs/UI/title.bin"
+        for _ in range(2):
+            with packed.open("rb"), self.assertRaisesRegex(ValueError, "files of Beta.*Nothing was added"):
+                self.ask(action="install", session=offer["session"], picks=["Alpha", "Beta"])
+            self.assertEqual([p.name for p in self.dirs["mods"].iterdir()], ["Alpha"])
+            self.assertEqual((self.dirs["mods"] / "Alpha/romfs/UI/title.bin").read_bytes(), b"Alpha")
+            self.assertEqual((self.dirs["settings"] / "mods.json").read_bytes(), before)
+        answer = self.ask(action="install", session=offer["session"], picks=["Alpha", "Beta"])
+        self.assertEqual([(m["id"], m["on"]) for m in answer["mods"]], [("Alpha", False), ("Beta", True)])
+        self.assertEqual((self.dirs["mods"] / "Beta/romfs/UI/title.bin").read_bytes(), b"beta")
+
+    def test_a_stop_in_the_middle_of_replacing_loses_nothing(self):
+        for name in (".replaced-1a2b3c4d-Title", "nested/.replaced-1a2b3c4d-Deep", ".replaced-1a2b3c4d-Done", "Done"):
+            self.mod(name)
+        self.assertEqual(self.ids(), ["Done", "nested/Deep", "Title"])
+        self.assertEqual([p.name for p in self.bin.iterdir()], [".replaced-1a2b3c4d-Done"])
+        self.assertEqual((self.dirs["mods"] / "Title/romfs/UI/title.bin").read_bytes(), b".replaced-1a2b3c4d-Title")
+
+    @unittest.skipUnless(sys.platform == "win32", "names Windows treats in a special way")
+    def test_names_ordinary_paths_cannot_reach_are_counted_refused_and_deleted(self):
+        for number, name in enumerate(("NUL", "big.", "aux.txt", "space ")):
+            with self.subTest(name):
+                folder = self.root / f"unpacked {number}"
+                deep = mod_files.long_form(folder) / "M/romfs"
+                deep.mkdir(parents=True)
+                (deep / name).write_bytes(bytes(5000))
+                self.assertEqual(mod_files.usage(folder), (3, 5000))
+                with self.assertRaisesRegex(ValueError, "not safe on Windows"):
+                    mod_files.check_tree(folder)
+                mod_files.delete(folder)
+                self.assertFalse(folder.exists())
+
+    def test_folders_count_towards_the_limit(self):
+        for number in range(30):
+            (self.root / f"many/romfs/{number}").mkdir(parents=True)
+        self.write(self.root / "many", {"romfs/UI/title.bin": b"x"})
+        with patch.object(mod_files, "MAX_FILES", 20), self.assertRaisesRegex(ValueError, "more than"):
+            self.ask(action="inspect", source=str(self.root / "many"))
+
+    def test_odd_details_of_one_mod_do_not_stop_the_list_or_play(self):
+        self.write(self.mod("A"), {"mod.json": b'{"name": "Half \\ud83c", "author": "\\udc00"}'})
+        self.write(self.mod("B"), {"mod.json": b"[" * 60000})
+        answer = json.dumps(self.ask(), ensure_ascii=False).encode("utf-8")
+        self.assertEqual([m["name"] for m in json.loads(answer)["mods"]], ["Half ?", "B"])
+        self.assertEqual(self.layers()[1], ["Half ?", "B"])
+
+    def test_the_data_folder_of_the_player_cannot_be_added(self):
+        for folder in (self.root / "player", self.root / "player/caches"):
+            with self.subTest(folder.name), self.assertRaisesRegex(ValueError, "keeps its own data"):
+                self.ask(action="inspect", source=str(folder))
+
+    def test_old_leftovers_are_cleared_away_with_the_list(self):
+        old, fresh = (mods.staging(self.dirs) / name for name in ("0" * 16, "1" * 16))
+        for folder in (old, fresh):
+            self.write(folder, {"content/read-only": b"x"})
+            (folder / "content/read-only").chmod(0o444)
+        os.utime(old, (1, 1))
+        self.ask()
+        self.assertEqual([p.name for p in mods.staging(self.dirs).iterdir()], [fresh.name])
+        mod_files.delete(fresh)
+
+    def test_a_large_mod_is_recognised_by_files_from_all_of_it(self):
+        files = [f"new/{number}" for number in range(20000)] + ["ui/title.bin"] * 1 + [f"z/{number}" for number in range(20000)]
+        with patch.object(mods, "SAMPLE", 40001):
+            self.assertEqual(mods.belongs(files, self.romfs), 1)
+        checked = []
+        with patch.object(Path, "is_file", lambda path: bool(checked.append(path))):
+            mods.belongs(files, self.romfs)
+        self.assertLessEqual(len(checked), mods.SAMPLE)
+        self.assertEqual(checked[-1].parts[-2], "z")
 
     # ---- changing while the game runs, removing
 
@@ -294,9 +411,8 @@ class ModTests(unittest.TestCase):
     def test_remove_uses_the_recycle_bin_and_forgets_the_choice(self):
         folder = self.mod("A")
         self.ask(action="switch", id="A", on=False)
-        with patch.object(mods, "recycle", side_effect=lambda path: path.rename(self.root / "bin")) as recycle:
-            self.assertEqual(self.ask(action="remove", id="A")["mods"], [])
-        recycle.assert_called_once_with(folder)
+        self.assertEqual(self.ask(action="remove", id="A")["mods"], [])
+        self.recycled.assert_called_once_with(folder)
         self.assertEqual(json.loads((self.dirs["settings"] / "mods.json").read_bytes())["on"], {})
 
     def test_removing_a_linked_folder_leaves_its_target(self):

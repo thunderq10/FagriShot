@@ -50,7 +50,7 @@ elif action == "mods":
             print(f"[download] {done * 512} 2048", file=sys.stderr, flush=True)
             time.sleep(45 if request["file"] == 8 and done == 2 else .2)
         offer = {"id": ".", "name": "Shared mod", "version": "", "author": "", "description": "", "files": 1, "size": 2048, "code": False,
-                 "in_game": 1, "loose": False, "installed": False}
+                 "in_game": 1, "installed": False}
         listed["offer"] = {"session": "0" * 16, "source": "a.zip", "offers": [offer]}
     print(json.dumps(listed))
 elif action == "arabic-status":

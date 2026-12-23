@@ -6,7 +6,7 @@ FagriShot can lay the files of mods over the game. Your extracted RomFS stays as
 
 - **Add mod** takes a `.zip`, `.7z` or `.rar` file, **Add folder** an unpacked folder. You can also drop either on the window. The launcher unpacks it to a private place, checks it and shows what is inside. Nothing is added until you confirm.
 - **Play with mods** switches all mods at once. If the game misbehaves, turn it off and try again. Every start also keeps a [backup of your saves](storage.md).
-- The list is the load order. When two mods change the same file, the game uses the one further down. **Details** shows which files come from another mod instead.
+- The list is the load order. When two mods change the same file, the game uses the one further down. **Details** shows how many files come from another mod instead.
 - With **Arabic text preview** on, the Arabic text comes after all mods. Where a mod changes the same text table or menu layout, both are combined: a text that the mod adds or changes keeps the mod's words, all others are Arabic. Arabic fonts and lettering replace those of a mod.
 - **Remove** moves the mod's folder to the Recycle Bin. You cannot add or remove mods while the game runs. Switching and sorting apply at the next start.
 
@@ -41,6 +41,6 @@ My Mod/
 { "name": "My Mod", "version": "1.0", "author": "You", "description": "What it changes." }
 ```
 
-An archive can hold one mod or several folders like this. The player then chooses which ones to add. A newer version with the same name replaces the installed one and keeps its place in the list.
+An archive can hold one mod or several folders like this. The player then chooses which ones to add. A newer version with the same name replaces the installed one and keeps its place in the list. The old copy goes to the Recycle Bin.
 
 The folder is `%LOCALAPPDATA%\FagriShot\mods`. Mods can also be placed there by hand, up to four levels deep. A new folder is on, unless its name starts with `-` or `_`. The launcher keeps the order and the switches in `settings\mods.json` and never renames your folders.

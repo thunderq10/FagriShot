@@ -2,12 +2,12 @@
 import {invoke} from '@tauri-apps/api/core';
 import {listen} from '@tauri-apps/api/event';
 import {amount, backend, language, onLanguage, t} from './language.js';
-import {button, element, installedPages, isolated, modsBusy, receive, size} from './mods-page.js';
+import {button, element, installedPages, isolated, modsBusy, onModsState, receive, refreshMods, size} from './mods-page.js';
 
 const id = key => document.getElementById(key);
 const kinds = {files: ['good', 'find.files'], mixed: ['', 'find.mixed', 'find.mixedText'], code: ['warn', 'find.code', 'find.codeText'], unknown: ['', 'find.unknown', 'find.unknownText']};
 const details = new Map();
-let mods = [], more = false, page = 0, opened, loading = false, error, asked = 0, progress, message = null;
+let mods = [], more = false, page = 0, opened, loading = false, error, asked = 0, progress, message = null, wanted = {}, usable = null;
 
 function day(seconds) {
   return seconds ? new Date(seconds * 1000).toLocaleDateString(language === 'ar' ? 'ar-u-nu-latn' : 'en', {year: 'numeric', month: 'short', day: 'numeric'}) : '';
@@ -20,12 +20,18 @@ function facts(values) {
 
 async function load(next) {
   const ticket = ++asked;
-  if (!next) { mods = []; page = 0; opened = undefined; more = false; }
+  if (!next) {
+    mods = []; page = 0; opened = undefined; more = false;
+    details.clear();
+    // "Show more" continues this search, whatever is typed meanwhile.
+    wanted = {sort: id('find-sort').value, text: id('find-text').value};
+  }
+  message = null;
   loading = true;
   error = undefined;
   render();
   try {
-    const answer = await invoke('mods', {request: {action: 'find', page: page + 1, sort: id('find-sort').value, text: id('find-text').value}});
+    const answer = await invoke('mods', {request: {action: 'find', page: page + 1, ...wanted}});
     if (ticket !== asked) return;
     const known = new Set(mods.map(m => m.id));
     mods = [...mods, ...answer.mods.filter(m => !known.has(m.id))];
@@ -34,10 +40,12 @@ async function load(next) {
   } catch (problem) { if (ticket === asked) error = problem; }
   finally { if (ticket === asked) { loading = false; render(); } }
 }
-async function open(mod) {
+function open(mod) {
   opened = opened === mod.id ? undefined : mod.id;
   render();
-  if (opened !== mod.id || details.get(mod.id)?.files) return;
+  if (opened === mod.id && !details.get(mod.id)?.files) look(mod);
+}
+async function look(mod) {
   details.set(mod.id, {});
   render();
   try { details.set(mod.id, await invoke('mods', {request: {action: 'about', id: mod.id}})); }
@@ -45,12 +53,17 @@ async function open(mod) {
   render();
 }
 async function download(mod, file) {
+  if (modsBusy()) return;
   progress = {file: file.id, percent: 0};
   message = null;
   render();
   const problem = await receive({action: 'download', id: mod.id, file: file.id}, () => t('find.adding', {name: isolated(mod.name)}));
   progress = undefined;
-  if (problem) message = () => backend(problem);
+  if (problem) {
+    message = () => backend(problem);
+    look(mod);                      // What is offered may have changed.
+    refreshMods();                  // This also removes what a cancelled download left behind.
+  }
   render();
 }
 
@@ -130,6 +143,11 @@ export function bindFind() {
   id('find-more').onclick = () => load(true);
   id('find-retry').onclick = () => load(page > 0);
   onLanguage(render);
+  onModsState(() => {
+    if (usable === modsBusy()) return;
+    usable = modsBusy();
+    if (!id('mods-find').hidden) render();
+  });
   listen('mods-download', event => {
     const [done, whole] = String(event.payload).split(' ').map(Number);
     if (!progress) return;

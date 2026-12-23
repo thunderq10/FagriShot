@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+from http.client import BadStatusLine, IncompleteRead
 import io
 import json
 from pathlib import Path
@@ -9,7 +10,8 @@ from unittest.mock import patch
 import urllib.error
 import zipfile
 
-from fagrishot import browse, mods
+from fagrishot import browse, mod_files, mods
+from fagrishot.storage import build_lock
 
 
 def record(number, name="Mod", **more):
@@ -25,6 +27,10 @@ class BrowseTests(unittest.TestCase):
         self.dirs = {k: self.root / k for k in ("settings", "mods", "caches", "build")}
         for path in self.dirs.values():
             path.mkdir()
+        # No test may reach the Recycle Bin of the person who runs it.
+        recycle = patch.object(mods, "recycle", side_effect=mod_files.delete)
+        recycle.start()
+        self.addCleanup(recycle.stop)
         packed = io.BytesIO()
         with zipfile.ZipFile(packed, "w") as out:
             out.writestr("Title/romfs/UI/title.bin", b"new")
@@ -52,13 +58,13 @@ class BrowseTests(unittest.TestCase):
         return answer
 
     def test_lists_mods_and_leaves_out_replaced_and_flagged_ones(self):
-        answer = {"_aMetadata": {"_bIsComplete": False}, "_aRecords": [record(1, " A\n mod "), record(2, _bIsObsolete=True),
+        answer = {"_aMetadata": {"_bIsComplete": False}, "_aRecords": [record(1, " A\n mod \ud83c"), record(2, _bIsObsolete=True),
                   record(3, _bHasContentRatings=True), record(4, _aPreviewMedia={"_aImages": [{"_sBaseUrl": "https://elsewhere.example", "_sFile": "x.jpg"}]}),
-                  {"_idRow": "5"}, None]}
+                  {"_idRow": "5"}, None, record(6, _aSubmitter=["odd"]), record(7, _aPreviewMedia={"_aImages": "odd"})]}
         with self.site({"Mod/Index": answer, "Search/Results": {"_aRecords": []}}):
             found = self.ask(action="find", page=2, sort="updated")
             self.assertEqual([(m["id"], m["name"], m["picture"]) for m in found["mods"]],
-                             [(1, "A mod", "https://images.gamebanana.com/img/ss/mods/220-90_a.jpg"), (4, "Mod", "")])
+                             [(1, "A mod ?", "https://images.gamebanana.com/img/ss/mods/220-90_a.jpg"), (4, "Mod", "")])
             self.assertEqual((found["page"], found["more"]), (2, True))
             self.assertEqual(self.ask(action="find", text="a&b=c #")["mods"], [])
         self.assertIn("_nPage=2", self.asked[0])
@@ -69,7 +75,8 @@ class BrowseTests(unittest.TestCase):
     def test_says_before_the_download_whether_a_file_can_be_used(self):
         cases = {"A/romfs/UI/a.bin\nreadme.txt": "files", "romfs/a\nexefs/main.ips": "mixed", "M/romfs/x/a.bin\nM/mod.dll": "mixed",
                  "exefs/subsdk9": "code", "patch.pchtxt": "code", "readme.txt": "unknown", "": "unknown", "My mod/UI/a.bin": "files",
-                 "my romfs notes.txt": "unknown"}
+                 "my romfs notes.txt": "unknown", "M/romfs/a\nM/exefs.nsp": "mixed",
+                 "contents/0100000000010000/romfs/a": "unknown", "contents/04007EF01F8AE000/romfs/a": "files"}
         for listing, expected in cases.items():
             with self.subTest(listing):
                 self.assertEqual(browse.kind(listing, "mod.7z", {"ui", "msg"}), expected)
@@ -103,14 +110,30 @@ class BrowseTests(unittest.TestCase):
             with self.subTest(message), self.site({"ProfilePage": record(1, _aFiles=[{**self.file, **change}]), "/dl/7": self.data}):
                 with self.assertRaisesRegex(ValueError, message.strip()):
                     self.ask(action="download", id=1, file=7)
-        with self.site({"ProfilePage": record(1, _aFiles=[self.file]), "/dl/7": urllib.error.URLError("cut")}):
-            with self.assertRaisesRegex(ValueError, "download stopped"):
+        for cut in (urllib.error.URLError("cut"), IncompleteRead(b"half")):
+            with self.site({"ProfilePage": record(1, _aFiles=[self.file]), "/dl/7": cut}), self.assertRaisesRegex(ValueError, "download stopped"):
                 self.ask(action="download", id=1, file=7)
         left = self.dirs["caches"] / "mod-downloads"
         self.assertEqual(list(left.iterdir()) if left.exists() else [], [])
 
+    def test_a_stopped_download_is_cleared_away_when_none_runs(self):
+        left = self.write_leftover()
+        with build_lock(self.dirs["settings"] / "mod-download.lock"):
+            self.ask()
+            self.assertTrue(left.exists())
+        self.ask()
+        self.assertFalse(left.exists())
+
+    def write_leftover(self):
+        left = self.dirs["caches"] / "mod-downloads/0123456789abcdef"
+        left.mkdir(parents=True)
+        (left / "half.zip").write_bytes(b"half")
+        (left / "half.zip").chmod(0o444)
+        return left
+
     def test_problems_of_the_site_are_explained(self):
-        for answer, message in ((urllib.error.URLError("offline"), "Could not reach GameBanana"), (b"<html>", "cannot read"), ([], "cannot read"),
+        for answer, message in ((urllib.error.URLError("offline"), "Could not reach GameBanana"), (IncompleteRead(b"{"), "Could not reach GameBanana"),
+                                (BadStatusLine("?"), "Could not reach GameBanana"), (b"<html>", "cannot read"), ([], "cannot read"),
                                 (b"x" * (browse.MAX_ANSWER + 1), "too large")):
             with self.subTest(message), self.site({"Mod/Index": answer}), self.assertRaisesRegex(ValueError, message):
                 self.ask(action="find")

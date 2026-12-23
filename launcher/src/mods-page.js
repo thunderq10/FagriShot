@@ -4,7 +4,8 @@ import {amount, backend, language, onLanguage, t} from './language.js';
 
 const id = key => document.getElementById(key);
 const opened = new Set();
-let data, offer, busy = false, blocked = true, show = () => {}, message = null;
+const watchers = [];
+let data, offer, busy = false, blocked = true, stale = false, show = () => {}, message = null;
 
 export function element(tag, className, text) {
   const e = document.createElement(tag);
@@ -89,6 +90,7 @@ function row(mod, index) {
   return item;
 }
 function render() {
+  for (const watcher of watchers) watcher();
   const mods = data?.mods ?? [], on = mods.filter(m => m.on && m.files).length;
   const arabic = id('arabic-text').checked;
   id('mods-enabled').checked = data?.enabled ?? true;
@@ -151,7 +153,11 @@ async function change(request, done, failed) {
     say(() => backend(error));
     failed?.(error);
     return false;
-  } finally { busy = false; render(); }
+  } finally {
+    busy = false;
+    render();
+    if (stale) { stale = false; refreshMods(); }
+  }
 }
 function move(index, by) {
   const order = data.mods.map(m => m.id);
@@ -210,7 +216,12 @@ async function discard() {
 export const modsBusy = () => busy || blocked;
 export const installedPages = () => new Set((data?.mods ?? []).map(m => m.page).filter(Boolean));
 export function blockMods(value) { if (blocked !== value) { blocked = value; render(); } }
-export const refreshMods = () => change({action: 'list'});
+// The Arabic text can be switched while a download runs. The list is then read again afterwards.
+export function refreshMods() {
+  if (busy) { stale = true; return Promise.resolve(false); }
+  return change({action: 'list'});
+}
+export const onModsState = watcher => watchers.push(watcher);
 export function bindMods(open) {
   show = open;
   id('mods-enabled').onchange = () => change({action: 'use', on: id('mods-enabled').checked});
