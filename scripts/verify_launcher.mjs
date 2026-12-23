@@ -166,7 +166,8 @@ await session(isolatedExe,direct?['--play-game']:[],path.join(run,'webview'),loc
   await wait("!document.querySelector('#graphics-output').disabled && document.querySelector('#graphics-scale').value==='fixed'",'graphics settings');
   assert.equal(await evaluate("document.querySelector('#graphics-upscaler option[value=dlss]').disabled"),true);
   assert.equal(await evaluate("document.querySelector('#graphics-ray_reflections').value"),'off');
-  for (const [key,value] of Object.entries({output:'2160p',scale:'1.0',fps:'60',reflections:'reduced',upscaler:'auto',ray_reflections:'on',window:'borderless'})) {
+  assert.equal(await evaluate("document.querySelector('#graphics-window').value"),'borderless');   // the engine's default
+  for (const [key,value] of Object.entries({output:'2160p',scale:'1.0',fps:'60',reflections:'reduced',upscaler:'auto',ray_reflections:'on',window:'windowed'})) {
     await evaluate(`var option=document.querySelector('#graphics-${key}'); option.value=${JSON.stringify(value)}; option.dispatchEvent(new Event('change'))`);
   }
   await click('#graphics-save');
@@ -179,8 +180,8 @@ await session(isolatedExe,direct?['--play-game']:[],path.join(run,'webview'),loc
   await wait("!document.querySelector('#graphics-output').disabled && document.querySelector('#graphics-fps').value==='60'",'stored graphics on reopen');
   assert.equal(await evaluate("document.querySelector('#graphics-scale').value"),'1.0');
   assert.equal(await evaluate("document.querySelector('#graphics-ray_reflections').value"),'on');
-  assert.equal(await evaluate("document.querySelector('#graphics-window').value"),'borderless');
-  assert.match(await fs.readFile(path.join(path.dirname(settingsFile),'controls.ini'),'utf8'),/\[display\]\s+window_mode = borderless/);
+  assert.equal(await evaluate("document.querySelector('#graphics-window').value"),'windowed');
+  assert.match(await fs.readFile(path.join(path.dirname(settingsFile),'controls.ini'),'utf8'),/\[display\]\s+window_mode = windowed/);
   assert.equal(await evaluate("document.querySelector('#play').disabled"),true);
   await evaluate("document.querySelector('#graphics-panel').scrollIntoView({block:'center'})");
   await fs.writeFile(path.join(run,'graphics.png'),Buffer.from((await cdp('Page.captureScreenshot')).data,'base64'));
