@@ -32,6 +32,8 @@ python -I scripts/build_launcher.py --bootstrap
 | Windows player ZIP | `python scripts/package_player.py` | `work/packages/FagriShot-Windows-x64.zip` and its verification record |
 | Local tools package | `python scripts/package_tools.py` | `work/packages/FagriShot-<version>-Windows-x64.zip` and its verification record |
 
+A Release build of the runtime uses link-time optimization and a recorded execution profile. [PGO.md](PGO.md) describes both.
+
 Configure the local game-build Python environment and LLVM before building private code. The full executable target uses Windows LLVM 23.1.5, the CMake/Ninja integration, the per-game configuration and the compatibility CPU variant. The project-local processor/flags oracle is separate. A clean game-graph check compiles the Windows host entry, HLE and resource objects without requiring private game libs. [Compiler and CPU evidence](cpu-verification.md)
 
 The runtime package uses the exported `fefw_rt.dll` ABI. The current source game-build workflow links the runtime statically. Both use the same game adapter and host source. The shader tool invokes the pinned Ryubing/Ampere translator and Vulkan SDK validator. [Runtime](runtime-verification.md) · [Shaders](shader-verification.md)

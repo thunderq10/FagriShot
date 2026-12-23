@@ -7,7 +7,7 @@
 //
 //            render_ratio          shadow_size          quality
 //   Low      0.5 (half per side)   1024                 handheld (the handheld config's lighter shadows and effects)
-//   Medium   0 (the game's own)    0 (the game's own)   console       = the defaults: the console's picture
+//   Medium   0.5 (half per side)   2048                 docked   (the docked console's picture)
 //   High     0.67                  4096                 docked
 //   Ultra    1.0 (native, DLAA)    8192                 docked
 //
@@ -21,6 +21,7 @@
 // The launcher has the same table (launcher/src/pages/settings.js PRESETS) and runtime/docs/CONFIG.md describes it: keep the three in step.
 #pragma once
 
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
@@ -40,7 +41,7 @@ struct GraphicsPreset {
 };
 inline constexpr GraphicsPreset kGraphicsPresets[] = {
     {"Low", {"0.5", "1024", "handheld", "reduced", "0", "reduced", "reduced"}},
-    {"Medium", {"0", "0", "console", "full", "1", "full", "full"}},
+    {"Medium", {"0.5", "2048", "docked", "full", "1", "full", "full"}},
     {"High", {"0.67", "4096", "docked", "full", "1", "full", "full"}},
     {"Ultra", {"1.0", "8192", "docked", "full", "1", "full", "full"}},
 };
@@ -55,9 +56,28 @@ inline bool on(const std::string& v) {
     const std::string l = lower(v);
     return !(l == "0" || l == "false" || l == "off" || l == "no");
 }
-// Compares by meaning: render_ratio and shadow_size as numbers, ambient_occlusion as a switch, the rest as text in any case.
-inline bool same(int key, const std::string& have, const char* want) {
-    if (key == 0 || key == 1) return std::atof(have.c_str()) == std::atof(want);
+// Compares by meaning: render_ratio (0 == 0.5, thirds snapped as in fefw_res.cpp), shadow_size (0 == 2048 when docked),
+// quality (console == docked when docked), ambient_occlusion as a switch, the rest as text.
+inline bool same(int key, const std::string& have, const char* want, bool handheld = false) {
+    if (key == 0) {
+        const auto snap = [](double v) {
+            if (v == 0.0) return 0.5;
+            if (std::fabs(v - 1.0 / 3.0) < 0.006) return 1.0 / 3.0;
+            if (std::fabs(v - 2.0 / 3.0) < 0.006) return 2.0 / 3.0;
+            return v;
+        };
+        return snap(std::atof(have.c_str())) == snap(std::atof(want));
+    }
+    if (key == 1) {
+        const double a = std::atof(have.c_str()), b = std::atof(want);
+        if (handheld) return a == b;
+        return (a == 0.0 ? 2048.0 : a) == (b == 0.0 ? 2048.0 : b);
+    }
+    if (key == 2) {
+        const std::string a = lower(have), b = lower(want);
+        if (handheld) return a == b;
+        return (a == "console" ? "docked" : a) == (b == "console" ? "docked" : b);
+    }
     if (key == 4) return on(have) == (want[0] == '1');
     return lower(have) == want;
 }
@@ -67,11 +87,12 @@ inline bool same(int key, const std::string& have, const char* want) {
 // force; picking a preset clears it.
 inline int graphics_preset_current() {
     if (!config_get_str("fefw", "render", "").empty()) return -1;
+    const bool handheld = preset_detail::lower(config_get_str("am", "operation_mode", "docked")) == "handheld";
     std::string have[kPresetKeyCount];
     for (int k = 0; k < kPresetKeyCount; ++k) have[k] = config_get_str("fefw", kPresetKeys[k], kPresetDefaults[k]);
     for (int i = 0; i < kGraphicsPresetCount; ++i) {
         bool all = true;
-        for (int k = 0; k < kPresetKeyCount && all; ++k) all = preset_detail::same(k, have[k], kGraphicsPresets[i].values[k]);
+        for (int k = 0; k < kPresetKeyCount && all; ++k) all = preset_detail::same(k, have[k], kGraphicsPresets[i].values[k], handheld);
         if (all) return i;
     }
     return -1;

@@ -19,7 +19,7 @@ nxrt is the game-independent OS and HLE runtime that the recompiled game runs on
 | `src/media` | The SDK's `movie::` library on Windows Media Foundation (S9, `movie_mf.cpp`, see docs/S9.md): the 41 imports of the game are answered on the host, so the movies play |
 | `src/services` | Service library (S3c, see docs/S3c_commands.md): one file per service group (`acc.cpp`, `am.cpp`, `audio_out.cpp`, `fs.cpp`, `fs_romfs.cpp`, `fs_volume.cpp`, `hid.cpp`, `logfault.cpp`, `misc.cpp`, `network.cpp`, `pl.cpp`, `power.cpp`, `settings.cpp`, `time.cpp`, `timezone.cpp`, `vi_nv.cpp`), audio sinks (`audio_sink.cpp`, `audio_xaudio2.cpp`, `audio_paced.cpp`, `audio_wav.cpp`), shared helpers (`common.cpp`, `services_internal.h`) |
 | `apps` | `gfx_demo.cpp`: the test scene as an executable (`nxrt_gfx_demo`) |
-| `cmake` | `gfx.cmake`, `gfx_deps.cmake`: the graphics library, the demo, the gfx tests and the pinned third-party sources |
+| `cmake` | `gfx.cmake`, `gfx_deps.cmake`, `zstd_deps.cmake`: the graphics library, the demo, the gfx tests and the pinned third-party sources |
 | `tests` | 21 unit-test groups (`test_*.cpp`), `test_framework.h`, `test_main.cpp`; `tests/gfx` holds the graphics groups (`nxrt_gfx_tests`: the shell, 30 NVN groups, 8 of them scene oracles that play a small game through `nvnBootstrapLoader`; see docs/S4d.md), `tests/data/gfx` the reference image |
 | `tests/lift` | Integration tests: test programs lifted by the recompiler and run on this runtime (`driver.cpp`, `CMakeLists.txt`), the S3b exception programs (`progs`), their miniature libc++abi (`guest/rt2.h`) and its host stand-in (`native`) |
 | `tests/data` | Loader fixtures, HIPC test vectors (generated, see Build and test) |
@@ -154,11 +154,11 @@ Every source or header file that names an upstream project in its comments is li
 | `src/services/timezone.cpp` | ryubing (Ryujinx fork) `src/Ryujinx.HLE/HOS/Services/Time/TimeZone/TimeZone.cs` and `TimeZoneRule.cs` (rule layout, goback/goahead extension, time-type checks; adapted); tzcode `localtime.c` (localsub and time2 behaviour followed) | MIT; public domain (tzcode) |
 | `src/services/vi_nv.cpp` | ScarletNX `src/nx/hle/services/vi.swipc`, `vi.c`, `nvdrv.swipc` and `nvdrv.c` (command table, layouts; adapted); Eden and yuzu (parcel and buffer-queue layouts that `vi.c` takes from them); Ryujinx `src/Ryujinx.HLE/HOS/Services/{Vi,Nv,SurfaceFlinger}` (MIT) | GPL-3.0-or-later; GPL-2.0-or-later (Eden, yuzu); MIT |
 
-Third-party code fetched at configure time (graphics shell). Each archive is downloaded by URL and checked against a SHA256 in `cmake/gfx_deps.cmake`; notices are in THIRD_PARTY_NOTICES.md.
+Third-party code fetched at configure time (graphics shell). Each archive is downloaded by URL and checked against a SHA256 in `cmake/gfx_deps.cmake` (zstd: `cmake/zstd_deps.cmake`, built with or without the graphics shell); notices are in THIRD_PARTY_NOTICES.md.
 
 | Component | Pin | URL / SHA256 | Licence |
 |---|---|---|---|
-| SDL3 | 3.4.18 (released 2026-10-02), built from source, static | github.com/libsdl-org/SDL release-3.4.18 `SDL3-3.4.18.tar.gz`, 9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3 | zlib |
+| SDL3 | 3.4.20 (released 2026-11-03), built from source, static | github.com/libsdl-org/SDL release-3.4.20 `SDL3-3.4.20.tar.gz`, f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f | zlib |
 | Vulkan-Headers | vulkan-sdk-1.4.363.0 | github.com/KhronosGroup/Vulkan-Headers tag archive, f4be95220ff0ee0b1c620301ff4fe9ae48592d71f4c30f2d5c571351a153ae81 | Apache-2.0 OR MIT |
 | volk | vulkan-sdk-1.4.363.0 | github.com/zeux/volk tag archive, 889b90fdcbe9cee7b118339d640c6895b7be5c920d309c44b744692063275b3d | MIT |
 | VulkanMemoryAllocator | v3.4.0 | github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator tag archive, ce9a61ea5e72284ac9ccc152c214eef381ab57bfd7383f20232e5a652e3afda6 | MIT |

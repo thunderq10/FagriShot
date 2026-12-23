@@ -5,8 +5,10 @@
 #             (game-build/scripts/build_fefw.ps1, make-release.ps1)
 #   linux     makes fefw-recomp-<version>-linux-x64.tar.gz from that zip (game-build/scripts/make-release-linux.sh), then publishes
 #             both: added to the release when it exists (same names are replaced), else a new release at this commit
+#   decky     the Decky plugin as fefw-recomp-<version>-decky.zip (decky/package.py), published with the packages
+# The SteamOS installer (installer/) is published beside them under names without the version, which releases/latest/download finds.
 #
-# With publish off the packages are only kept as artifacts of the run.
+# With publish off all of them are only kept as artifacts of the run.
 name: Release
 
 on:
@@ -16,6 +18,10 @@ on:
         description: "Publish the packages as release v<version> (off: artifacts of this run only)"
         type: boolean
         default: true
+      prerelease:
+        description: "Publish as a GitHub pre-release (required for -beta/-rc versions; never marks Latest)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,6 +38,7 @@ jobs:
     runs-on: windows-2022
     outputs:
       version: ${{ steps.names.outputs.version }}
+      prerelease: ${{ steps.names.outputs.prerelease }}
     env:
       # docs/BUILDING.md: LLVM 23 or newer. The runner's own LLVM is older, so this one is unpacked into work\toolchain.
       LLVM_VERSION: 23.1.5
@@ -44,10 +51,36 @@ jobs:
 
       - name: Names
         id: names
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           $version = (Get-Content -Raw launcher\src-tauri\tauri.conf.json | ConvertFrom-Json).version
           if (-not $version) { throw 'no version in tauri.conf.json' }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "version '$version' in tauri.conf.json is not valid SemVer"
+          }
+          $pkgVer = (Get-Content -Raw launcher\package.json | ConvertFrom-Json).version
+          if ($pkgVer -ne $version) {
+            throw "launcher/package.json version ($pkgVer) does not match tauri.conf.json ($version)"
+          }
+          $cargo = Get-Content -Raw launcher\src-tauri\Cargo.toml
+          $cargoMatch = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success -or $cargoMatch.Groups[1].Value -ne $version) {
+            throw "launcher/src-tauri/Cargo.toml version does not match tauri.conf.json ($version)"
+          }
+          $hasPre = $version.Contains('-')
+          $wantPre = $env:INPUT_PRERELEASE -eq 'true'
+          if ($env:INPUT_PUBLISH -eq 'true') {
+            if ($hasPre -and -not $wantPre) {
+              throw "Version $version is a pre-release; re-run with prerelease=true so it cannot overwrite Latest."
+            }
+            if (-not $hasPre -and $wantPre) {
+              throw "prerelease=true requires a SemVer pre-release version (e.g. $version-beta.1)."
+            }
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$(if ($hasPre) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
 
       - uses: actions/setup-node@v4
         with:
@@ -94,7 +127,9 @@ jobs:
       # launcher (or only the runtime) rebuilds only that part and reuses the rest.
       #
       # the runtime: the files make-release.ps1 takes from the build, built from runtime/, game-build/fefw, recomp/include and the
-      # texture transcoder (its third-party sources are fetched by a script that is part of tools/textures, so they are covered)
+      # texture transcoder (its third-party sources are fetched by a script that is part of tools/textures, so they are covered), and
+      # tauri.conf.json for the version the DLL names as its release (game-build/fefw/CMakeLists.txt). FEFW_UPDATE_REPO and a fork's
+      # FEFW_BUILD_ID are compiled into it too.
       - name: Cache key inputs
         id: ver
         run: |
@@ -117,7 +152,7 @@ jobs:
             game-build/fefw/build/rtdll/fefw_rt.lib
             game-build/fefw/build/rtdll/fonts
             game-build/fefw/build/rtdll/astcdec-*-shared.dll
-          key: rt-nasm-${{ steps.ver.outputs.image }}-${{ env.LLVM_VERSION }}-${{ hashFiles('runtime/**', 'game-build/fefw/**', 'recomp/include/**', 'tools/textures/**', 'game-build/scripts/build_fefw.ps1') }}
+          key: rt-nasm-${{ steps.ver.outputs.image }}-${{ env.LLVM_VERSION }}-${{ env.FEFW_UPDATE_REPO }}-${{ env.FEFW_BUILD_ID }}-${{ hashFiles('runtime/**', 'game-build/fefw/**', 'recomp/include/**', 'tools/textures/**', 'game-build/scripts/build_fefw.ps1', 'launcher/src-tauri/tauri.conf.json') }}
 
       - name: Texture transcoder sources
         if: steps.rt.outputs.cache-hit != 'true'
@@ -133,9 +168,18 @@ jobs:
         if: steps.rt.outputs.cache-hit != 'true'
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'choco install nasm failed' }
-            $dir = 'C:\Program Files\NASM'
+            $ver = '2.16.03'
+            $sha = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+            $url = "https://www.nasm.us/pub/nasm/releasebuilds/$ver/win64/nasm-$ver-win64.zip"
+            $root = Join-Path (Get-Location) 'work\toolchain\nasm'
+            $zip = Join-Path $root "nasm-$ver-win64.zip"
+            New-Item -ItemType Directory -Force $root | Out-Null
+            curl.exe -fsSL --retry 3 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "failed to download $url" }
+            $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $sha) { throw "nasm SHA-256 mismatch: expected $sha, got $got" }
+            Expand-Archive -Force -Path $zip -DestinationPath $root
+            $dir = Join-Path $root "nasm-$ver"
             if (-not (Test-Path "$dir\nasm.exe")) { throw "nasm.exe not found in $dir" }
             $dir >> $env:GITHUB_PATH
             $env:PATH = "$dir;$env:PATH"
@@ -206,8 +250,37 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-  linux:
+  # the Steam Deck plugin, stamped with the release's version
+  decky:
     needs: windows
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.windows.outputs.version }}
+    defaults:
+      run:
+        working-directory: decky
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: npx --yes pnpm@9 install --frozen-lockfile
+      - run: npx --yes pnpm@9 run check
+      - run: npx --yes pnpm@9 test
+      - run: npx --yes pnpm@9 run build
+      - run: python3 package.py --version "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: decky
+          path: decky/out/fefw-recomp-${{ needs.windows.outputs.version }}-decky.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    needs: [windows, decky]
     # the oldest supported runner: the AppImage and the Python wheels then run on older glibc too
     runs-on: ubuntu-22.04
     env:
@@ -217,11 +290,28 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # GitHub's Ubuntu mirror is at times very slow (minutes for these packages), so what apt downloads is kept for later runs: a
+      # new cache each week, started from the last one. apt fetches only what the cache lacks.
+      - name: Week (names the package cache)
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/apt-archives
+          key: apt-ubuntu-22.04-${{ steps.week.outputs.week }}
+          restore-keys: apt-ubuntu-22.04-
+
       - name: System packages (Tauri, AppImage)
         run: |
+          mkdir -p ~/apt-archives/partial
+          apt=(sudo apt-get -o "Dir::Cache::archives=$HOME/apt-archives" -o APT::Keep-Downloaded-Packages=true)
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+          "${apt[@]}" install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
             build-essential file
+          "${apt[@]}" autoclean   # drops the versions that have been replaced
+          # apt wrote as root; the cache is saved by the runner's user
+          sudo rm -rf ~/apt-archives/partial ~/apt-archives/lock
+          sudo chown -R "$(id -u):$(id -g)" ~/apt-archives
 
       - uses: actions/setup-node@v4
         with:
@@ -248,8 +338,29 @@ jobs:
           name: win64-symbols
           path: work/base
 
+      # Zig and the Python build make-release-linux.sh downloads: it only fetches what is missing, and checks both hashes either way.
+      # ziglang.org can be very slow (13 minutes seen). The key follows the script's pinned versions and hashes.
+      - name: Cache key inputs
+        id: ver
+        run: |
+          pins=$(grep -E '^(ZIG|PYTHON)_[A-Z0-9_]+=' game-build/scripts/make-release-linux.sh)
+          echo "downloads=$(printf '%s' "$pins" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Downloads cache
+        uses: actions/cache@v4
+        with:
+          path: work/release/cache
+          key: release-linux-downloads-${{ steps.ver.outputs.downloads }}
+
+      # also inside the package: the installed plugin updates itself to it
+      - uses: actions/download-artifact@v4
+        with:
+          name: decky
+          path: work/base
       - name: Package (game-build/scripts/make-release-linux.sh)
-        run: game-build/scripts/make-release-linux.sh "work/base/fefw-recomp-$VERSION-win64.zip"
+        run: |
+          game-build/scripts/make-release-linux.sh "work/base/fefw-recomp-$VERSION-win64.zip" \
+              --decky "work/base/fefw-recomp-$VERSION-decky.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -258,16 +369,42 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - name: Installer (installer/), following this repository's releases
+        run: |
+          sed "s#metrist38/fefw-recomp#$GITHUB_REPOSITORY#g" installer/fefw_install.py > work/base/fefw-recomp-install.py
+          sed "s#metrist38/fefw-recomp#$GITHUB_REPOSITORY#g" installer/fefw-recomp-install.desktop > work/base/fefw-recomp-install.desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer
+          path: |
+            work/base/fefw-recomp-install.py
+            work/base/fefw-recomp-install.desktop
+          if-no-files-found: error
       - name: Release
         if: inputs.publish
+        env:
+          IS_PRERELEASE: ${{ needs.windows.outputs.prerelease }}
         run: |
           files=("work/base/fefw-recomp-$VERSION-win64.zip" "work/release/fefw-recomp-$VERSION-linux-x64.tar.gz"
-                 "work/base/fefw-recomp-$VERSION-win64-symbols.zip")
+                 "work/base/fefw-recomp-$VERSION-win64-symbols.zip" "work/base/fefw-recomp-$VERSION-decky.zip")
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            files+=("work/base/fefw-recomp-install.py" "work/base/fefw-recomp-install.desktop")
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
           else
-            notes=$(printf 'Version %s, built from %s.\n\n- **Linux and Steam Deck:** `fefw-recomp-%s-linux-x64.tar.gz`. Extract, run `fefw-launcher.AppImage`, Set up, Play.\n- **Windows:** `fefw-recomp-%s-win64.zip`. Extract, run `fefw-launcher.exe`.\n\nSee README.txt in the package.' \
-              "$VERSION" "$GITHUB_SHA" "$VERSION" "$VERSION")
-            gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$VERSION" --latest=false --notes "$notes"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              notes=$(printf '> **Pre-release build** for testing upcoming changes before the next stable release. Enable **Receive pre-release builds** in the launcher (About / Settings) or Decky plugin to opt in, and turn it off anytime to return to the latest stable release.\n\nVersion %s, built from %s.\n\n- **Linux and Steam Deck:** `fefw-recomp-%s-linux-x64.tar.gz`.\n- **Windows:** `fefw-recomp-%s-win64.zip`.\n- **Decky plugin:** `fefw-recomp-%s-decky.zip`.\n\nSee README.txt in the package.' \
+                "$VERSION" "$GITHUB_SHA" "$VERSION" "$VERSION" "$VERSION")
+              gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$VERSION (Pre-release)" --prerelease --latest=false --notes "$notes"
+            else
+              notes=$(printf 'Version %s, built from %s.\n\n- **Linux and Steam Deck:** `fefw-recomp-%s-linux-x64.tar.gz`. Extract, run `fefw-launcher.AppImage`, Set up, Play.\n- **SteamOS installer** (Desktop Mode): download `fefw-recomp-install.desktop` and open it. If your browser saves it ending in `.download`, remove that ending.\n- **Windows:** `fefw-recomp-%s-win64.zip`. Extract, run `fefw-launcher.exe`.\n- **Decky plugin** (early; updates and builds from Game Mode): `fefw-recomp-%s-decky.zip`.\n\nSee README.txt in the package.' \
+                "$VERSION" "$GITHUB_SHA" "$VERSION" "$VERSION" "$VERSION")
+              gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$VERSION" --latest=false --notes "$notes"
+            fi
           fi
-          gh release edit "$TAG" --draft=false --latest
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi

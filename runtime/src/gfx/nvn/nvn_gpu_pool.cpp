@@ -5,6 +5,8 @@
 // the same pages. Measured on the RTX 3080 and the UHD 770 with MapViewOfFile views: imports work with 4096-byte alignment,
 // and GPU writes are visible through every view of the section.
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -20,7 +22,9 @@
 #include <windows.h>
 
 #include "nxrt/config.h"
+#include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memory.h"
@@ -28,6 +32,8 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_mirror_cap.h"
+#include "nvn_shadow_plan.h"
+#include "nvn_vendor_policy.h"
 
 namespace nxrt::nvn::be {
 
@@ -71,6 +77,9 @@ struct PoolGpu {
     std::deque<PoolChunk> spans;      // imports of ranges longer than the overlap that cross a stride boundary (deque: stable addresses)
     gpu::Mirror* mirror = nullptr;  // device-local copy of the pages draws read (S38, [nvn] pool_mirror); render thread
     bool mirror_tried = false;
+    bool shadow_watch_tried = false;
+    bool has_copy_chunk = false;    // true when any chunk or span currently uses a copy fallback buffer
+    std::atomic<bool> direct_import{false};   // at least one chunk/span imported at its primary address (c.view == nullptr)
 };
 
 MemoryPool::~MemoryPool() {
@@ -89,10 +98,13 @@ constexpr uint64_t kMirrorChunkBytes = 64ull << 20;   // the mirror's chunk (kCh
 VkBuffer g_dummy = VK_NULL_HANDLE;
 gfx::Buffer g_dummy_buf;
 std::once_flag g_dummy_once;
+std::atomic<VkBuffer> g_dummy_ready{VK_NULL_HANDLE};   // g_dummy once made (dummy_buffer's fast path)
 std::mutex g_log_mu;
 std::unordered_set<uint64_t> g_logged;
 std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
+std::atomic<bool> g_any_direct_import{false};          // true once any chunk/span imported without a private section view
+uint64_t g_rt_import_base = 0, g_rt_import_size = 0;   // render-thread whole direct import currently in flight (under g_live_mu)
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
 // [nvn] pool_import_chunk_mb (default 64, rounded up to a multiple of 64; 0 = import every pool whole). A pool larger than one chunk is imported
@@ -116,7 +128,21 @@ nxrt::GaugeCounter g_copy_fallbacks("nvn.pool_copy_fallbacks");
 std::mutex g_slabs_mu;
 std::unordered_map<uint64_t, std::weak_ptr<PoolChunk>> g_slabs;
 std::unordered_set<uint64_t> g_rejected_slabs;
-constexpr uint64_t kSlab = 16ull << 20;
+// [nvn] pool_slab_mb: the size of the shared slab imports, a power of two from 1 to 16 MiB (0 = auto: 16, or 4 with memory limits scaled to
+// the PC). A slab pins all of its pages in RAM for as long as any pool in it lives, so small pools spread over the heap pin far more than
+// they hold. A smaller slab pins less around each, but fewer pools fit inside one (a pool across a slab edge is imported on its own), so
+// there are more imports. Read once, at the first import.
+uint64_t slab_bytes() {
+    static const uint64_t b = [] {
+        const int64_t v = config_get_int("nvn", "pool_slab_mb", 0);
+        const bool scaled = v <= 0 && mem::limits_scaled();
+        const uint64_t mb = std::bit_floor(static_cast<uint64_t>(std::clamp<int64_t>(v > 0 ? v : (scaled ? 4 : 16), 1, 16)));
+        NXLOG_I(kTag, "pool imports: shared slabs of %llu MiB ([nvn] pool_slab_mb = %lld%s)", static_cast<unsigned long long>(mb),
+                static_cast<long long>(v), v > 0 ? "" : (scaled ? ", auto: memory limits scaled" : ", auto"));
+        return mb << 20;
+    }();
+    return b;
+}
 std::mutex g_copies_mu;
 std::unordered_set<PoolChunk*> g_copies;
 std::atomic<bool> g_have_copies{false};
@@ -143,8 +169,8 @@ bool committed_slab(uint64_t start) {
     // pages after the address (up to 85 ms) under g_slabs_mu, which a render-thread import of a small pool waits for. A slab is imported through
     // a private view, so the primary view's protection does not matter here, only the commit. [memory] freeze_table = false: always the walk.
     static const bool use_table = config_get_bool("memory", "freeze_table", true);
-    if (use_table && mem::heap_rw_pages(start, kSlab) == 1 && !mem::ww::any_guarded(start, start + kSlab)) return true;
-    const uint64_t end = start + kSlab;
+    const uint64_t end = start + slab_bytes();
+    if (use_table && mem::heap_rw_pages(start, slab_bytes()) == 1 && !mem::ww::any_guarded(start, end)) return true;
     while (start < end) {
         MEMORY_BASIC_INFORMATION m{};
         if (!VirtualQuery(reinterpret_cast<void*>(start), &m, sizeof(m)) || m.State != MEM_COMMIT ||
@@ -164,9 +190,11 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     gfx::Device& dev = device();
     const uint64_t start = reinterpret_cast<uint64_t>(g->base) + off;
     if (!dev.features().external_memory_host) { c.failed = true; return false; }
+    if (!mem::heap_touch(start, size)) { c.failed = true; return false; }   // [memory] heap_lazy_commit: the driver imports committed pages only
 
     // Small pools share one import rather than consuming an allocation each. The weak
     // cache releases the slab after its last pool's deferred GPU retirement.
+    const uint64_t kSlab = slab_bytes();
     const uint64_t slab = start & ~(kSlab - 1);
     if (batch && g->viewed && start + size <= slab + kSlab &&
         slab >= mem::kHeapBase && slab + kSlab <= mem::kHeapBase + mem::heap_reserved()) {
@@ -186,6 +214,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
             entry = shared;
         }
         if (shared) {
+            if (!shared->view && shared->mem != VK_NULL_HANDLE) g->direct_import.store(true, std::memory_order_release);
             g_shared_import_hits.add(1);
             c.backing = shared;
             c.buffer = shared->buffer;
@@ -239,8 +268,10 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     vkGetBufferMemoryRequirements(dev.device(), c.buffer, &req);
     hp.memoryTypeBits &= req.memoryTypeBits;
     if (!hp.memoryTypeBits || req.size > size) { c.failed = true; destroy_chunk(c); c.tried = c.failed = true; return false; }
-    uint32_t ty = 0;
-    while (!(hp.memoryTypeBits & (1u << ty))) ++ty;
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(dev.physical(), &mp);
+    const uint32_t ty = pick_host_import_memory_type(mp, hp.memoryTypeBits);
+    if (ty == UINT32_MAX) { c.failed = true; destroy_chunk(c); c.tried = c.failed = true; return false; }
     VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = import_ptr;
@@ -277,7 +308,18 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.failed = true;
         return false;
     }
+    if (!c.view && c.mem != VK_NULL_HANDLE) {
+        g->direct_import.store(true, std::memory_order_release);
+        g_any_direct_import.store(true, std::memory_order_release);
+    }
     counters().pools_imported.fetch_add(1);
+    {
+        static std::atomic<bool> logged_memtype{false};
+        if (!logged_memtype.exchange(true, std::memory_order_relaxed)) {
+            const VkMemoryPropertyFlags pf = ty < mp.memoryTypeCount ? mp.memoryTypes[ty].propertyFlags : 0;
+            NXLOG_I(kTag, "host-memory import: using memory type %u (flags 0x%x) from candidate mask 0x%x", ty, static_cast<unsigned>(pf), hp.memoryTypeBits);
+        }
+    }
     {   // a slow import stalls a vkQueueSubmit2 running beside it (the driver): size and where the time went, to tell page pinning from the rest
         const auto tm3 = std::chrono::steady_clock::now();
         auto msd = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -350,14 +392,26 @@ PoolGpu* import_pool(MemoryPool* p) {
         NXLOG_I(kTag, "pool %p, %llu MiB (flags 0x%x): imported in %zu chunks of %llu MiB (%llu MiB overlapping the next) as they are first used",
                 static_cast<void*>(g->base), static_cast<unsigned long long>(size >> 20), static_cast<unsigned>(p->flags), g->chunks.size(),
                 static_cast<unsigned long long>(g->clen >> 20), static_cast<unsigned long long>(import_overlap() >> 20));
+        { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
     } else {
         g->stride = size;
         g->clen = size;
         g->chunks.resize(1);
+        if (!viewed) g_any_direct_import.store(true, std::memory_order_release);
+        const bool track_rt = !viewed && on_render_thread();
+        if (track_rt) {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            g_rt_import_base = start;
+            g_rt_import_size = size;
+        }
         // Failed imports become copy buffers on the render thread's first use.
         import_range(g, g->chunks[0], 0, size, "whole", 0, 1);
+        {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            g_live.insert(g);
+            if (track_rt) { g_rt_import_base = 0; g_rt_import_size = 0; }
+        }
     }
-    { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
     g_gauge_pools_live.add(1);
     return g;
 }
@@ -389,6 +443,7 @@ bool copy_fallback(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size) {
             return false;
         }
         c.copy_used = true;
+        g->has_copy_chunk = true;
         g_copy_touched.store(true, std::memory_order_relaxed);
         c.buffer = c.copy.buffer;
         c.host = g->base + off;
@@ -461,6 +516,8 @@ std::condition_variable g_pf_cv;
 std::deque<Ref<MemoryPool>> g_pf_queue;
 std::thread g_pf_thread;
 bool g_pf_stop = false;
+bool g_pf_busy = false;
+uint64_t g_pf_cur_base = 0, g_pf_cur_size = 0;
 
 void prefetch_loop() {
     log_set_thread_name("nvn-pool-import");
@@ -472,15 +529,27 @@ void prefetch_loop() {
             if (g_pf_stop) return;
             p = std::move(g_pf_queue.front());
             g_pf_queue.pop_front();
+            g_pf_busy = true;
+            g_pf_cur_base = reinterpret_cast<uint64_t>(p->base);
+            g_pf_cur_size = p->size;
         }
         int expect = 1;
-        if (!p->prefetch.compare_exchange_strong(expect, 3)) continue;   // the render thread needed it first and imports it itself
-        PoolGpu* g = nullptr;
-        if (!p->dead.load()) g = import_pool(p.get());
+        if (p->prefetch.compare_exchange_strong(expect, 3)) {   // else: the render thread needed it first and imports it itself
+            PoolGpu* g = nullptr;
+            if (!p->dead.load()) g = import_pool(p.get());
+            {
+                std::lock_guard<std::mutex> lk(g_pf_mu);
+                p->prefetched.store(g);
+                p->prefetch.store(2);
+            }
+            g_pf_cv.notify_all();
+        }
+        p = Ref<MemoryPool>();   // drop Ref before clearing g_pf_busy so ~MemoryPool() queues destroy_pool_gpu before waiters wake
         {
             std::lock_guard<std::mutex> lk(g_pf_mu);
-            p->prefetched.store(g);
-            p->prefetch.store(2);
+            g_pf_busy = false;
+            g_pf_cur_base = 0;
+            g_pf_cur_size = 0;
         }
         g_pf_cv.notify_all();
     }
@@ -519,7 +588,11 @@ void prefetch_pool(MemoryPool* p) {
 }
 
 VkBuffer dummy_buffer() {
+    // Every draw without vertex buffers asks for it. MSVC's call_once calls into ntdll (InitOnceBeginInitialize) each time.
+    // The atomic is the fast path; call_once still makes the buffer exactly once.
+    if (const VkBuffer b = g_dummy_ready.load(std::memory_order_acquire)) return b;
     std::call_once(g_dummy_once, make_dummy);
+    g_dummy_ready.store(g_dummy, std::memory_order_release);
     return g_dummy;
 }
 
@@ -555,29 +628,70 @@ BufRef resolve_buffer_imported(uint64_t gpu_address, uint64_t size) {
 }
 
 namespace {
+struct RtPoolCache {
+    struct Entry { uint64_t lo = 0, len = 0; MemoryPool* mp = nullptr; PoolGpu* pg = nullptr; };
+    struct alignas(64) Set { Entry w[2]; };
+    static constexpr size_t kSets = 2048;   // 64 KiB buckets, 2-way (1 cache line/set): avoids sub-MiB and stride collisions
+    uint64_t gen = ~0ull;
+    Set s[kSets];
+    void clear() { gen = ~0ull; }
+    static size_t index(uint64_t addr) {
+        const uint64_t p = addr >> 16;
+        return static_cast<size_t>((p ^ (p >> 11) ^ (p >> 22)) & (kSets - 1));
+    }
+};
+static_assert(sizeof(RtPoolCache::Set) == 64, "RtPoolCache::Set fits one 64-byte cache line");
+RtPoolCache g_rt_pool_cache;
+uint64_t g_pool_resolves = 0, g_pool_resolve_misses = 0;   // render thread: replay_stats (pool_resolve_counts)
+
 // out.buffer / out.offset name the chunk (or span) import holding the range; *pool_off_out receives the offset from the pool's aligned base
 // (what the mirror's pages count from). out.avail is what is left of that import, at least the chunk overlap for a chunked pool.
 BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_out, PoolGpu** gpu_out, uint64_t* pool_off_out) {
     BufRef out;
-    const PoolHit hit = pool_lookup(gpu_address);
+    MemoryPool* mp_hit = nullptr;
     PoolGpu* pg = nullptr;
-    if (hit.pool) {
-        if (!hit.pool->gpu) {
-            MemoryPool* mp = hit.pool;
-            int expect = 1;
-            if (mp->prefetch.load() == 1 && mp->prefetch.compare_exchange_strong(expect, 4)) {
-                // still queued: import it here and now rather than behind the pools queued before it
-            } else if (mp->prefetch.load() == 3) {
-                NXFT("pool.wait");
-                nxrt::HitchTimer ht(nxrt::kHpRenderLockWait);
-                std::unique_lock<std::mutex> lk(g_pf_mu);
-                g_pf_cv.wait(lk, [mp] { return mp->prefetch.load() == 2 || g_pf_stop; });
-            }
-            if (mp->prefetch.load() == 2) mp->gpu = mp->prefetched.exchange(nullptr);
-            if (!mp->gpu) mp->gpu = import_pool(mp);
-            ft::mark("pool.used", static_cast<uint32_t>(mp->flags) << 16 | static_cast<uint32_t>(std::min<uint64_t>(mp->size >> 20, 0xffff)));
+    const uint64_t cur_gen = pool_gen();
+    RtPoolCache::Set& set = g_rt_pool_cache.s[RtPoolCache::index(gpu_address)];
+    ++g_pool_resolves;
+    if (g_rt_pool_cache.gen == cur_gen) {
+        if (gpu_address - set.w[0].lo < set.w[0].len && set.w[0].pg) {
+            mp_hit = set.w[0].mp;
+            pg = set.w[0].pg;
+        } else if (gpu_address - set.w[1].lo < set.w[1].len && set.w[1].pg) {
+            mp_hit = set.w[1].mp;
+            pg = set.w[1].pg;
         }
-        pg = hit.pool->gpu;
+    }
+    if (!pg) {
+        ++g_pool_resolve_misses;
+        const PoolHit hit = pool_lookup(gpu_address);
+        mp_hit = hit.pool;
+        if (mp_hit) {
+            if (!mp_hit->gpu) {
+                MemoryPool* mp = mp_hit;
+                int expect = 1;
+                if (mp->prefetch.load() == 1 && mp->prefetch.compare_exchange_strong(expect, 4)) {
+                    // still queued: import it here and now rather than behind the pools queued before it
+                } else if (mp->prefetch.load() == 3) {
+                    NXFT("pool.wait");
+                    nxrt::HitchTimer ht(nxrt::kHpRenderLockWait);
+                    std::unique_lock<std::mutex> lk(g_pf_mu);
+                    g_pf_cv.wait(lk, [mp] { return mp->prefetch.load() == 2 || g_pf_stop; });
+                }
+                if (mp->prefetch.load() == 2) mp->gpu = mp->prefetched.exchange(nullptr);
+                if (!mp->gpu) mp->gpu = import_pool(mp);
+                ft::mark("pool.used", static_cast<uint32_t>(mp->flags) << 16 | static_cast<uint32_t>(std::min<uint64_t>(mp->size >> 20, 0xffff)));
+            }
+            pg = mp_hit->gpu;
+            if (pg && !pg->failed) {
+                if (g_rt_pool_cache.gen != cur_gen) {
+                    std::memset(g_rt_pool_cache.s, 0, sizeof g_rt_pool_cache.s);
+                    g_rt_pool_cache.gen = cur_gen;
+                }
+                set.w[1] = set.w[0];
+                set.w[0] = {mp_hit->gpu_base, mp_hit->size, mp_hit, pg};
+            }
+        }
     }
     // the import starts at the aligned base, which may be below the pool's own base
     const uint64_t off = pg ? gpu_address - reinterpret_cast<uint64_t>(pg->base) : 0;
@@ -608,12 +722,17 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
     out.offset = off - c->off + c->buffer_offset;
     out.avail = c->off + c->size - off;
     out.ok = size <= out.avail;
-    if (pool_out) *pool_out = hit.pool;
+    if (pool_out) *pool_out = mp_hit;
     if (gpu_out) *gpu_out = pg;
     if (pool_off_out) *pool_off_out = off;
     return out;
 }
 }  // namespace
+
+void pool_resolve_counts(uint64_t* resolves, uint64_t* misses) {
+    *resolves = g_pool_resolves;
+    *misses = g_pool_resolve_misses;
+}
 
 void pool_copy_retire(PoolGpu* p) {
     if (!p || !g_have_copies.load()) return;
@@ -656,6 +775,12 @@ void retry_imports() {
                 static_cast<unsigned long long>(c->off), static_cast<unsigned long long>(c->size >> 10));
         auto* old = new PoolChunk(std::move(*c));
         *c = std::move(fresh);
+        if (PoolGpu* ow = old->owner) {
+            bool any = false;
+            for (const PoolChunk& ch : ow->chunks) if (ch.copy.buffer) { any = true; break; }
+            if (!any) for (const PoolChunk& sp : ow->spans) if (sp.copy.buffer) { any = true; break; }
+            ow->has_copy_chunk = any;
+        }
         defer_destroy([old] { destroy_chunk(*old); delete old; });
     }
 }
@@ -691,6 +816,7 @@ void pool_copy_end() {
 
 void spare_shutdown();   // below: the mirror chunk made ahead
 void mirror_reset_lists();
+void out_unregister_range(uint64_t base, uint64_t size);
 
 void pool_shutdown() {
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
@@ -703,19 +829,27 @@ void pool_shutdown() {
     {
         std::lock_guard<std::mutex> lk(g_pf_mu);
         g_pf_stop = false;           // a later back end (tests bring it up and down) starts clean
+        g_pf_busy = false;
+        g_pf_cur_base = 0;
+        g_pf_cur_size = 0;
     }
     std::vector<PoolGpu*> left;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
         left.assign(g_live.begin(), g_live.end());
+        g_rt_import_base = 0;
+        g_rt_import_size = 0;
     }
     for (PoolGpu* p : left) pool_gpu_destroy(p);
+    g_any_direct_import.store(false, std::memory_order_release);
+    g_rt_pool_cache.clear();
     mirror_reset_lists();
     spare_shutdown();
     { std::lock_guard<std::mutex> lock(g_slabs_mu); g_slabs.clear(); g_rejected_slabs.clear(); }
     if (g_dummy_buf.buffer) buffer_views_forget(g_dummy_buf.buffer);
     if (g_dummy_buf.buffer) device().destroy_buffer(g_dummy_buf);
     g_dummy = VK_NULL_HANDLE;
+    g_dummy_ready.store(VK_NULL_HANDLE, std::memory_order_release);
     g_dummy_buf = gfx::Buffer();
     new (&g_dummy_once) std::once_flag();
 }
@@ -731,10 +865,85 @@ void pool_gpu_destroy(PoolGpu* p) {
         if (!was_live && !p->failed) return;   // already destroyed by pool_shutdown
     }
     if (was_live) g_gauge_pools_live.sub(1);
+    if (p->base && p->size) {
+        out_unregister_range(reinterpret_cast<uint64_t>(p->base), p->size);
+        shadows_on_pool_destroy(reinterpret_cast<uint64_t>(p->base), p->size);
+    }
     if (p->mirror) mirror_destroy(p);
     for (PoolChunk& c : p->chunks) destroy_chunk(c);
     for (PoolChunk& c : p->spans) destroy_chunk(c);
     delete p;
+}
+
+namespace {
+bool ranges_overlap(uint64_t a0, uint64_t asz, uint64_t b0, uint64_t bsz) {
+    if (!asz || !bsz) return false;
+    const uint64_t a1 = (UINT64_MAX - a0 < asz) ? UINT64_MAX : a0 + asz;
+    const uint64_t b1 = (UINT64_MAX - b0 < bsz) ? UINT64_MAX : b0 + bsz;
+    return a0 < b1 && b0 < a1;
+}
+
+bool has_direct_live_overlap(uint64_t addr, uint64_t size) {
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        if (g_rt_import_size && ranges_overlap(g_rt_import_base, g_rt_import_size, addr, size)) return true;
+        for (const PoolGpu* p : g_live) {
+            if (!p || p->failed || !p->base || !p->size) continue;
+            if (!p->direct_import.load(std::memory_order_acquire)) continue;
+            if (ranges_overlap(reinterpret_cast<uint64_t>(p->base), p->size, addr, size)) return true;
+        }
+    }
+    {
+        // A shared slab whose private view failed falls back to a direct import covering the full slab, which extends beyond any
+        // single small PoolGpu referencing it (and stays live while any sibling pool in the slab is alive).
+        std::lock_guard<std::mutex> lk(g_slabs_mu);
+        for (const auto& kv : g_slabs) {
+            auto s = kv.second.lock();
+            if (!s || s->view || s->mem == VK_NULL_HANDLE) continue;
+            if (ranges_overlap(kv.first, s->size, addr, size)) return true;
+        }
+    }
+    return false;
+}
+
+bool wait_prefetch_overlap(uint64_t addr, uint64_t size) {
+    auto overlap = [&] {
+        if (g_pf_busy && ranges_overlap(g_pf_cur_base, g_pf_cur_size, addr, size)) return true;
+        for (const Ref<MemoryPool>& mp : g_pf_queue)
+            if (mp && mp->base && ranges_overlap(reinterpret_cast<uint64_t>(mp->base), mp->size, addr, size)) return true;
+        return false;
+    };
+    std::unique_lock<std::mutex> lk(g_pf_mu);
+    if (!overlap()) return false;
+    g_pf_cv.wait(lk, [&] { return g_pf_stop || !overlap(); });
+    return true;
+}
+}  // namespace
+
+bool pool_prepare_host_restrict(uint64_t addr, uint64_t size) {
+    if (!size || !active()) return true;
+    // Fast path on section-heap hosts (Windows): pools import through private section views, so primary-view protection changes never
+    // touch imported host VMAs unless a private view fell back to a direct import.
+    if (mem::heap_has_section() && !g_any_direct_import.load(std::memory_order_acquire)) return true;
+    // Wait for any background pool prefetch overlapping [addr, addr + size) so a finalized pool's ~MemoryPool() queues destroy_pool_gpu
+    // before we inspect g_live and call finish().
+    const bool waited = wait_prefetch_overlap(addr, size);
+    if (!waited && !has_direct_live_overlap(addr, size)) return true;
+    if (has_direct_live_overlap(addr, size)) {
+        NXLOG_D(kTag, "host restrict 0x%llx (+0x%llx) overlaps a direct GPU pool import: draining GPU and retiring pools",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+        finish();
+    }
+    // Re-check in case another overlapping prefetch ran during finish().
+    if (wait_prefetch_overlap(addr, size) && has_direct_live_overlap(addr, size)) {
+        finish();
+    }
+    if (has_direct_live_overlap(addr, size)) {
+        NXLOG_W(kTag, "host restrict 0x%llx (+0x%llx) still overlaps an active direct GPU pool import after GPU finish",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+        return false;
+    }
+    return true;
 }
 
 void probe_wine_section() {
@@ -831,15 +1040,20 @@ void probe_wine_section() {
         vkGetBufferMemoryRequirements(dev.device(), out_buf, &req);
         const uint32_t bits = hp.memoryTypeBits & req.memoryTypeBits;
         if (!bits || req.size > probe_size) return false;
-        uint32_t ty = 0;
-        while (!(bits & (1u << ty))) ++ty;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(dev.physical(), &mp);
+        const uint32_t ty = pick_host_import_memory_type(mp, bits);
+        if (ty == UINT32_MAX) return false;
         VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
         imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
         imp.pHostPointer = ptr;
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
         mai.allocationSize = probe_size;
         mai.memoryTypeIndex = ty;
-        if (vkAllocateMemory(dev.device(), &mai, nullptr, &out_mem) != VK_SUCCESS) { out_mem = VK_NULL_HANDLE; return false; }
+        {
+            gfx::ScopedQuietVkAllocFailure quiet;
+            if (vkAllocateMemory(dev.device(), &mai, nullptr, &out_mem) != VK_SUCCESS) { out_mem = VK_NULL_HANDLE; return false; }
+        }
         return vkBindBufferMemory(dev.device(), out_buf, out_mem, 0) == VK_SUCCESS;
     };
 
@@ -924,6 +1138,7 @@ struct Mirror {
     std::vector<uint32_t> chunk_last_ms;// mirror_clock_now() when each chunk was last bound/used (0: never / evicted)
     PoolGpu* pg = nullptr;              // the pool (the copies read its chunk imports, mirror_src)
     mem::ww::Region* ww = nullptr;      // the CPU's writes to the pool's pages
+    const std::atomic<uint64_t>* valid_bits = nullptr;   // cached mem::ww::valid_bitmap(ww) for inlined page_valid/range_valid
     uint64_t npages = 0;
     std::vector<uint64_t> want;         // bitmap: a draw wanted the page while it was not valid
     std::vector<uint64_t> gpu_inv;      // bitmap (diagnostics): the page was last made invalid by a GPU write, not by the CPU
@@ -931,7 +1146,7 @@ struct Mirror {
     // before, without write tracking, and serve that submission's binds only.
     std::vector<uint64_t> tv;           // bitmap: the page holds such a copy for the submission being recorded
     std::vector<uint32_t> tv_list;      // the pages with a tv bit (cleared at the next submission start)
-    std::vector<uint8_t> sig;           // per page: bit i = a bind read it from host memory (or from its copy) in the i-th submission of a frame
+    std::vector<uint32_t> sig;          // per page: bit i = a bind read it from host memory (or from its copy) in the i-th submission of a frame (up to 32)
     std::vector<uint32_t> sig_pages;    // the pages with a non-zero sig
     std::vector<uint32_t> copied_at;    // present count of the last copy (0: never)
     std::vector<uint64_t> used;         // bitmap: a draw read the page from the copy since it was copied
@@ -942,12 +1157,17 @@ struct Mirror {
     bool in_tv_list = false;            // present in g_tv_mirrors
     bool in_sig_list = false;           // present in g_sig_mirrors
     bool in_want_list = false;          // present in g_want_mirrors
+    bool watch_only = false;            // true: write-watch / lazy compute-out only (no 64 MiB chunks allocated; e.g. pool_mirror off on <=4 GB cards)
+    bool has_shadow_watch = false;      // true once any persistent g_shadows buffer armed pages in ww
     int pool_flags = 0;
     int64_t st_written = 0, st_copied = 0;   // pages the CPU wrote after a copy, pages copied (summary line)
     uint64_t pool_bytes = 0;
     // compute out (below): pages where a compute result in the copy is newer than the pool, and pages the CPU has read compute results
     // from (any thread sets them; atomics)
     std::unique_ptr<std::atomic<uint64_t>[]> gpu_new, cpu_read;
+    // Number of synchronous CPU guard faults taken on this pool's lazy compute outputs; once >= 2, small (<= 64 KiB) outputs on this pool
+    // are copied back eagerly at out_end_submit instead of stalling the game thread with repeated 10 ms guard faults.
+    std::atomic<uint32_t> cpu_faults{0};
 };
 
 namespace {
@@ -996,8 +1216,10 @@ std::vector<uint64_t> g_written_tmp;
 std::vector<VkBufferCopy> g_copy_tmp;
 
 uint32_t mirror_clock_now() {
-    static const auto t0 = std::chrono::steady_clock::now();
-    const uint64_t ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    // Excludes runtime pause time so unfocusing/F1 menu does not age active chunks past idle eviction (#283).
+    static const uint64_t t0 = nxrt::kernel::unpaused_ms();
+    const uint64_t now = nxrt::kernel::unpaused_ms();
+    const uint64_t ms = now >= t0 ? now - t0 : 0;
     return static_cast<uint32_t>(ms) | 1u;   // never 0 (0 = untouched)
 }
 
@@ -1027,10 +1249,10 @@ void erase_mirror_from_lists(Mirror* m) {
     if (m->in_want_list) { g_want_mirrors.erase(std::remove(g_want_mirrors.begin(), g_want_mirrors.end(), m), g_want_mirrors.end()); m->in_want_list = false; }
 }
 
-// Arming budget of one submission ([nvn] mirror_arm_ms, default 3; 0 = no limit). Each arm is a VirtualQuery walk and a VirtualProtect; while
-// the game streams an area they took the render thread up to 490 ms a frame (hitch line "write-watch arming"). Past the budget no page is
-// armed or copied in this submission: draws read those pages from the pool itself (always current), and the copies wait for the next
-// submissions. Render thread.
+// Arming budget per presented frame during paced gameplay, or per submission during unpaced area loads ([nvn] mirror_arm_ms, default 3;
+// 0 = no limit). Each arm is a VirtualProtect under g_transitions exclusive; while the game streams an area they took the render thread
+// up to 490 ms a frame (hitch line "write-watch arming"). Past the budget no page is armed or copied until the next frame: draws read
+// those pages from the pool itself (always current), and the copies wait for the next frame. Render thread.
 int64_t g_arm_spent_ns = 0;
 std::atomic<uint64_t> g_st_arm_deferred{0};
 std::atomic<uint64_t> g_st_chunk_bytes_made{0};   // video memory of the copy chunks made, ever (the hitch line: new chunks during a slow frame)
@@ -1110,41 +1332,66 @@ void bit_put(std::vector<uint64_t>& v, uint64_t i, bool on) {
     else v[static_cast<size_t>(i >> 6)] &= ~(uint64_t{1} << (i & 63));
 }
 
-bool page_valid(const Mirror& m, uint64_t p) { return mem::ww::page_valid(m.ww, p); }
+inline bool page_valid(const Mirror& m, uint64_t p) {
+    return m.valid_bits && p < m.npages && ((m.valid_bits[p >> 6].load(std::memory_order_acquire) >> (p & 63)) & 1u) != 0;
+}
 void out_register(Mirror* m);
 bool new_servable(const Mirror& m, uint64_t first, uint64_t last);
+bool out_shadow_overlaps_range(uint64_t addr, uint64_t size);
 
-bool range_valid(const Mirror& m, uint64_t first, uint64_t count) {
-    if (mem::ww::all_valid(m.ww, first, count)) return true;
-    if (m.tv_list.empty()) return false;
-    for (uint64_t p = first; p < first + count; ++p)
-        if (!page_valid(m, p) && !bit_get(m.tv, p)) return false;
+inline bool range_all_valid_inline(const Mirror& m, uint64_t first, uint64_t count) {
+    if (!m.valid_bits || !count || first >= m.npages || count > m.npages - first) return false;
+    const uint64_t end = first + count;
+    for (uint64_t p = first; p < end;) {
+        const uint64_t lo = p & 63;
+        const uint64_t hi = std::min<uint64_t>(64, lo + (end - p));
+        const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
+        if ((m.valid_bits[p >> 6].load(std::memory_order_acquire) & mask) != mask) return false;
+        p += hi - lo;
+    }
     return true;
 }
 
-Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
-    for (const PoolChunk& c : pg->chunks) if (c.copy.buffer) return nullptr;
-    for (const PoolChunk& c : pg->spans) if (c.copy.buffer) return nullptr;
-    if (pg->mirror || pg->mirror_tried) return pg->mirror;
-    pg->mirror_tried = true;
-    if (!mp || mp->is_virtual || mp->is_shader_code || mp->dead.load() || pg->failed) return nullptr;
-    // Tracked copies change the protection of the CPU's view of the pages. With [nvn] pool_view = false the GPU import is that same view;
-    // that combination is not tried: no copy.
-    if (!pg->viewed) return nullptr;
-    const uint64_t budget = mirror_cap_bytes();
-    if (budget == 0) return nullptr;
+bool range_valid(const Mirror& m, uint64_t first, uint64_t count, bool* used_tv = nullptr) {
+    if (range_all_valid_inline(m, first, count)) return true;
+    if (m.tv_list.empty()) return false;
+    for (uint64_t p = first; p < first + count; ++p)
+        if (!page_valid(m, p) && !bit_get(m.tv, p)) return false;
+    if (used_tv) *used_tv = true;
+    return true;
+}
 
+// Per-present caps on synchronous mirror/chunk creation during paced gameplay (prevents 15-30 on-demand mirrors from bursting in one frame
+// when walking/turning the camera; unpaced area loads stay uncapped).
+uint32_t g_mirror_new_present = ~0u;
+int g_mirror_new_count = 0;
+int g_mirror_chunks_new_count = 0;
+void mirror_present_budget_tick() {
+    const uint32_t now = presents_now();
+    if (now != g_mirror_new_present) {
+        g_mirror_new_present = now;
+        g_mirror_new_count = 0;
+        g_mirror_chunks_new_count = 0;
+    }
+}
+
+Mirror* mirror_create_common(PoolGpu* pg, MemoryPool* mp, bool watch_only) {
     auto m = std::make_unique<Mirror>();
     // Without tracking of the CPU's writes there is no copy: a copy that misses a write serves old vertices and indices, and after an area
     // load those can point anywhere (an untracked experiment lost the Vulkan device at the first load).
-    m->ww = mem::ww::region_create(reinterpret_cast<uint64_t>(pg->base), pg->size, "pool mirror / lazy compute");
+    m->ww = mem::ww::region_create(reinterpret_cast<uint64_t>(pg->base), pg->size, watch_only ? "compute shadow watch" : "pool mirror / lazy compute");
     if (!m->ww) {
-        NXLOG_I(kTag, "pool %p (%llu KiB) gets no device-local copy: its writes cannot be tracked (not in the heap's primary view)",
-                static_cast<void*>(pg->base), static_cast<unsigned long long>(pg->size >> 10));
+        NXLOG_I(kTag, "pool %p (%llu KiB) gets no %s: its writes cannot be tracked (not in the heap's primary view)",
+                static_cast<void*>(pg->base), static_cast<unsigned long long>(pg->size >> 10),
+                watch_only ? "compute shadow watch" : "device-local copy");
         return nullptr;
     }
-    m->chunks.resize(static_cast<size_t>((pg->size + kChunkBytes - 1) / kChunkBytes));
-    m->chunk_last_ms.assign(m->chunks.size(), 0);
+    m->watch_only = watch_only;
+    m->valid_bits = mem::ww::valid_bitmap(m->ww);
+    if (!watch_only) {
+        m->chunks.resize(static_cast<size_t>((pg->size + kChunkBytes - 1) / kChunkBytes));
+        m->chunk_last_ms.assign(m->chunks.size(), 0);
+    }
     m->pg = pg;
     m->pool_flags = mp->flags;
     m->npages = pg->size / kPageBytes;
@@ -1163,11 +1410,54 @@ Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
     m->cpu_read.reset(new std::atomic<uint64_t>[words]);
     for (size_t i = 0; i < words; ++i) { m->gpu_new[i].store(0, std::memory_order_relaxed); m->cpu_read[i].store(0, std::memory_order_relaxed); }
     out_register(m.get());
-    NXLOG_I(kTag, "pool %p: device-local copy (%llu KiB in %zu chunks made on demand, pool flags 0x%x, %s)", static_cast<void*>(pg->base),
-            static_cast<unsigned long long>(pg->size >> 10), m->chunks.size(), static_cast<unsigned>(mp->flags), "writes tracked");
+    if (watch_only) {
+        NXLOG_I(kTag, "pool %p: compute shadow write-watch (%llu KiB, no 64 MiB mirror chunks, pool flags 0x%x)", static_cast<void*>(pg->base),
+                static_cast<unsigned long long>(pg->size >> 10), static_cast<unsigned>(mp->flags));
+    } else {
+        NXLOG_I(kTag, "pool %p: device-local copy (%llu KiB in %zu chunks made on demand, pool flags 0x%x, %s)", static_cast<void*>(pg->base),
+                static_cast<unsigned long long>(pg->size >> 10), m->chunks.size(), static_cast<unsigned>(mp->flags), "writes tracked");
+    }
     pg->mirror = m.release();
     g_mirrors.push_back(pg->mirror);
     return pg->mirror;
+}
+
+Mirror* mirror_for(PoolGpu* pg, MemoryPool* mp) {
+    if (pg->has_copy_chunk) return nullptr;
+    if (pg->mirror && !pg->mirror->watch_only) return pg->mirror;
+    if (pg->mirror_tried) return nullptr;
+    if (!mp || mp->is_virtual || mp->is_shader_code || mp->dead.load() || pg->failed) { pg->mirror_tried = true; return nullptr; }
+    // Tracked copies change the protection of the CPU's view of the pages. With [nvn] pool_view = false the GPU import is that same view;
+    // that combination is not tried: no copy.
+    if (!pg->viewed) { pg->mirror_tried = true; return nullptr; }
+    const uint64_t budget = mirror_cap_bytes();
+    if (budget == 0) { pg->mirror_tried = true; return nullptr; }
+    if (!nxrt::frame_limiter_loading()) {
+        static const int cap = static_cast<int>(std::max<int64_t>(0, config_get_int("nvn", "mirror_new_per_present", 4)));
+        mirror_present_budget_tick();
+        if (cap > 0 && g_mirror_new_count >= cap) return nullptr;   // defer to a later present without setting mirror_tried
+        ++g_mirror_new_count;
+    }
+    pg->mirror_tried = true;
+    if (pg->mirror && pg->mirror->watch_only) {
+        Mirror* m = pg->mirror;
+        m->chunks.resize(static_cast<size_t>((pg->size + kChunkBytes - 1) / kChunkBytes));
+        m->chunk_last_ms.assign(m->chunks.size(), 0);
+        m->watch_only = false;
+        return m;
+    }
+    return mirror_create_common(pg, mp, false);
+}
+
+// Lightweight write-watch Mirror (0 bytes VRAM, no 64 MiB chunks) for persistent compute shadows on `viewed` pools
+// when pool_mirror is off or has cap 0 (e.g., <=4 GB Windows discrete cards).
+Mirror* shadow_watch_for(PoolGpu* pg, MemoryPool* mp) {
+    if (pg->has_copy_chunk) return nullptr;
+    if (pg->mirror) return pg->mirror;
+    if (pg->shadow_watch_tried) return nullptr;
+    pg->shadow_watch_tried = true;
+    if (!mp || mp->is_virtual || mp->is_shader_code || mp->dead.load() || pg->failed || !pg->viewed) return nullptr;
+    return mirror_create_common(pg, mp, true);
 }
 
 // The CPU wrote these pages since their copy: they wait for the next draw that wants them. A copy the CPU overwrote before any draw read it
@@ -1177,6 +1467,9 @@ void absorb_writes(Mirror& m, uint32_t now) {
     g_written_tmp.clear();
     mem::ww::take_written(m.ww, g_written_tmp);
     m.st_written += static_cast<int64_t>(g_written_tmp.size());
+    if (m.has_shadow_watch && !g_written_tmp.empty()) {
+        shadows_on_cpu_writes(reinterpret_cast<uint64_t>(m.pg->base), g_written_tmp);
+    }
     for (uint64_t p : g_written_tmp) {
         const size_t i = static_cast<size_t>(p);
         bit_put(m.want, p, false);
@@ -1199,7 +1492,9 @@ void absorb_writes(Mirror& m, uint32_t now) {
 bool new_get(const Mirror& m, uint64_t p) { return (m.gpu_new[static_cast<size_t>(p >> 6)].load(std::memory_order_acquire) >> (p & 63)) & 1; }
 
 bool copyable(const Mirror& m, uint64_t i, uint32_t now) {
-    return bit_get(m.want, i) && !page_valid(m, i) && !new_get(m, i) && m.hot_until[static_cast<size_t>(i)] <= now && !mem::ww::page_banned(m.ww, i);
+    if (!bit_get(m.want, i) || page_valid(m, i) || new_get(m, i) || m.hot_until[static_cast<size_t>(i)] > now || mem::ww::page_banned(m.ww, i))
+        return false;
+    return !out_shadow_overlaps_range(reinterpret_cast<uint64_t>(m.pg->base) + i * kPageBytes, kPageBytes);
 }
 
 void log_summary(uint32_t now) {
@@ -1207,11 +1502,10 @@ void log_summary(uint32_t now) {
     if (now - last < 1200) return;
     last = now;
     uint64_t valid = 0, hot = 0;
-    for (const Mirror* m : g_mirrors)
-        for (uint64_t p = 0; p < m->npages; ++p) {
-            valid += page_valid(*m, p) ? 1 : 0;
-            hot += m->hot_until[static_cast<size_t>(p)] > now ? 1 : 0;
-        }
+    for (const Mirror* m : g_mirrors) {
+        valid += mem::ww::count_valid(m->ww);
+        for (uint32_t p : m->sig_pages) hot += m->hot_until[p] > now ? 1 : 0;
+    }
     NXLOG_I(kTag, "pool mirrors: %zu, %llu MiB, valid %llu MiB, hot %llu KiB; binds to mirrors %lld, to pools %lld; copied %lld MiB; write faults %llu",
             g_mirrors.size(), static_cast<unsigned long long>(g_mirror_bytes >> 20), static_cast<unsigned long long>(valid * kPageBytes >> 20),
             static_cast<unsigned long long>(hot * kPageBytes >> 10), static_cast<long long>(g_st_dev_binds.load()), static_cast<long long>(g_st_host_binds.load()),
@@ -1273,9 +1567,10 @@ MirrorGauges g_mirror_gauges;
 }  // namespace
 
 void out_unregister(Mirror* m);
+void out_flush_non_shadow(VkCommandBuffer cb, int why);
 void out_retire();
 void out_log();
-bool out_invalidate_flushed(Mirror* m, uint64_t first, uint64_t last);
+bool out_invalidate_flushed_range(uint64_t addr, uint64_t size);
 
 bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
 
@@ -1340,7 +1635,7 @@ gfx::Buffer spare_take(uint64_t budget_left) {
     gfx::Buffer got;
     if (!on) return got;
     const int64_t press = mirror_pressure_percent();
-    const bool near_press = press > 0 && gfx::video_usage_percent() >= std::max<int64_t>(press - 5, 1);
+    const bool near_press = press > 0 && mirror_pressure(gfx::video_live_percent(), gfx::video_usage_percent(), static_cast<int>(press)).proactive;
     std::lock_guard<std::mutex> lk(g_spare.mu);
     if (g_spare.failed || g_spare.stop) return got;
     if (g_spare.buf.buffer) {
@@ -1477,10 +1772,14 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     // collapses. First try evicting idle chunks from older scenes; if nothing idle can cover this chunk (or pressure is extreme), stay in the pool.
     const int64_t press = mirror_pressure_percent();
     if (press > 0) {
-        const int pct = gfx::video_usage_percent();
+        const int live_pct = gfx::video_live_percent();
+        const int os_pct = gfx::video_usage_percent();
+        const MirrorPressure mp = mirror_pressure(live_pct, os_pct, static_cast<int>(press));
         static bool refusing = false;
-        if (pct >= press) {
-            if (pct < 92 && g_evict_credit < bytes) {
+        if (mp.refuse) {
+            // Up to 96% OS VRAM usage, allow zero-net-VRAM chunk recycling by evicting idle mirror chunks from older scenes first;
+            // only hard-stop at 96%+ (emergency OOM territory) or when no idle chunks can be evicted to cover `bytes`.
+            if (!mp.hard_stop && g_evict_credit < bytes) {
                 g_evict_credit = std::min<uint64_t>(g_evict_credit + spare_release(), kMaxEvictCredit);
                 if (evict_ms > 0 && g_evict_credit < bytes) {
                     const uint32_t since = g_mirror_clock_ms - g_last_evict_try_ms;
@@ -1492,13 +1791,13 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
                     }
                 }
             }
-            if (pct < 92 && g_evict_credit >= bytes) {
+            if (!mp.hard_stop && g_evict_credit >= bytes) {
                 g_evict_credit -= bytes;
             } else {
                 if (!refusing) {
                     refusing = true;
-                    NXLOG_I(kTag, "pool copies: video memory at %d%% of the budget (over %lld%%): new chunks stay in the pools ([nvn] pool_mirror_pressure_percent; %llu MiB of copies)",
-                            pct, static_cast<long long>(press), static_cast<unsigned long long>(g_mirror_bytes >> 20));
+                    NXLOG_I(kTag, "pool copies: video memory at %d%% live / %d%% OS of the budget (over %lld%%): new chunks stay in the pools ([nvn] pool_mirror_pressure_percent; %llu MiB of copies)",
+                            live_pct, os_pct, static_cast<long long>(press), static_cast<unsigned long long>(g_mirror_bytes >> 20));
                 }
                 return VK_NULL_HANDLE;
             }
@@ -1509,10 +1808,21 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     }
     // texel buffer and transfer source usage: compute dispatches bind the copy directly as storage and texel buffers, and their results go
     // back to the pool from it (nvn_replay.cpp, compute shadows)
+    auto init_new_chunk_valid = [&]() {
+        // If a persistent compute shadow armed pages in this chunk while the chunk was unallocated, clear ww->valid
+        // so the newly allocated chunk starts clean and never serves uncopied bytes. (Leaves prot/guard intact.)
+        if (m.has_shadow_watch) {
+            const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+            const uint64_t p0 = static_cast<uint64_t>(ci) * chunk_pages;
+            const uint64_t p1 = std::min<uint64_t>(m.npages, p0 + chunk_pages);
+            if (p0 < p1) mem::ww::invalidate(m.ww, p0, p1 - p0);
+        }
+    };
     if (bytes == kChunkBytes) {
         gfx::Buffer s = spare_take(budget - g_mirror_bytes - bytes);
         if (s.buffer) {
             c = s;
+            init_new_chunk_valid();
             m.chunk_last_ms[ci] = g_mirror_clock_ms;
             g_mirror_bytes += c.size;
             g_st_chunk_bytes_made.fetch_add(c.size, std::memory_order_relaxed);
@@ -1520,12 +1830,19 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
             return c.buffer;
         }
     }
+    if (!nxrt::frame_limiter_loading()) {
+        static const int cap = static_cast<int>(std::max<int64_t>(0, config_get_int("nvn", "mirror_chunks_per_present", 4)));
+        mirror_present_budget_tick();
+        if (cap > 0 && g_mirror_chunks_new_count >= cap) return VK_NULL_HANDLE;
+        ++g_mirror_chunks_new_count;
+    }
     if (device().create_buffer(bytes, kMirrorUsage, gfx::MemoryUse::GpuOnly, &c, "nvn pool mirror") != VK_SUCCESS) {
         c = gfx::Buffer{};
         static bool logged = false;
         if (!logged) { logged = true; NXLOG_W(kTag, "a device-local chunk of %llu MiB could not be made: those pages stay in the pool", static_cast<unsigned long long>(bytes >> 20)); }
         return VK_NULL_HANDLE;
     }
+    init_new_chunk_valid();
     m.chunk_last_ms[ci] = g_mirror_clock_ms;
     g_mirror_bytes += bytes;
     g_st_chunk_bytes_made.fetch_add(bytes, std::memory_order_relaxed);
@@ -1545,6 +1862,7 @@ VkBuffer mirror_src(Mirror& m, uint64_t page, uint64_t* base) {
 // [nvn] storage_read_copy diagnostics: draws' storage buffers (graphics stages) and whether the device copy could serve them. No side effects.
 // [0] vertex stage, [1] other graphics stages; per row: served by the copy, read from the pool (host memory), not eligible.
 void storage_probe(uint64_t gpu_address, uint64_t size, bool vertex) {
+    if (!g_mirror_on) return;
     const int s = vertex ? 0 : 1;
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
@@ -1561,7 +1879,24 @@ void storage_probe(uint64_t gpu_address, uint64_t size, bool vertex) {
     g_sto_bytes[s][row] += size;
 }
 
-BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
+uint64_t mirror_evict_gen() { return static_cast<uint64_t>(g_st_evictions.load(std::memory_order_relaxed)); }
+
+BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use, bool* from_mirror) {
+    if (from_mirror) *from_mirror = false;
+    // Fast lock-free check: if a held compute shadow covers [gpu_address, +size), serve it directly from VRAM
+    // (even when pool_mirror is off) so draws don't force a PCIe copy-back or read stale host bytes.
+    if (size && out_has_shadows()) {
+        const VkDeviceSize align = (use == kReadUniform)
+            ? device().properties().limits.minUniformBufferOffsetAlignment
+            : (use == kReadStorage ? device().properties().limits.minStorageBufferOffsetAlignment
+                                   : (use == kReadIndex ? VkDeviceSize{4} : VkDeviceSize{1}));
+        VkBuffer sb = VK_NULL_HANDLE;
+        VkDeviceSize so = 0, sa = 0;
+        if (out_shadow_span(gpu_address, size, &sb, &so, &sa, align)) {
+            if (from_mirror) *from_mirror = true;
+            return BufRef{sb, so, sa, true};
+        }
+    }
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
@@ -1576,19 +1911,35 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     if (first / chunk_pages != last / chunk_pages) { g_use_skip[use]++; g_skip_why[3]++; return out; }
     const VkBuffer cb = mirror_chunk(*m, first);
     if (!cb) { g_use_skip[use]++; g_skip_why[4]++; return out; }
-    if (range_valid(*m, first, last - first + 1) || (out_lazy() && new_servable(*m, first, last))) {
+    bool via_tv = false;
+    const bool rv = (first == last)
+        ? (page_valid(*m, first) || (!m->tv_list.empty() && bit_get(m->tv, first) && (via_tv = true)))
+        : range_valid(*m, first, last - first + 1, &via_tv);
+    if (rv || (out_lazy() && new_servable(*m, first, last))) {
         out.buffer = cb;
         out.offset = poff - (first / chunk_pages) * kChunkBytes;
         out.avail = std::min<uint64_t>(kChunkBytes, m->pool_bytes - (first / chunk_pages) * kChunkBytes) - out.offset;
-        for (uint64_t p = first; p <= last; ++p) bit_put(m->used, p, true);
+        if (first == last) {
+            bit_put(m->used, first, true);
+        } else {
+            for (uint64_t p = first; p <= last;) {
+                const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (last + 1 - p));
+                const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
+                m->used[static_cast<size_t>(p >> 6)] |= mask;
+                p += hi - lo;
+            }
+        }
         if (hot_copy_on()) {
-            const uint8_t sb = static_cast<uint8_t>(1u << std::min<uint32_t>(g_sub_idx, 7));
-            bool via_tv = false;
-            for (uint64_t p = first; p <= last; ++p) { if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb; via_tv |= !page_valid(*m, p); }
+            const uint32_t sb = uint32_t{1} << std::min<uint32_t>(g_sub_idx, 31);
+            if (!m->sig_pages.empty()) {
+                for (uint64_t p = first; p <= last; ++p)
+                    if (m->sig[static_cast<size_t>(p)]) m->sig[static_cast<size_t>(p)] |= sb;
+            }
             if (via_tv) ++g_hotcopy_binds;
         }
-        g_st_dev_binds.fetch_add(1, std::memory_order_relaxed);
+        g_st_dev_binds.store(g_st_dev_binds.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         g_use_dev[use]++;
+        if (from_mirror) *from_mirror = true;
         return out;
     }
     g_use_host[use]++;
@@ -1607,9 +1958,9 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
         g_host_why[use][w]++;
     }
     if (hot_copy_on()) {
-        const uint8_t sb = static_cast<uint8_t>(1u << std::min<uint32_t>(g_sub_idx, 7));
+        const uint32_t sb = uint32_t{1} << std::min<uint32_t>(g_sub_idx, 31);
         for (uint64_t p = first; p <= last; ++p) {
-            uint8_t& sg = m->sig[static_cast<size_t>(p)];
+            uint32_t& sg = m->sig[static_cast<size_t>(p)];
             if (!sg) {
                 m->sig_pages.push_back(static_cast<uint32_t>(p));
                 mark_sig_mirror(*m);
@@ -1619,11 +1970,11 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use) {
     }
     for (uint64_t p = first; p <= last; ++p) bit_put(m->want, p, true);
     mark_want_mirror(*m);
-    g_st_host_binds.fetch_add(1, std::memory_order_relaxed);
+    g_st_host_binds.store(g_st_host_binds.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     return out;
 }
 
-MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
+MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size, bool allocate) {
     MirrorSpan s;
     if (!g_mirror_on || !size) return s;
     MemoryPool* mp = nullptr;
@@ -1633,15 +1984,18 @@ MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
     if (!out.ok || !pg) return s;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     if (last - first + 1 > kMaxBindPages) return s;
-    Mirror* m = mirror_for(pg, mp);
+    Mirror* m = allocate ? mirror_for(pg, mp) : (pg->mirror && !pg->mirror->watch_only ? pg->mirror : nullptr);
     if (!m || last >= m->npages) return s;
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
     if (first / chunk_pages != last / chunk_pages) return s;
-    const VkBuffer cb = mirror_chunk(*m, first);
+    const size_t ci = static_cast<size_t>(first / chunk_pages);
+    const VkBuffer cb = allocate ? mirror_chunk(*m, first)
+                                 : (ci < m->chunks.size() ? m->chunks[ci].buffer : VK_NULL_HANDLE);
     if (!cb) return s;
     s.buf = cb;
     s.offset = poff - (first / chunk_pages) * kChunkBytes;
     s.valid = range_valid(*m, first, last - first + 1) || (out_lazy() && new_servable(*m, first, last));
+    if (!allocate && s.valid) m->chunk_last_ms[ci] = g_mirror_clock_ms;
     s.avail = std::min<uint64_t>(kChunkBytes, m->pool_bytes - (first / chunk_pages) * kChunkBytes) - s.offset;
     return s;
 }
@@ -1667,14 +2021,15 @@ bool mirror_span_written(uint64_t gpu_address, uint64_t size) {
     return true;
 }
 
-bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes, bool* barrier_done) {
+bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes,
+                 bool* barrier_done, bool allow_hot_tv) {
     if (bytes) *bytes = 0;
     if (!g_mirror_on || !size) return false;
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
     const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
-    if (!out.ok || !pg || !pg->mirror) return false;
+    if (!out.ok || !pg || !pg->mirror || pg->mirror->watch_only) return false;
     Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
@@ -1685,60 +2040,261 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
     const VkBuffer src = mirror_src(m, first, &src_base);
     if (!src) return false;
     const uint32_t now = presents_now();
-    for (uint64_t p = first; p <= last; ++p)      // per-frame CPU data (hot) or pages with another view (banned) stay in the pool
-        if (!page_valid(m, p) && (m.hot_until[static_cast<size_t>(p)] > now || mem::ww::page_banned(m.ww, p))) return false;
+    if (mem::ww::has_written(m.ww)) absorb_writes(m, now);
+    auto page_ready = [&](uint64_t p) { return page_valid(m, p) || bit_get(m.tv, p) || new_get(m, p); };
+    if (!allow_hot_tv) {
+        // Small non-atomic bindings (< compute_shadow_min_bytes): never snapshot hot/banned pages via m.tv —
+        // let shadow_of skip them to direct host reads instead of emitting 4 KiB page copies for 200 B buffers.
+        for (uint64_t p = first; p <= last; ++p) {
+            if (!page_ready(p) && (m.hot_until[static_cast<size_t>(p)] > now || mem::ww::page_banned(m.ww, p))) return false;
+        }
+    }
     static std::vector<VkBufferCopy> copies;
     copies.clear();
     const uint64_t base = (first / chunk_pages) * kChunkBytes;
-    bool ok = true;
     for (uint64_t p = first; p <= last;) {
-        if (page_valid(m, p) || new_get(m, p)) { ++p; continue; }
+        if (page_ready(p)) { ++p; continue; }
         uint64_t q = p + 1;
-        while (q <= last && !page_valid(m, q) && !new_get(m, q)) ++q;
-        if (arm_in_budget() && arm_timed(m.ww, p, q - p)) {   // valid from now until the CPU writes a page; the copy below reads the pool when it runs
+        while (q <= last && !page_ready(q)) ++q;
+        if (!allow_hot_tv) {
+            if (!arm_in_budget() || !arm_timed(m.ww, p, q - p)) break;   // emit any earlier runs already armed before returning false
             for (uint64_t i = p; i < q; ++i) {
                 m.copied_at[static_cast<size_t>(i)] = now ? now : 1;
                 bit_put(m.used, i, true);
                 bit_put(m.want, i, false);
             }
-            copies.push_back(VkBufferCopy{p * kPageBytes - src_base, p * kPageBytes - base, (q - p) * kPageBytes});
-            m.st_copied += static_cast<int64_t>(q - p);
-            g_st_copied.fetch_add(static_cast<int64_t>((q - p) * kPageBytes), std::memory_order_relaxed);
-            if (bytes) *bytes += (q - p) * kPageBytes;
         } else {
-            ok = false;
+            // Large/atomic binding: split [p, q) into trackable runs (arm via write-watch) and hot/banned/unarmable pages
+            // (snapshot via m.tv for this submission so one hot page never kicks a multi-MiB range out of compute_direct).
+            for (uint64_t r = p; r < q;) {
+                const bool hot_or_ban = m.hot_until[static_cast<size_t>(r)] > now || mem::ww::page_banned(m.ww, r);
+                if (!hot_or_ban) {
+                    uint64_t e = r + 1;
+                    while (e < q && m.hot_until[static_cast<size_t>(e)] <= now && !mem::ww::page_banned(m.ww, e)) ++e;
+                    if (arm_in_budget() && arm_timed(m.ww, r, e - r)) {
+                        for (uint64_t i = r; i < e; ++i) {
+                            m.copied_at[static_cast<size_t>(i)] = now ? now : 1;
+                            bit_put(m.used, i, true);
+                            bit_put(m.want, i, false);
+                        }
+                    } else {
+                        for (uint64_t i = r; i < e; ++i) {
+                            if (!bit_get(m.tv, i)) {
+                                bit_put(m.tv, i, true);
+                                m.tv_list.push_back(static_cast<uint32_t>(i));
+                            }
+                        }
+                        mark_tv_mirror(m);
+                    }
+                    r = e;
+                } else {
+                    if (!bit_get(m.tv, r)) {
+                        bit_put(m.tv, r, true);
+                        m.tv_list.push_back(static_cast<uint32_t>(r));
+                    }
+                    mark_tv_mirror(m);
+                    ++r;
+                }
+            }
         }
+        copies.push_back(VkBufferCopy{p * kPageBytes - src_base, p * kPageBytes - base, (q - p) * kPageBytes});
+        m.st_copied += static_cast<int64_t>(q - p);
+        g_st_copied.fetch_add(static_cast<int64_t>((q - p) * kPageBytes), std::memory_order_relaxed);
+        if (bytes) *bytes += (q - p) * kPageBytes;
         p = q;
     }
     if (!copies.empty()) {
         if (barrier_done && !*barrier_done) {
-            memory_barrier(cb);      // earlier GPU writes to these ranges before the copies read them
+            scoped_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
             *barrier_done = true;
         }
         vkCmdCopyBuffer(cb, src, chunk, static_cast<uint32_t>(copies.size()), copies.data());
     }
-    return ok && (range_valid(m, first, last - first + 1) || new_servable(m, first, last));
+    return range_valid(m, first, last - first + 1) || new_servable(m, first, last);
+}
+
+bool shadow_watch_prepare(uint64_t gpu_address, VkDeviceSize size, VkDeviceSize host_offset, std::vector<uint64_t>& copied_pages,
+                          std::vector<VkBufferCopy>& out_copies, uint64_t* out_pool_base, uint64_t* out_first_page,
+                          uint64_t* out_page_count, bool* out_all_armed) {
+    out_copies.clear();
+    if (out_all_armed) *out_all_armed = false;
+    if (!size) return false;
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
+    if (!out.ok || !pg || !pg->viewed || pg->has_copy_chunk || pg->failed || !mp || mp->is_virtual || mp->is_shader_code) return false;
+    Mirror* m = shadow_watch_for(pg, mp);
+    if (!m || !m->ww) return false;
+    const uint64_t first = poff / kPageBytes;
+    const uint64_t last = (poff + size - 1) / kPageBytes;
+    if (last >= m->npages) return false;
+    // If a real chunked pool_mirror already allocated chunk(s) covering [first, last], do not arm m->ww for a separate
+    // shadow buffer (that would make resolve_read treat uncopied chunk pages as valid). Only watch when watch_only or unallocated.
+    if (!m->watch_only) {
+        const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+        const size_t c0 = static_cast<size_t>(first / chunk_pages);
+        const size_t c1 = static_cast<size_t>(last / chunk_pages);
+        for (size_t ci = c0; ci <= c1 && ci < m->chunks.size(); ++ci)
+            if (m->chunks[ci].buffer) return false;
+    }
+    m->has_shadow_watch = true;
+    const uint32_t now = presents_now();
+    if (mem::ww::has_written(m->ww)) absorb_writes(*m, now);
+    const uint64_t page_count = last - first + 1;
+    const size_t words = static_cast<size_t>((page_count + 63) / 64);
+    if (copied_pages.size() != words) copied_pages.assign(words, 0);
+    const uint64_t pool_base = reinterpret_cast<uint64_t>(pg->base);
+    if (out_pool_base) *out_pool_base = pool_base;
+    if (out_first_page) *out_first_page = first;
+    if (out_page_count) *out_page_count = page_count;
+
+    static std::vector<ShadowDirtySpan> dirty;
+    plan_shadow_dirty_spans(gpu_address, size, pool_base, kPageBytes,
+                            [&](uint64_t p) { return bit_get(copied_pages, p - first) && page_valid(*m, p); }, dirty);
+
+    bool all_armed = true;
+    for (const ShadowDirtySpan& sp : dirty) {
+        const uint64_t p0 = sp.first_page;
+        const uint64_t p1 = sp.first_page + sp.page_count;
+        for (uint64_t r = p0; r < p1;) {
+            const bool hot_or_ban = m->hot_until[static_cast<size_t>(r)] > now || mem::ww::page_banned(m->ww, r);
+            if (!hot_or_ban) {
+                uint64_t e = r + 1;
+                while (e < p1 && m->hot_until[static_cast<size_t>(e)] <= now && !mem::ww::page_banned(m->ww, e)) ++e;
+                auto mark_armed = [&](uint64_t a, uint64_t b) {
+                    for (uint64_t i = a; i < b; ++i) {
+                        m->copied_at[static_cast<size_t>(i)] = now ? now : 1;
+                        bit_put(m->used, i, true);
+                        bit_put(copied_pages, i - first, true);
+                    }
+                };
+                if (arm_in_budget() && arm_timed(m->ww, r, e - r)) {
+                    mark_armed(r, e);
+                } else {
+                    // A boundary page may already be guarded (PAGE_NOACCESS, prot == 1) by an adjacent disjoint shadow,
+                    // causing bulk arm() to fail. Trim already-armed pages off the ends and arm the interior so both
+                    // shadows can coexist and be lazily guarded cleanly.
+                    uint64_t a = r, b = e;
+                    while (a < b && mem::ww::all_armed(m->ww, a, 1)) { bit_put(copied_pages, a - first, false); ++a; }
+                    while (b > a && mem::ww::all_armed(m->ww, b - 1, 1)) { bit_put(copied_pages, b - 1 - first, false); --b; }
+                    if (a < b) {
+                        if (arm_in_budget() && arm_timed(m->ww, a, b - a)) {
+                            mark_armed(a, b);
+                        } else {
+                            all_armed = false;
+                            for (uint64_t i = a; i < b; ++i) bit_put(copied_pages, i - first, false);
+                        }
+                    }
+                }
+                r = e;
+            } else {
+                all_armed = false;
+                bit_put(copied_pages, r - first, false);
+                ++r;
+            }
+        }
+        out_copies.push_back(VkBufferCopy{host_offset + sp.byte_offset, sp.byte_offset, sp.byte_size});
+    }
+    if (all_armed) {
+        for (uint64_t p = first; p <= last; ++p) {
+            if (m->hot_until[static_cast<size_t>(p)] > now) {
+                all_armed = false;
+                break;
+            }
+        }
+        if (all_armed) all_armed = mem::ww::all_armed(m->ww, first, page_count);
+    }
+    if (out_all_armed) *out_all_armed = all_armed;
+    return true;
+}
+
+void shadow_watch_invalidate(uint64_t gpu_address, VkDeviceSize size) {
+    if (!size) return;
+    const PoolHit hit = pool_lookup(gpu_address);
+    PoolGpu* pg = hit.pool ? hit.pool->gpu : nullptr;
+    if (!pg || !pg->mirror || !pg->mirror->ww || !pg->base) return;
+    Mirror& m = *pg->mirror;
+    const uint64_t base = reinterpret_cast<uint64_t>(pg->base);
+    if (gpu_address < base || gpu_address - base >= pg->size) return;
+    const uint64_t poff = gpu_address - base;
+    const uint64_t clamped = std::min<uint64_t>(size, pg->size - poff);
+    if (!clamped) return;
+    const uint64_t first = poff / kPageBytes;
+    const uint64_t last = std::min<uint64_t>((poff + clamped - 1) / kPageBytes, m.npages - 1);
+    if (!m.watch_only) {
+        const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+        const size_t c0 = static_cast<size_t>(first / chunk_pages);
+        const size_t c1 = static_cast<size_t>(last / chunk_pages);
+        for (size_t ci = c0; ci <= c1 && ci < m.chunks.size(); ++ci)
+            if (m.chunks[ci].buffer) return;
+    }
+    mem::ww::invalidate(m.ww, first, last - first + 1);
+}
+
+void shadow_span_written(uint64_t gpu_address, uint64_t size) {
+    if (!size) return;
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
+    if (!out.ok || !pg || !pg->mirror || !pg->mirror->ww) return;
+    Mirror& m = *pg->mirror;
+    if (!m.watch_only) {
+        const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+        const size_t c0 = static_cast<size_t>((poff / kPageBytes) / chunk_pages);
+        const size_t c1 = static_cast<size_t>(((poff + size - 1) / kPageBytes) / chunk_pages);
+        for (size_t ci = c0; ci <= c1 && ci < m.chunks.size(); ++ci)
+            if (m.chunks[ci].buffer) return;
+    }
+    uint64_t first = 0, end = 0;
+    const uint64_t pool_base = reinterpret_cast<uint64_t>(pg->base);
+    if (!shadow_whole_pages(poff, size, kPageBytes, &first, &end) || end > m.npages) {
+        shadows_on_out_rearm(gpu_address, size, pool_base, 0, 0);
+        return;
+    }
+    const uint32_t now = presents_now();
+    if (mem::ww::has_written(m.ww)) absorb_writes(m, now);
+    for (uint64_t p = first; p < end; ++p) {
+        if (m.hot_until[static_cast<size_t>(p)] > now || mem::ww::page_banned(m.ww, p)) {
+            shadows_on_out_rearm(gpu_address, size, pool_base, 0, 0);
+            return;
+        }
+    }
+    if (!arm_in_budget() || !arm_timed(m.ww, first, end - first)) {
+        shadows_on_out_rearm(gpu_address, size, pool_base, 0, 0);
+        return;
+    }
+    for (uint64_t p = first; p < end; ++p) {
+        m.copied_at[static_cast<size_t>(p)] = now ? now : 1;
+        bit_put(m.used, p, true);
+    }
+    shadows_on_out_rearm(gpu_address, size, pool_base, first, end);
 }
 
 bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
-    if (g_mirrors.empty() || !size) return false;
+    if (!size) return false;
+    bool stale = out_any() && out_invalidate_flushed_range(gpu_address, size);
+    if (g_mirrors.empty()) return stale;
     const PoolHit hit = pool_lookup(gpu_address);
-    if (!hit.pool || !hit.pool->gpu || !hit.pool->gpu->mirror) return false;
+    if (!hit.pool || !hit.pool->gpu || !hit.pool->gpu->mirror) return stale;
     PoolGpu* pg = hit.pool->gpu;
     Mirror& m = *pg->mirror;
     const uint64_t off = gpu_address - reinterpret_cast<uint64_t>(pg->base);
-    if (off >= pg->size) return false;
+    if (off >= pg->size) return stale;
     const uint64_t first = off / kPageBytes, last = std::min<uint64_t>((off + size - 1) / kPageBytes, m.npages - 1);
     g_wr_calls[use % 6]++;
     g_wr_pages[use % 6] += static_cast<int64_t>(last - first + 1);
     // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each; notes/rt.md)
-    bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
+    if (mem::ww::any_valid(m.ww, first, last - first + 1)) stale = true;
     mem::ww::invalidate(m.ww, first, last - first + 1);
-    if (out_invalidate_flushed(&m, first, last)) stale = true;
-    for (uint64_t p = first; p <= last; ++p) bit_put(m.gpu_inv, p, true);
     for (uint64_t p = first; p <= last;) {
         const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (last + 1 - p));
         const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
+        m.gpu_inv[static_cast<size_t>(p >> 6)] |= mask;
         m.want[static_cast<size_t>(p >> 6)] &= ~mask;
         m.tv[static_cast<size_t>(p >> 6)] &= ~mask;
         p += hi - lo;
@@ -1747,18 +2303,28 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
 }
 
 void mirror_begin_submit(Frame& f, bool on) {
-    g_mirror_on = on && mirror_mode() != MirrorMode::Off;
+    g_mirror_on = on && mirror_mode() != MirrorMode::Off && mirror_cap_bytes() > 0;
     out_retire();
     out_log();
+    const uint32_t now = presents_now();
+    const bool new_present = now != g_sub_last_present;
+    if (new_present) { g_sub_last_present = now; g_sub_idx = 0; } else if (g_sub_idx < 255) ++g_sub_idx;
     if (!g_mirror_on) {
-        if (out_any()) out_flush(f.cb, 0, UINT64_MAX, kOutMirrorOff);   // draws of this submission read the pools: results go back first
+        if (out_any()) out_flush_non_shadow(f.cb, kOutMirrorOff);   // draws of this submission read the pools: mirror-chunk results go back first
+        if (new_present || nxrt::frame_limiter_loading()) g_arm_spent_ns = 0;
+        if (!g_mirrors.empty()) {
+            const uint64_t wseq = mem::ww::write_seq();
+            if (wseq != g_last_write_seq) {
+                g_last_write_seq = wseq;
+                for (Mirror* mp : g_mirrors)
+                    if (mem::ww::has_written(mp->ww)) absorb_writes(*mp, now);
+            }
+        }
         return;
     }
-    const uint32_t now = presents_now();
     g_mirror_clock_ms = mirror_clock_now();
     log_summary(now);
     ++g_want_fate[6];
-    if (now != g_sub_last_present) { g_sub_last_present = now; g_sub_idx = 0; } else if (g_sub_idx < 255) ++g_sub_idx;
 
     // Pass 1: clear per-submission hot-copy bits only on mirrors that actually had hot copies.
     for (Mirror* mp0 : g_tv_mirrors) {
@@ -1774,13 +2340,13 @@ void mirror_begin_submit(Frame& f, bool on) {
         if (g_last_evict_check_ms == 0 || (since >= 1000u && since < 0x80000000u)) {
             g_last_evict_check_ms = g_mirror_clock_ms;
             const int64_t press = mirror_pressure_percent();
-            const int pct = press > 0 ? gfx::video_usage_percent() : -1;
+            const MirrorPressure mp = press > 0 ? mirror_pressure(gfx::video_live_percent(), gfx::video_usage_percent(), static_cast<int>(press)) : MirrorPressure{};
             const uint64_t cap = mirror_cap_bytes();
-            if (press > 0 && pct >= std::max<int64_t>(press - 5, 1)) {
+            if (mp.proactive) {
                 g_evict_credit = std::min<uint64_t>(g_evict_credit + spare_release(), kMaxEvictCredit);
-                const uint32_t idle = pct >= 90 ? std::min<uint32_t>(evict_ms, 10000u) : evict_ms;
+                const uint32_t idle = mp.fast_idle ? std::min<uint32_t>(evict_ms, 10000u) : evict_ms;
                 const uint64_t vbudget = gfx::video_budget_bytes();
-                const int64_t want_pct = std::max<int64_t>(5, pct - std::max<int64_t>(press - 10, 0));
+                const int64_t want_pct = std::max<int64_t>(5, mp.pct - std::max<int64_t>(press - 10, 0));
                 const uint64_t target = std::min<uint64_t>(512ull << 20, std::max<uint64_t>(kChunkBytes, vbudget ? vbudget / 100 * static_cast<uint64_t>(want_pct) : kChunkBytes));
                 g_evict_credit = std::min<uint64_t>(g_evict_credit + mirror_evict_idle(target, idle, "pressure"), kMaxEvictCredit);
             } else {
@@ -1802,21 +2368,27 @@ void mirror_begin_submit(Frame& f, bool on) {
 
     uint64_t budget = kCopyBudget;
     bool barrier_done = false;
-    g_arm_spent_ns = 0;          // the arming budget is per submission (mirror_fill and mirror_span_written during recording count too)
+    // Per-frame arming budget during paced gameplay (frames can have 15+ submissions); per-submission during unpaced loads.
+    if (new_present || nxrt::frame_limiter_loading()) g_arm_spent_ns = 0;
 
     // Pass 3: hot-copy snapshots, visiting only mirrors with active sig_pages.
     if (hot_copy_on() && !g_sig_mirrors.empty()) {
-        const uint8_t sb = static_cast<uint8_t>(1u << std::min<uint32_t>(g_sub_idx, 7));
+        const uint32_t sb = uint32_t{1} << std::min<uint32_t>(g_sub_idx, 31);
         static std::vector<uint64_t> cand;
         size_t keep_m = 0;
         for (Mirror* mp : g_sig_mirrors) {
             Mirror& m = *mp;
             cand.clear();
+            constexpr uint32_t kSigAge = 600;   // presents not hot before a page leaves the hot-copy list
             size_t keep = 0;
+            const uint64_t m_base = reinterpret_cast<uint64_t>(m.pg->base);
             for (uint32_t p : m.sig_pages) {
                 if (!m.sig[p]) continue;
+                if (m.hot_until[p] <= now && now - m.hot_until[p] > kSigAge) { m.sig[p] = 0; continue; }
                 m.sig_pages[keep++] = p;
-                if (!(m.sig[p] & sb) || page_valid(m, p) || new_get(m, p) || m.hot_until[p] <= now || mem::ww::page_banned(m.ww, p)) continue;
+                if (!(m.sig[p] & sb) || page_valid(m, p) || new_get(m, p) || m.hot_until[p] <= now || mem::ww::page_banned(m.ww, p) ||
+                    out_shadow_overlaps_range(m_base + static_cast<uint64_t>(p) * kPageBytes, kPageBytes))
+                    continue;
                 cand.push_back(p);
             }
             m.sig_pages.resize(keep);
@@ -1847,7 +2419,11 @@ void mirror_begin_submit(Frame& f, bool on) {
             if (!g_copy_tmp.empty()) {
                 ++g_hotcopy_subs;
                 if (!barrier_done) {
-                    memory_barrier(f.cb);      // earlier GPU writes into the pools, and draws still reading the mirrors, come first
+                    // Earlier GPU writes into the pools, and draws still reading the mirrors, come before COPY.
+                    scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COPY_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                     barrier_done = true;
                 }
                 for (size_t i = 0; i < g_copy_tmp.size();) {
@@ -1911,7 +2487,11 @@ void mirror_begin_submit(Frame& f, bool on) {
         else m.in_want_list = false;
         if (g_copy_tmp.empty()) continue;
         if (!barrier_done) {
-            memory_barrier(f.cb);      // earlier GPU writes into the pools, and draws still reading the mirrors, come first
+            // Earlier GPU writes into the pools, and draws still reading the mirrors, come before COPY.
+            scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
             barrier_done = true;
         }
         // the source is the pool's own buffer: the copy reads what the CPU and earlier GPU work left in the pages. The runs are in pool
@@ -1933,7 +2513,7 @@ void mirror_begin_submit(Frame& f, bool on) {
         b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
         b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.memoryBarrierCount = 1;
         di.pMemoryBarriers = &b;
@@ -1976,13 +2556,16 @@ struct OutEntry {
     VkDeviceSize size = 0;
     Mirror* m = nullptr;
     uint64_t first = 0, last = 0;       // pool pages it touches
-    VkBuffer mbuf = VK_NULL_HANDLE;     // its place in the copy
+    VkBuffer mbuf = VK_NULL_HANDLE;     // its place in the copy (mirror chunk or g_shadows buffer)
     VkDeviceSize moff = 0;
     VkBuffer hbuf = VK_NULL_HANDLE;     // its place in the pool's own buffer
     VkDeviceSize hoff = 0;
-    bool pending = false;               // written by the submission being recorded
-    bool guarded = false;               // its pages are guarded
+    bool pending = false;               // written by the submission being recorded (or deferred in active frame batch)
+    bool guarded = false;               // its pages are guarded (PAGE_NOACCESS)
     bool mirror_stale = false;          // a later host-only GPU write overwrote pages after out_flush: keep guard until retirement, do not serve/re-arm mirror
+    bool is_shadow = false;             // true: mbuf is a g_shadows buffer covering [addr, addr + size); false: Mirror chunk
+    bool batched = false;               // true: unguarded shadow deferred across submits in g->batch until flush_batch()
+    uint64_t first_serial = 0;          // serial that first created this entry (for replay_abort_submit cleanup)
     uint64_t serial = 0;                // the submission whose result the copy holds (0: only the one being recorded)
     uint64_t flushed = 0;               // a copy-back is recorded in this submission: the guard goes when it completes
 };
@@ -1991,6 +2574,8 @@ std::mutex g_out_mu;                    // g_out, g_out_mirrors; never held whil
 std::vector<OutEntry> g_out;
 std::vector<Mirror*> g_out_mirrors;
 std::atomic<size_t> g_out_n{0};
+std::atomic<size_t> g_out_shadow_n{0};  // live non-stale shadow entries (fast gate for resolve_read / out_shadow_span)
+std::atomic<size_t> g_out_batched_n{0}; // entries deferred awaiting flush_batch()
 std::atomic<uint64_t> g_out_lo{UINT64_MAX}, g_out_hi{0};   // address bounds of the entries (render thread; a quick filter)
 
 // An entry copies into b (a pool import, or a copy buffer standing in for one: retry_imports keeps that one while this holds).
@@ -2076,12 +2661,13 @@ bool overlaps(const OutEntry& e, uint64_t lo, uint64_t hi) {      // page granul
 // After entries of m covering [first, last] were removed or changed (lock held): pages no non-stale entry covers any more are not newer
 // in the copy; pages no guarded entry covers lose their guard.
 void settle(Mirror* m, uint64_t first, uint64_t last) {
+    if (!m) return;
     const uint64_t n = last - first + 1;
-    std::vector<uint8_t> cov(static_cast<size_t>(n), 0);     // 1: some non-stale entry, 2: some guarded entry
+    std::vector<uint8_t> cov(static_cast<size_t>(n), 0);     // 1: some non-stale mirror-chunk entry, 2: some guarded entry
     for (const OutEntry& e : g_out) {
         if (e.m != m || e.last < first || e.first > last) continue;
         const uint64_t a = std::max(e.first, first), b = std::min(e.last, last);
-        const uint8_t bits = static_cast<uint8_t>((e.mirror_stale ? 0 : 1) | (e.guarded ? 2 : 0));
+        const uint8_t bits = static_cast<uint8_t>(((!e.mirror_stale && !e.is_shadow) ? 1 : 0) | (e.guarded ? 2 : 0));
         for (uint64_t p = a; p <= b; ++p) cov[static_cast<size_t>(p - first)] |= bits;
     }
     for (uint64_t p = first; p <= last; ++p)
@@ -2097,13 +2683,28 @@ void settle(Mirror* m, uint64_t first, uint64_t last) {
 
 void recompute_bounds() {
     uint64_t lo = UINT64_MAX, hi = 0;
-    for (const OutEntry& e : g_out) { lo = std::min(lo, e.addr); hi = std::max(hi, e.addr + e.size); }
+    size_t sh_n = 0, batch_n = 0;
+    for (const OutEntry& e : g_out) {
+        lo = std::min(lo, e.addr);
+        hi = std::max(hi, e.addr + e.size);
+        if (e.is_shadow && !e.mirror_stale && (!e.flushed || e.pending)) ++sh_n;
+        if (e.batched) ++batch_n;
+    }
     g_out_lo.store(lo, std::memory_order_relaxed);
     g_out_hi.store(hi, std::memory_order_relaxed);
+    g_out_shadow_n.store(sh_n, std::memory_order_release);
+    g_out_batched_n.store(batch_n, std::memory_order_release);
     g_out_n.store(g_out.size(), std::memory_order_release);
 }
 
-void copy_barrier_in(VkCommandBuffer cb) { memory_barrier(cb); }   // the writes of the results (and anything earlier) before the copies
+void copy_barrier_in(VkCommandBuffer cb) {
+    // Earlier writes to mbuf (compute/draw/transfer) and earlier reads of hbuf must complete before COPY reads mbuf and writes hbuf.
+    // Narrow dst=COPY avoids stalling unrelated graphics/compute stages while keeping tracked dispatch barriers accurate.
+    scoped_barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+}
 
 void copy_barrier_host(VkCommandBuffer cb) {                         // the copies before everything after, the host's reads included
     VkMemoryBarrier2 b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -2139,7 +2740,7 @@ void remove_entries(std::vector<size_t> idx) {
     std::vector<Span> spans;
     for (size_t k = idx.size(); k-- > 0;) {
         const OutEntry& e = g_out[idx[k]];
-        spans.push_back({e.m, e.first, e.last});
+        if (e.m) spans.push_back({e.m, e.first, e.last});
         g_out.erase(g_out.begin() + static_cast<std::ptrdiff_t>(idx[k]));
     }
     for (const Span& s : spans) settle(s.m, s.first, s.last);
@@ -2156,35 +2757,61 @@ bool out_lazy() {
 }
 
 bool out_any() { return g_out_n.load(std::memory_order_acquire) != 0; }
+bool out_has_shadows() { return g_out_shadow_n.load(std::memory_order_acquire) != 0; }
+bool out_has_batched() { return g_out_batched_n.load(std::memory_order_acquire) != 0; }
+bool out_uses_buffer_live(VkBuffer buf) { return out_uses_mirror_buffer(buf); }
 
 uint64_t out_bytes_total() {
     return g_ob_end.load(std::memory_order_relaxed) + g_ob_gpu.load(std::memory_order_relaxed) + g_ob_fault.load(std::memory_order_relaxed) +
            g_ob_inval.load(std::memory_order_relaxed);
 }
 
-bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff, const BufRef& host) {
+bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff, const BufRef& host, bool is_shadow, bool allow_watch) {
     if (!size || !host.ok) return false;
     const PoolHit hit = pool_lookup(addr);
-    Mirror* m = hit.pool && hit.pool->gpu ? hit.pool->gpu->mirror : nullptr;
+    Mirror* m = (!is_shadow || allow_watch) && hit.pool && hit.pool->gpu ? hit.pool->gpu->mirror : nullptr;
+    if (is_shadow && m && !m->watch_only) {
+        const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base);
+        const uint64_t first = (addr - base) / kPageBytes;
+        const uint64_t last = std::min<uint64_t>((addr + size - 1 - base) / kPageBytes, m->npages - 1);
+        const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+        for (size_t ci = static_cast<size_t>(first / chunk_pages); ci <= static_cast<size_t>(last / chunk_pages) && ci < m->chunks.size(); ++ci)
+            if (m->chunks[ci].buffer) { m = nullptr; break; }
+    }
     std::lock_guard<std::mutex> lk(g_out_mu);
-    // Entries are unique by (addr, size, m) (only this function adds them), so a remembered index that still matches is the entry the walk
-    // would find. Draws add the same ranges again and again; the walk over ~160 entries was ~3 % of the render thread (notes/rt.md).
+    // Entries are unique by (addr, size, is_shadow) (only this function adds them), so a remembered index that still matches is the entry
+    // the walk would find. Draws add the same ranges again and again; the walk over ~160 entries was ~3 % of the render thread (notes/rt.md).
     static size_t recent[64];                                            // direct mapped by the range
     static bool recent_init = false;
     if (!recent_init) { std::fill(std::begin(recent), std::end(recent), SIZE_MAX); recent_init = true; }
     size_t& memo = recent[((addr >> 8) ^ (size * 0x9e3779b97f4a7c15ull >> 40)) % 64];
     auto again = [&](OutEntry& e) {
-        if (e.flushed && !e.pending) { ++g_out_gen; out_grew(e.addr, e.size); }   // live again (out_overlaps); a result written again changes nothing there
+        const bool was_inactive = (e.flushed && !e.pending) || e.mirror_stale;
         e.pending = true;
+        // Preserve e.batched when already set by an earlier unsubmitted command buffer in g->batch:
+        // if flush_batch() fires mid-submission (e.g., sparse bind), out_flush_batched still copies the prior submission's result.
         e.mirror_stale = false;
         e.mbuf = mbuf; e.moff = moff; e.hbuf = host.buffer; e.hoff = host.offset;
-        if (m) bits_set(m->gpu_new.get(), e.first, e.last, true);        // a copy-back recorded earlier in this submission cleared them
+        if (!e.guarded && m != e.m) {
+            e.m = m;
+            if (m) {
+                const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base);
+                e.first = (addr - base) / kPageBytes;
+                e.last = std::min<uint64_t>((addr + size - 1 - base) / kPageBytes, m->npages - 1);
+            } else {
+                e.first = e.last = 0;
+            }
+        }
+        if (e.m && !is_shadow) bits_set(e.m->gpu_new.get(), e.first, e.last, true);        // a copy-back recorded earlier in this submission cleared them
+        if (was_inactive) { ++g_out_gen; out_grew(e.addr, e.size); }   // live again (out_overlaps)
+        if (was_inactive) recompute_bounds();
         return true;
     };
-    if (memo < g_out.size() && g_out[memo].addr == addr && g_out[memo].size == size && g_out[memo].m == m) return again(g_out[memo]);
+    if (memo < g_out.size() && g_out[memo].addr == addr && g_out[memo].size == size && g_out[memo].is_shadow == is_shadow)
+        return again(g_out[memo]);
     for (size_t i = 0; i < g_out.size(); ++i) {
         OutEntry& e = g_out[i];
-        if (e.addr == addr && e.size == size && e.m == m) {
+        if (e.addr == addr && e.size == size && e.is_shadow == is_shadow) {
             memo = i;
             return again(e);
         }
@@ -2193,11 +2820,13 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     e.addr = addr; e.size = size; e.m = m;
     e.mbuf = mbuf; e.moff = moff; e.hbuf = host.buffer; e.hoff = host.offset;
     e.pending = true;
+    e.is_shadow = is_shadow;
+    e.first_serial = current_serial();
     if (m) {
         const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base);
         e.first = (addr - base) / kPageBytes;
         e.last = std::min<uint64_t>((addr + size - 1 - base) / kPageBytes, m->npages - 1);
-        bits_set(m->gpu_new.get(), e.first, e.last, true);
+        if (!is_shadow) bits_set(m->gpu_new.get(), e.first, e.last, true);
     }
     g_out.push_back(e);
     memo = g_out.size() - 1;
@@ -2205,11 +2834,12 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     out_grew(addr, size);
     g_out_lo.store(std::min(g_out_lo.load(std::memory_order_relaxed), addr), std::memory_order_relaxed);
     g_out_hi.store(std::max(g_out_hi.load(std::memory_order_relaxed), addr + size), std::memory_order_relaxed);
+    if (is_shadow) g_out_shadow_n.fetch_add(1, std::memory_order_release);
     g_out_n.store(g_out.size(), std::memory_order_release);
     return false;
 }
 
-bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* off) {
+bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* off, bool* is_shadow, bool* has_watch) {
     if (!out_any()) return false;
     std::lock_guard<std::mutex> lk(g_out_mu);
     for (const OutEntry& e : g_out)
@@ -2217,65 +2847,152 @@ bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* of
             // a copy-back recorded in this submission (flushed) leaves the copy as current as the pool unless a later host write invalidated it
             *buf = e.mbuf;
             *off = e.moff;
+            if (is_shadow) *is_shadow = e.is_shadow;
+            if (has_watch) *has_watch = e.m != nullptr;
             return true;
         }
     return false;
+}
+
+namespace {
+constexpr size_t kOutBloomWords = 512;
+constexpr uint64_t kOutBloomMaxPages = 8192;
+struct OutLiveSpan {
+    uint64_t addr = 0, size = 0;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceSize off = 0;
+    bool is_shadow = false;
+};
+struct OutOverlapCache {
+    uint64_t gen = ~0ull;
+    uint64_t bloom[kOutBloomWords] = {};
+    std::vector<uint64_t> a0, a1max;
+    std::vector<std::pair<uint64_t, uint64_t>> iv;
+    std::vector<OutLiveSpan> live;
+    uint64_t sh_lo = UINT64_MAX, sh_hi = 0;
+    bool has_shadows = false;
+    OutOverlapSnap snap;
+};
+const OutOverlapSnap& out_cache_snap_fill(OutOverlapCache& oc) {
+    const uint64_t cur = g_out_gen.load(std::memory_order_acquire);
+    if (oc.gen != cur) {
+        std::lock_guard<std::mutex> lk(g_out_mu);
+        oc.iv.clear();
+        oc.live.clear();
+        oc.sh_lo = UINT64_MAX;
+        oc.sh_hi = 0;
+        oc.has_shadows = false;
+        for (const OutEntry& e : g_out) {
+            if (!e.flushed || e.pending) {
+                const uint64_t iv_lo = e.is_shadow ? e.addr : (e.addr & ~(kPageBytes - 1));
+                const uint64_t iv_hi = e.is_shadow
+                    ? (e.size >= UINT64_MAX - e.addr ? UINT64_MAX : e.addr + e.size)
+                    : ((e.addr + e.size + kPageBytes - 1) & ~(kPageBytes - 1));
+                oc.iv.emplace_back(iv_lo, iv_hi);
+                if (!e.mirror_stale && e.mbuf) {
+                    oc.live.push_back(OutLiveSpan{e.addr, e.size, e.mbuf, e.moff, e.is_shadow});
+                    if (e.is_shadow) {
+                        oc.has_shadows = true;
+                        oc.sh_lo = std::min(oc.sh_lo, e.addr);
+                        oc.sh_hi = std::max(oc.sh_hi, e.addr + e.size);
+                    }
+                }
+            }
+        }
+        std::sort(oc.iv.begin(), oc.iv.end());
+        oc.a0.resize(oc.iv.size());
+        oc.a1max.resize(oc.iv.size());
+        uint64_t m = 0;
+        for (size_t i = 0; i < oc.iv.size(); ++i) {
+            oc.a0[i] = oc.iv[i].first;
+            m = std::max(m, oc.iv[i].second);
+            oc.a1max[i] = m;
+        }
+        std::memset(oc.bloom, 0, sizeof oc.bloom);
+        bool bloom_valid = true;
+        uint64_t pages = 0;
+        for (const auto& r : oc.iv) {
+            const uint64_t p0 = r.first & ~(kPageBytes - 1);
+            const uint64_t p1 = r.second >= UINT64_MAX - (kPageBytes - 1) ? UINT64_MAX : (r.second + kPageBytes - 1) & ~(kPageBytes - 1);
+            pages += (p1 - p0) / kPageBytes;
+            if (pages > kOutBloomMaxPages) { bloom_valid = false; break; }
+            for (uint64_t pa = p0; pa < p1; pa += kPageBytes) {
+                const size_t h = static_cast<size_t>(((pa >> 12) * 0x9e3779b97f4a7c15ull) >> 49);
+                oc.bloom[h >> 6] |= uint64_t{1} << (h & 63);
+            }
+        }
+        oc.gen = g_out_gen.load(std::memory_order_relaxed);
+        oc.snap.gen = oc.gen;
+        oc.snap.lo = oc.iv.empty() ? 0 : oc.a0.front();
+        oc.snap.hi = m;
+        oc.snap.bloom_valid = bloom_valid;
+        oc.snap.bloom = oc.bloom;
+        oc.snap.a0 = oc.a0.data();
+        oc.snap.a1max = oc.a1max.data();
+        oc.snap.count = oc.a0.size();
+    }
+    return oc.snap;
+}
+OutOverlapCache g_out_rt_cache;   // render-thread non-TLS cache (avoids Windows DLL TLS lookup on every draw)
+const OutOverlapSnap& out_cache_snap() {
+    thread_local OutOverlapCache oc;
+    return out_cache_snap_fill(oc);
+}
+bool out_shadow_overlaps_range(uint64_t addr, uint64_t size) {
+    if (!size || !g_out_shadow_n.load(std::memory_order_acquire)) return false;
+    out_cache_snap_fill(g_out_rt_cache);
+    if (!g_out_rt_cache.has_shadows) return false;
+    if (addr >= g_out_rt_cache.sh_hi) return false;
+    if (size < UINT64_MAX - addr && addr + size <= g_out_rt_cache.sh_lo) return false;
+    for (const OutLiveSpan& s : g_out_rt_cache.live)
+        if (s.is_shadow && shadow_bytes_overlap(s.addr, s.size, addr, size)) return true;
+    return false;
+}
+}  // namespace
+
+const OutOverlapSnap* out_overlap_snap() {
+    if (!out_any()) return nullptr;
+    return &out_cache_snap_fill(g_out_rt_cache);
+}
+
+bool out_shadow_span(uint64_t addr, uint64_t size, VkBuffer* buf, VkDeviceSize* off, VkDeviceSize* avail,
+                     VkDeviceSize align, bool require_exact) {
+    if (!size || !g_out_shadow_n.load(std::memory_order_acquire)) return false;
+    out_cache_snap_fill(g_out_rt_cache);
+    if (!g_out_rt_cache.has_shadows) return false;
+    if (addr < g_out_rt_cache.sh_lo || addr >= g_out_rt_cache.sh_hi) return false;
+    const size_t n = g_out_rt_cache.live.size();
+    size_t hit = SIZE_MAX;
+    for (size_t i = 0; i < n; ++i) {
+        const OutLiveSpan& s = g_out_rt_cache.live[i];
+        if (!s.is_shadow) continue;
+        if (shadow_range_servable(s.addr, s.size, addr, size, align, require_exact)) {
+            hit = i;
+            break;
+        }
+    }
+    if (hit == SIZE_MAX) return false;
+    // Ensure no other live OutEntry conflicts with [addr, addr + size) (exact byte overlap for other shadows so
+    // disjoint adjacent shadows sharing a 4 KiB boundary page can still be read directly; page-granular for mirror chunks).
+    for (size_t i = 0; i < n; ++i) {
+        if (i == hit) continue;
+        const OutLiveSpan& o = g_out_rt_cache.live[i];
+        const bool conflict = o.is_shadow ? shadow_bytes_overlap(o.addr, o.size, addr, size)
+                                          : shadow_pages_overlap(o.addr, o.size, addr, size, kPageBytes);
+        if (conflict) return false;
+    }
+    const OutLiveSpan& s = g_out_rt_cache.live[hit];
+    if (buf) *buf = s.buf;
+    if (off) *off = s.off + (addr - s.addr);
+    if (avail) *avail = (s.addr + s.size) - addr;
+    return true;
 }
 
 bool out_overlaps(uint64_t addr, uint64_t size) {
     if (!out_any() || !size) return false;
     const uint64_t lo = addr & ~(kPageBytes - 1), hi = size >= UINT64_MAX - addr ? UINT64_MAX : (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
     if (hi <= (g_out_lo.load(std::memory_order_relaxed) & ~(kPageBytes - 1)) || lo >= g_out_hi.load(std::memory_order_relaxed) + kPageBytes) return false;
-    // The live entries (not copied back, or written again) as page ranges sorted by start, with the running maximum of their ends: a binary
-    // search instead of a walk over every held result for every buffer a draw binds (the walk was 15 % of the render thread in Dagsion
-    // with about 160 results held, notes/pacing.md). Rebuilt when g_out_gen moved. The index is per thread and searched without the lock
-    // (the lock on every query was ~3 % of the render thread, notes/perf.md); a change right after the check is the same as one right after
-    // the lock was released.
-    thread_local uint64_t gen = ~0ull;
-    thread_local std::vector<uint64_t> a0, a1max;
-    thread_local std::vector<std::pair<uint64_t, uint64_t>> iv;
-    // The live pages hashed into 2^15 bits: a query of a few pages whose bits are all clear holds no result (the common answer; rt agent,
-    // notes/rt.md). Empty when the live entries span too many pages to say anything.
-    constexpr size_t kBloomWords = 512;
-    constexpr uint64_t kBloomMaxPages = 8192;
-    thread_local std::vector<uint64_t> bloom;
-    auto bloom_bit = [](uint64_t page_addr) { return static_cast<size_t>(((page_addr >> 12) * 0x9e3779b97f4a7c15ull) >> 49); };
-    if (gen != g_out_gen.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(g_out_mu);
-        iv.clear();
-        for (const OutEntry& e : g_out)
-            if (!e.flushed || e.pending) iv.emplace_back(e.addr & ~(kPageBytes - 1), (e.addr + e.size + kPageBytes - 1) & ~(kPageBytes - 1));
-        std::sort(iv.begin(), iv.end());
-        a0.resize(iv.size());
-        a1max.resize(iv.size());
-        uint64_t m = 0;
-        for (size_t i = 0; i < iv.size(); ++i) {
-            a0[i] = iv[i].first;
-            m = std::max(m, iv[i].second);
-            a1max[i] = m;
-        }
-        bloom.assign(kBloomWords, 0);
-        uint64_t pages = 0;
-        for (const auto& r : iv) {
-            pages += (r.second - r.first) / kPageBytes;
-            if (pages > kBloomMaxPages) { bloom.clear(); break; }
-            for (uint64_t pa = r.first; pa < r.second; pa += kPageBytes) {
-                const size_t h = bloom_bit(pa);
-                bloom[h >> 6] |= uint64_t{1} << (h & 63);
-            }
-        }
-        gen = g_out_gen.load(std::memory_order_relaxed);
-    }
-    if (!bloom.empty() && hi - lo <= 16 * kPageBytes) {
-        bool any = false;
-        for (uint64_t pa = lo; pa < hi && !any; pa += kPageBytes) {
-            const size_t h = bloom_bit(pa);
-            any = (bloom[h >> 6] >> (h & 63)) & 1;
-        }
-        if (!any) return false;
-    }
-    const size_t k = static_cast<size_t>(std::lower_bound(a0.begin(), a0.end(), hi) - a0.begin());   // the entries that start below hi
-    return k > 0 && a1max[k - 1] > lo;
+    return out_snap_overlaps(out_cache_snap(), addr, size);
 }
 
 uint64_t out_gen() { return g_out_gen.load(std::memory_order_acquire); }
@@ -2293,13 +3010,17 @@ bool out_clear_since(uint64_t addr, uint64_t size, uint64_t gen) {
     return true;
 }
 
-bool out_servable(uint64_t addr, uint64_t size) {
-    if (!out_lazy() || !g_mirror_on || !size) return false;
+bool out_servable(uint64_t addr, uint64_t size, VkDeviceSize align, bool require_exact_shadow) {
+    if (!size) return false;
+    if (out_shadow_span(addr, size, nullptr, nullptr, nullptr, align, require_exact_shadow)) return true;
+    if (!out_lazy() || !g_mirror_on) return false;
+    // A mirror chunk cannot serve a range that overlaps an unflushed held shadow (out_shadow_span already failed above).
+    if (out_shadow_overlaps_range(addr, size)) return false;
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
     const BufRef r = resolve_in_pool(addr, size, &mp, &pg, &poff);
-    if (!r.ok || !pg || !pg->mirror) return false;
+    if (!r.ok || !pg || !pg->mirror || pg->mirror->watch_only) return false;
     const Mirror& m = *pg->mirror;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
@@ -2308,37 +3029,82 @@ bool out_servable(uint64_t addr, uint64_t size) {
     return range_valid(m, first, last - first + 1) || new_servable(m, first, last);
 }
 
-uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
+namespace {
+void mirror_invalidate_allocated_chunks(uint64_t gpu_address, uint64_t size) {
+    if (!g_mirror_on || !size) return;
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
+    if (!out.ok || !pg || !pg->mirror || pg->mirror->watch_only) return;
+    Mirror& m = *pg->mirror;
+    const uint64_t first = poff / kPageBytes;
+    const uint64_t last = std::min<uint64_t>((poff + size - 1) / kPageBytes, m.npages - 1);
+    if (first > last) return;
+    const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+    const size_t c0 = static_cast<size_t>(first / chunk_pages);
+    const size_t c1 = static_cast<size_t>(last / chunk_pages);
+    for (size_t ci = c0; ci <= c1 && ci < m.chunks.size(); ++ci) {
+        if (!m.chunks[ci].buffer) continue;
+        const uint64_t p0 = std::max(first, static_cast<uint64_t>(ci) * chunk_pages);
+        const uint64_t p1 = std::min(last, (static_cast<uint64_t>(ci) + 1) * chunk_pages - 1);
+        if (p0 > p1) continue;
+        mem::ww::invalidate(m.ww, p0, p1 - p0 + 1);
+        for (uint64_t p = p0; p <= p1;) {
+            const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (p1 + 1 - p));
+            const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
+            m.tv[static_cast<size_t>(p >> 6)] &= ~mask;
+            p += hi - lo;
+        }
+    }
+}
+
+enum class OutFilter { All, NonShadowOnly, ShadowsOnly };
+
+uint64_t out_flush_impl(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why, OutFilter filter) {
     if (!out_any()) return 0;
+    if (filter == OutFilter::ShadowsOnly && !g_out_shadow_n.load(std::memory_order_acquire)) return 0;
     const uint64_t lo = size == UINT64_MAX ? 0 : addr & ~(kPageBytes - 1);
     const uint64_t hi = size == UINT64_MAX || size >= UINT64_MAX - addr ? UINT64_MAX : (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
     const uint64_t cur = current_serial();
-    std::vector<std::pair<uint64_t, uint64_t>> rearm;     // results copied back in queue order: tracked again (mirror_span_written)
+    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm, shadow_flushed;
     uint64_t bytes = 0;
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
-        const OutChanged changed;
         std::vector<size_t> idx, gone;
         for (size_t i = 0; i < g_out.size(); ++i) {
             const OutEntry& e = g_out[i];
+            if (filter == OutFilter::NonShadowOnly && e.is_shadow) continue;
+            if (filter == OutFilter::ShadowsOnly && !e.is_shadow) continue;
             if (e.flushed && !e.pending) continue;          // copied back already in this submission, nothing newer since
-            if (overlaps(e, lo, hi)) idx.push_back(i);
+            const bool hit = size == UINT64_MAX
+                ? true
+                : ((e.is_shadow && filter != OutFilter::ShadowsOnly)
+                       ? shadow_bytes_overlap(e.addr, e.size, addr, size)
+                       : overlaps(e, lo, hi));
+            if (hit) idx.push_back(i);
         }
         if (idx.empty()) return 0;
+        const OutChanged changed;
         bytes = record_copies(cb, idx);
         for (size_t i : idx) {
             OutEntry& e = g_out[i];
-            if (e.guarded) {                                // the CPU may still read old bytes until the copy has run: guarded until then;
+            if (e.is_shadow && g_mirror_on) shadow_flushed.emplace_back(e.addr, e.size);
+            if (e.guarded || e.batched) {                   // guarded: keep until retired; batched: keep e.batched in case flush_batch() fires mid-submission
                 e.pending = false;                          // the copy stays as current as the pool for it (gpu_new kept until retired)
                 e.flushed = cur;
             } else {
-                rearm.emplace_back(e.addr, e.size);
+                if (e.is_shadow) { if (e.m) shadow_rearm.emplace_back(e.addr, e.size); }
+                else rearm.emplace_back(e.addr, e.size);
                 gone.push_back(i);
             }
         }
         remove_entries(gone);
+        if (gone.empty()) recompute_bounds();
     }
+    for (const auto& r : shadow_flushed) mirror_invalidate_allocated_chunks(r.first, r.second);
     for (const auto& r : rearm) mirror_span_written(r.first, r.second);
+    for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
     (why == kOutSubmitEnd ? g_ob_end : g_ob_gpu).fetch_add(bytes, std::memory_order_relaxed);
     if (why != kOutSubmitEnd) g_on_gpu_flush.fetch_add(1, std::memory_order_relaxed);
     const int w = why >= 0 && why < kOutWhyCount ? why : kOutGpuReader;
@@ -2346,27 +3112,86 @@ uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
     g_why_n[w].fetch_add(1, std::memory_order_relaxed);
     return bytes;
 }
+}  // namespace
 
-void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
+uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
+    return out_flush_impl(cb, addr, size, why, OutFilter::All);
+}
+
+uint64_t out_flush_shadows(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
+    return out_flush_impl(cb, addr, size, why, OutFilter::ShadowsOnly);
+}
+
+void out_flush_non_shadow(VkCommandBuffer cb, int why) {
+    out_flush_impl(cb, 0, UINT64_MAX, why, OutFilter::NonShadowOnly);
+}
+
+void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer) {
     if (!out_any()) return;
-    std::vector<std::pair<uint64_t, uint64_t>> rearm;
+    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm, shadow_flushed;
+    const uint32_t now = presents_now();
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
         const OutChanged changed;
+        // Reserve upfront before mutating any OutEntry so std::bad_alloc cannot abort mid-loop leaving mutated state.
+        const size_t n = g_out.size();
         std::vector<size_t> eager, gone;
-        for (size_t i = 0; i < g_out.size(); ++i) {
+        eager.reserve(n);
+        gone.reserve(n);
+        rearm.reserve(n);
+        shadow_rearm.reserve(n);
+        if (g_mirror_on) shadow_flushed.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
             OutEntry& e = g_out[i];
-            if (!e.pending) continue;
+            if (!e.pending) {
+                if (e.batched) {
+                    if (e.flushed) {
+                        // Already flushed earlier in this submission (which joins the same batch as the earlier batched submit):
+                        // do not copy again; drop once unguarded.
+                        e.batched = false;
+                        if (!e.guarded) gone.push_back(i);
+                    } else if (!allow_batch_defer) {
+                        // Final submission of the batch: flush previously batched shadows inside cb instead of allocating a flush cb.
+                        e.batched = false;
+                        eager.push_back(i);
+                    }
+                }
+                continue;
+            }
             bool hold = out_lazy() && e.m && e.m->ww;
-            if (hold && bits_any(e.m->cpu_read.get(), e.first, e.last)) { hold = false; g_on_eager_read.fetch_add(1, std::memory_order_relaxed); }
-            else if (hold && !e.guarded && !mem::ww::guard(e.m->ww, e.first, e.last - e.first + 1)) { hold = false; g_on_eager_noguard.fetch_add(1, std::memory_order_relaxed); }
+            if (hold) {
+                for (uint64_t p = e.first; p <= e.last; ++p) {
+                    if (e.m->hot_until[static_cast<size_t>(p)] > now) {
+                        hold = false;
+                        g_on_eager_noguard.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            if (hold && (bits_any(e.m->cpu_read.get(), e.first, e.last) ||
+                         (e.size <= 65536 && e.m->cpu_faults.load(std::memory_order_relaxed) >= 2))) {
+                hold = false;
+                g_on_eager_read.fetch_add(1, std::memory_order_relaxed);
+            } else if (hold && !e.guarded && !mem::ww::guard(e.m->ww, e.first, e.last - e.first + 1)) {
+                hold = false;
+                g_on_eager_noguard.fetch_add(1, std::memory_order_relaxed);
+            }
             if (hold) {
                 e.guarded = true;
                 e.pending = false;
+                e.batched = false;
                 e.serial = serial;
                 e.flushed = 0;
                 g_on_deferred.fetch_add(1, std::memory_order_relaxed);
+            } else if (allow_batch_defer && e.is_shadow && !e.guarded) {
+                // Frame-batched unguarded shadow (e.g., Linux AMD submit_batch = frame): keep live across
+                // submissions in g->batch and copy back once right before flush_batch() / present submits it.
+                e.pending = false;
+                e.batched = true;
+                e.serial = serial;
+                e.flushed = 0;
             } else {
+                e.batched = false;
                 eager.push_back(i);
             }
         }
@@ -2375,18 +3200,84 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial) {
         for (size_t i : eager) {
             OutEntry& e = g_out[i];
             e.pending = false;
+            if (e.is_shadow && g_mirror_on) shadow_flushed.emplace_back(e.addr, e.size);
             if (e.guarded) { e.flushed = serial; e.serial = serial; }   // guarded from before: the guard goes when this submission is done
-            else { rearm.emplace_back(e.addr, e.size); gone.push_back(i); }
+            else {
+                if (e.is_shadow) { if (e.m) shadow_rearm.emplace_back(e.addr, e.size); }
+                else rearm.emplace_back(e.addr, e.size);
+                gone.push_back(i);
+            }
         }
         remove_entries(gone);
+        if (gone.empty()) recompute_bounds();
     }
+    for (const auto& r : shadow_flushed) mirror_invalidate_allocated_chunks(r.first, r.second);
     for (const auto& r : rearm) mirror_span_written(r.first, r.second);
+    for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
+}
+
+bool out_record_batched(VkCommandBuffer cb, uint64_t* out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!out_has_batched()) return false;
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    std::vector<size_t> idx;
+    for (size_t i = 0; i < g_out.size(); ++i)
+        if (g_out[i].batched) idx.push_back(i);
+    if (idx.empty()) return false;
+    const uint64_t bytes = record_copies(cb, idx);
+    if (out_bytes) *out_bytes = bytes;
+    return true;
+}
+
+void out_commit_batched(uint64_t bytes) {
+    if (!out_has_batched()) return;
+    std::vector<std::pair<uint64_t, uint64_t>> shadow_rearm;
+    {
+        std::lock_guard<std::mutex> lk(g_out_mu);
+        const OutChanged changed;
+        std::vector<size_t> gone;
+        for (size_t i = 0; i < g_out.size(); ++i) {
+            OutEntry& e = g_out[i];
+            if (!e.batched) continue;
+            e.batched = false;
+            if (!e.pending && !e.guarded) {
+                if (e.is_shadow && e.m) shadow_rearm.emplace_back(e.addr, e.size);
+                gone.push_back(i);
+            }
+        }
+        g_ob_end.fetch_add(bytes, std::memory_order_relaxed);
+        remove_entries(gone);
+        if (gone.empty()) recompute_bounds();
+    }
+    for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
+}
+
+void out_abort_serial(uint64_t serial) {
+    if (!serial || !out_any()) return;
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    const OutChanged changed;
+    std::vector<size_t> gone;
+    for (size_t i = 0; i < g_out.size(); ++i) {
+        OutEntry& e = g_out[i];
+        if (e.first_serial == serial) {
+            // Remove unconditionally even if out_end_submit already transitioned this newly-created entry
+            // to guarded or batched before throwing; remove_entries() settles and unguards its pages.
+            e.guarded = false;
+            e.batched = false;
+            gone.push_back(i);
+        } else {
+            if (e.pending) e.pending = false;
+            if (e.flushed == serial) e.flushed = 0;
+        }
+    }
+    remove_entries(gone);
+    if (gone.empty()) recompute_bounds();
 }
 
 void out_retire() {
     if (!out_any()) return;
     const uint64_t done = poll_completed();
-    std::vector<std::pair<uint64_t, uint64_t>> rearm;
+    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm;
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
         const OutChanged changed;
@@ -2395,37 +3286,50 @@ void out_retire() {
             OutEntry& e = g_out[i];
             if (!e.flushed || e.pending || e.flushed > done) continue;
             e.guarded = false;
-            if (!e.mirror_stale) rearm.emplace_back(e.addr, e.size);
+            if (!e.mirror_stale) {
+                if (e.is_shadow) { if (e.m) shadow_rearm.emplace_back(e.addr, e.size); }
+                else rearm.emplace_back(e.addr, e.size);
+            }
             gone.push_back(i);
         }
         remove_entries(gone);
     }
     for (const auto& r : rearm) mirror_span_written(r.first, r.second);
+    for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
 }
 
-// A GPU write to pool/host memory overwrote pages [first, last] of m after an earlier out_flush kept guarded entries for retirement:
+// A GPU write to pool/host memory overwrote [addr, addr + size) after an earlier out_flush kept guarded or batched entries:
 // mark those flushed entries mirror-stale and clear their gpu_new bits so neither out_exact(), resolve_read(), nor out_retire() serves
-// or re-arms stale mirror bytes, while preserving their PAGE_NOACCESS guard until the flushed submission completes.
-bool out_invalidate_flushed(Mirror* m, uint64_t first, uint64_t last) {
-    if (!m || !out_any() || !bits_any(m->gpu_new.get(), first, last)) return false;
+// or re-arms stale bytes, while preserving their PAGE_NOACCESS guard until the flushed submission completes.
+bool out_invalidate_flushed_range(uint64_t addr, uint64_t size) {
+    if (!size || !out_any()) return false;
+    const uint64_t lo = addr & ~(kPageBytes - 1);
+    const uint64_t hi = size >= UINT64_MAX - addr ? UINT64_MAX : (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
+    if (hi <= (g_out_lo.load(std::memory_order_relaxed) & ~(kPageBytes - 1)) || lo >= g_out_hi.load(std::memory_order_relaxed) + kPageBytes)
+        return false;
     std::lock_guard<std::mutex> lk(g_out_mu);
-    uint64_t s0 = UINT64_MAX, s1 = 0;
+    struct Span { Mirror* m; uint64_t first, last; };
+    std::vector<Span> settle_spans;
+    bool any_stale = false;
     for (OutEntry& e : g_out) {
-        if (e.m != m || !e.flushed || e.pending || e.mirror_stale) continue;
-        if (e.last < first || e.first > last) continue;
+        if (!e.flushed || e.pending || e.mirror_stale) continue;
+        const bool hit = e.is_shadow ? shadow_bytes_overlap(e.addr, e.size, addr, size) : overlaps(e, lo, hi);
+        if (!hit) continue;
         e.mirror_stale = true;
-        s0 = std::min(s0, e.first);
-        s1 = std::max(s1, e.last);
+        any_stale = true;
+        if (e.m && !e.is_shadow) settle_spans.push_back({e.m, e.first, e.last});
     }
-    if (s0 <= s1) {
-        settle(m, s0, s1);
+    if (any_stale) {
+        ++g_out_gen;
+        for (const Span& sp : settle_spans) settle(sp.m, sp.first, sp.last);
+        recompute_bounds();
         return true;
     }
     return false;
 }
 
 void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
-    if (!size || (!by_fault && !out_lazy())) return;
+    if (!size || (!by_fault && !out_lazy() && !out_has_batched())) return;
     const uint64_t lo = addr & ~(kPageBytes - 1), hi = (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
     std::unique_lock<std::mutex> lk(g_out_mu);
     const OutChanged changed;
@@ -2444,16 +3348,21 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
         for (size_t i = 0; i < g_out.size(); ++i) {
             const OutEntry& e = g_out[i];
             if (!overlaps(e, lo, hi) || !(e.guarded || e.serial)) continue;   // only in the submission being recorded: it goes back at its end
+            if (by_fault && e.m) {
+                bits_set(e.m->cpu_read.get(), e.first, e.last, true);
+                if (waits == 0) e.m->cpu_faults.fetch_add(1, std::memory_order_relaxed);
+            }
             idx.push_back(i);
             // a copy-back is recorded already (flushed): once that submission is done the pool is current, and later pool writes there
             // (a clear, a copy, an update) must not be overwritten with the held result. Only when this thread is the one recording it
             // (the render thread) can it not wait: then the result is copied now, before those later writes run.
-            if (e.flushed && !e.pending && !(rt && e.flushed >= cur)) need = std::max(need, e.flushed);
+            if (e.flushed && !e.pending && !e.batched && !(rt && e.flushed >= cur)) need = std::max(need, e.flushed);
             else { copy.push_back(i); need = std::max(need, e.serial); }
         }
         if (idx.empty()) return;
         if (need && !serial_done(need) && !(rt && need >= cur) && waits < 8) {
             lk.unlock();
+            if (rt) submit_recorded();   // flush g->batch on render thread before waiting so batched submits can signal
             if (!wait_serial(need, 5ull * 1000 * 1000 * 1000)) NXLOG_W(kTag, "compute out: waited 5 s for submission %llu to read its result", static_cast<unsigned long long>(need));
             lk.lock();
             ++waits;
@@ -2468,7 +3377,7 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
         std::vector<Span> spans;
         for (size_t i : idx) {
             OutEntry& e = g_out[i];
-            if (e.pending) {                               // written again by the submission being recorded: it stays out, unguarded
+            if (e.pending && !e.batched) {                 // written again by the submission being recorded: it stays out, unguarded
                 e.guarded = false;
                 e.flushed = 0;
                 e.serial = 0;
@@ -2481,6 +3390,17 @@ void out_fetch(uint64_t addr, uint64_t size, bool by_fault) {
         remove_entries(gone);
         return;
     }
+}
+
+void out_unregister_range(uint64_t base, uint64_t size) {
+    if (!size || !out_any()) return;
+    const uint64_t lo = base & ~(kPageBytes - 1), hi = (base + size + kPageBytes - 1) & ~(kPageBytes - 1);
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    const OutChanged changed;
+    std::vector<size_t> gone;
+    for (size_t i = 0; i < g_out.size(); ++i)
+        if (overlaps(g_out[i], lo, hi)) gone.push_back(i);
+    remove_entries(gone);
 }
 
 void out_unregister(Mirror* m) {
@@ -2567,9 +3487,11 @@ void log_import_census(const char* why) {
         std::lock_guard<std::mutex> lk(g_slabs_mu);
         for (const auto& kv : g_slabs) slabs += kv.second.expired() ? 0 : 1;
     }
-    NXLOG_I("nvn.census", "%s: pool imports: %llu pools; host imports %.0f MiB, in shared 16 MiB slabs %.0f MiB (%zu slabs); copy buffers %.0f MiB; "
-            "not imported %.0f MiB; mirrors %llu, %.0f MiB of video memory",
-            why, static_cast<unsigned long long>(pools), imported / 1048576.0, shared / 1048576.0, slabs, copies / 1048576.0, failed / 1048576.0,
+    const uint64_t slab_mb = slab_bytes() >> 20;
+    NXLOG_I("nvn.census", "%s: pool imports: %llu pools; host imports %.0f MiB, in shared %llu MiB slabs %.0f MiB (%zu slabs, %llu MiB of RAM pinned); "
+            "copy buffers %.0f MiB; not imported %.0f MiB; mirrors %llu, %.0f MiB of video memory",
+            why, static_cast<unsigned long long>(pools), imported / 1048576.0, static_cast<unsigned long long>(slab_mb), shared / 1048576.0, slabs,
+            static_cast<unsigned long long>(slabs * slab_mb), copies / 1048576.0, failed / 1048576.0,
             static_cast<unsigned long long>(mirrors), g_mirror_bytes / 1048576.0);
 }
 

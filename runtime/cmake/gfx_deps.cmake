@@ -7,11 +7,11 @@ set(NXRT_DEPS_DIR "$ENV{LOCALAPPDATA}/nxrt/deps" CACHE PATH "Where the pinned th
 set(FETCHCONTENT_QUIET OFF)
 set(CMAKE_POLICY_DEFAULT_CMP0135 NEW)   # extracted files take the time of extraction
 
-# SDL 3.4.18 (zlib licence), released 2026-10-02. Built from source as a static library.
+# SDL 3.4.20 (zlib licence), released 2026-11-03. Built from source as a static library.
 FetchContent_Declare(sdl3
-    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz
+    URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
     DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
-    URL_HASH SHA256=9c75cf16330322c217dedd2e0609f1124f1b54b8633e763467b4684d0f4334a3)
+    URL_HASH SHA256=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f)
 # Vulkan-Headers vulkan-sdk-1.4.363.0 (Apache-2.0 OR MIT)
 FetchContent_Declare(vulkan_headers
     URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.zip
@@ -39,13 +39,6 @@ FetchContent_Declare(imgui
     URL_HASH SHA256=e1c46d676c2bcb7ced847ba27f50553e33a19db97b3cadaec7f8be64449139f8
     SOURCE_SUBDIR none)
 
-# zstd: the shader preload pack (src/gfx/nvn/nvn_shaders.cpp). The library sources only (no CLI, no x86-64 assembly).
-FetchContent_Declare(zstd
-    URL https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
-    DOWNLOAD_DIR "${NXRT_DEPS_DIR}"
-    URL_HASH SHA256=eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3
-    SOURCE_SUBDIR none)
-
 # SDL: static, only what a game needs.
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
@@ -56,13 +49,9 @@ set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
 set(SDL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
 set(SDL_DISABLE_INSTALL_DOCS ON CACHE BOOL "" FORCE)
 set(SDL_VENDOR_INFO "nxrt" CACHE STRING "" FORCE)
-FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui zstd)
+FetchContent_MakeAvailable(sdl3 vulkan_headers volk vma imgui)
 
-file(GLOB NXRT_ZSTD_SOURCES "${zstd_SOURCE_DIR}/lib/common/*.c" "${zstd_SOURCE_DIR}/lib/compress/*.c" "${zstd_SOURCE_DIR}/lib/decompress/*.c")
-add_library(nxrt_zstd STATIC ${NXRT_ZSTD_SOURCES})
-target_include_directories(nxrt_zstd SYSTEM PUBLIC "${zstd_SOURCE_DIR}/lib")
-target_compile_definitions(nxrt_zstd PRIVATE ZSTD_DISABLE_ASM)
-set_target_properties(nxrt_zstd PROPERTIES C_STANDARD 11)
+# zstd (nxrt_zstd) comes from cmake/zstd_deps.cmake: the game modules use it without the graphics shell too.
 
 # volk (loader) next to the Vulkan headers; the Vulkan headers come from the pin, not from the installed SDK.
 add_library(nxrt_volk STATIC "${volk_SOURCE_DIR}/volk.c")

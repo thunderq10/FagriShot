@@ -12,6 +12,7 @@
 #include "nvn_shaders.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_residency.h"
+#include "nxrt/boot_timeline.h"
 
 #include <windows.h>
 
@@ -978,7 +979,15 @@ bool make_shader_info(const uint8_t* code, const uint8_t* control, std::vector<u
         if (!apply_harness(out.refl, list)) return fail("resources record does not match the SPIR-V");
     }
     apply_nvn2_compute_table(out.refl, c);
-    return move_pool_arrays(out.spirv, out.refl, error);
+    if (!move_pool_arrays(out.spirv, out.refl, error)) return false;
+    uint16_t wmask = 0;
+    for (const DescriptorBinding& b : out.refl.bindings) {
+        if (!b.used || b.nvn.source != NvnSource::StorageBuffer || !b.written) continue;
+        if (b.nvn.index >= 0 && b.nvn.index < 16) wmask |= static_cast<uint16_t>(1u << b.nvn.index);
+        else wmask = 0xffffu;
+    }
+    out.written_ssbo_mask = wmask;
+    return true;
 }
 
 const char* stage_name(ShaderStage s) {
@@ -1231,6 +1240,7 @@ void ShaderCache::pack_prefetch() {
     }
     CloseHandle(f);
     const uint64_t ms = std::max<uint64_t>(1, now_ms() - t0);
+    boot_mark("shader pack read");
     NXLOG_I("nvn", "shader pack: read %llu MiB in %.1f s (%.0f MB/s)%s", static_cast<unsigned long long>(off >> 20), ms / 1000.0,
             static_cast<double>(off) / 1000.0 / static_cast<double>(ms), pack_mem_ ? ", kept in memory" : "");
 }

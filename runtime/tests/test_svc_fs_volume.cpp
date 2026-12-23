@@ -455,3 +455,30 @@ NXTEST(journal_space_accounting) {
     CHECK_EQ(v.delete_file("/f"), 0u);
     CHECK_EQ(v.used_bytes(), 0u);
 }
+
+// Another program (a backup tool, a virus scanner) holds a staged file while the game commits. The commit must not decide on a list it could
+// not read completely: nothing changes on disk, the session goes on, and the next commit writes everything.
+NXTEST(journal_busy_staged_file_is_never_decided) {
+    TempDir t("busy_stage");
+    const auto root = t.p / "save", marker = t.p / "save.commit";
+    const stdfs::path work(root.string() + ".work." + std::to_string(GetCurrentProcessId()));
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "old"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/slot", "new", false));
+    REQUIRE(put(v, "/other", "other"));
+    HANDLE busy = CreateFileW((work / "slot").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(busy != INVALID_HANDLE_VALUE);
+    CHECK(v.commit() != 0);
+    CHECK(!stdfs::exists(marker));
+    CHECK(!stdfs::exists(root / "other"));
+    CHECK_EQ(stdfs::file_size(root / "slot"), 3u);
+    CHECK(put(v, "/third", "3"));                   // no decision is pending, so the game can go on writing
+    CloseHandle(busy);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK(!stdfs::exists(marker));
+    Volume again(root.string(), true, true, 0);
+    CHECK_EQ(read_all(again, "/slot"), std::string("new"));
+    CHECK_EQ(read_all(again, "/other"), std::string("other"));
+    CHECK_EQ(read_all(again, "/third"), std::string("3"));
+}

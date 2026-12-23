@@ -52,6 +52,7 @@
 #include "nxrt/haptic.h"
 #include "nxrt/platform.h"
 #include "nxrt/render_status.h"
+#include "nxrt/update_check.h"
 #include "play_selftest.h"   // play::exit_process (Quit game)
 #include "play_types.h"
 #include "play_ui.h"
@@ -76,8 +77,8 @@ const ImVec4 kGreen(0.55f, 0.86f, 0.55f, 1.0f);
 const ImVec4 kRed(1.0f, 0.42f, 0.38f, 1.0f);
 const ImVec4 kAccent(0.42f, 0.78f, 0.96f, 1.0f);
 
-enum Tab { kTabDisplay, kTabGraphics, kTabFrameRate, kTabAudio, kTabControls, kTabGame, kTabDebug, kTabCount };
-constexpr const char* kTabNames[kTabCount] = {"Display", "Graphics", "Frame rate", "Audio", "Controls", "Game", "Debug"};
+enum Tab { kTabDisplay, kTabGraphics, kTabFrameRate, kTabAudio, kTabControls, kTabGame, kTabDebug, kTabMods, kTabCount };   // kTabMods stays last: shown only with a panel
+constexpr const char* kTabNames[kTabCount] = {"Display", "Graphics", "Frame rate", "Audio", "Controls", "Game", "Debug", "Mods"};
 
 // ---- the fefw.ini keys the menu edits -------------------------------------------------------------------------------------------------
 // The value read at start is kept (boot) so a restart-only row can show what is in force and the bottom bar can list what waits.
@@ -91,20 +92,19 @@ struct IniKey {
     const char* label;   // for the "waits for a restart" list
 };
 constexpr IniKey kIni[] = {
-    {"fefw", "output", "console", Norm::Text, true, "output size"},
+    {"fefw", "output", "console", Norm::Text, true, "output resolution"},
     {"fefw", "ultrawide", "auto", Norm::Text, true, "ultrawide"},
     {"fefw", "render_ratio", "0", Norm::Number, true, "render scale"},
     {"fefw", "render", "", Norm::Text, true, "fixed render size"},
     {"fefw", "shadow_size", "0", Norm::Number, true, "shadow resolution"},
-    {"fefw", "quality", "console", Norm::Text, true, "quality"},
+    {"fefw", "quality", "console", Norm::Text, true, "effect profile"},
     {"fefw", "reflections", "full", Norm::Text, true, "reflections"},
     {"fefw", "ambient_occlusion", "1", Norm::Bool, true, "ambient occlusion"},
     {"fefw", "crowd_detail", "full", Norm::Text, true, "crowd detail"},
     {"fefw", "scenery_detail", "full", Norm::Text, true, "scenery detail"},
-    {"fefw", "npc_distance", "1", Norm::Number, true, "NPC limit"},
+    {"fefw", "npc_distance", "1", Norm::Number, true, "hub NPC draw distance"},
     {"fefw", "fps60", "0", Norm::Bool, true, "60 fps"},
     {"fefw", "fps120", "0", Norm::Bool, true, "120 fps"},
-    {"fefw", "smooth_step", "auto", Norm::Text, true, "smooth time step"},
     {"fefw", "frame_fixes", "1", Norm::Bool, false, "frame-rate fixes"},
     {"fefw", "clock_log", "10", Norm::Number, false, "game clock log"},
     {"dlss", "upscaler", "taau", Norm::Text, true, "upscaler"},
@@ -118,6 +118,7 @@ constexpr IniKey kIni[] = {
     {"play", "log_status", "0", Norm::Bool, true, "play status log"},
     {"input", "jc2_mouse", "auto", Norm::Text, false, "mouse controls"},
     {"diag", "hitch_summary_s", "10", Norm::Number, true, "frame summary log"},
+    {"update", "check", "1", Norm::Bool, false, "update check"},
 };
 
 const IniKey* ini_key(const char* sec, const char* key) {
@@ -131,6 +132,8 @@ std::string lower(std::string s) {
     return s;
 }
 
+bool handheld_mode() { return lower(config_get_str("am", "operation_mode", "docked")) == "handheld"; }
+
 // The value as it compares: booleans and numbers by meaning, text case-insensitively.
 std::string normalized(const IniKey& k, const std::string& v) {
     const std::string l = lower(v);
@@ -143,6 +146,45 @@ std::string normalized(const IniKey& k, const std::string& v) {
         }
         default: return l;
     }
+}
+
+// Canonical value matching the deduplicated choices (keeping handheld console values and frame_gen = 2 distinct).
+std::string canonical_ini(const IniKey& k, const std::string& v) {
+    const std::string n = normalized(k, v);
+    const bool hh = handheld_mode();
+    if (!std::strcmp(k.sec, "fefw")) {
+        if (!std::strcmp(k.key, "output")) {
+            if (n == "4k") return "2160p";
+            if ((n == "console" || n.empty()) && !hh) return "1440p";
+        } else if (!std::strcmp(k.key, "render_ratio")) {
+            const double d = std::atof(n.c_str());
+            if (d == 0.0) return "0.5";
+            if (std::fabs(d - 1.0 / 3.0) < 0.006) return "0.33";
+            if (std::fabs(d - 2.0 / 3.0) < 0.006) return "0.67";
+        } else if (!std::strcmp(k.key, "shadow_size")) {
+            if (n == "0" && !hh) return "2048";
+        } else if (!std::strcmp(k.key, "quality")) {
+            if ((n == "console" || n.empty()) && !hh) return "docked";
+        }
+    } else if (!std::strcmp(k.sec, "dlss")) {
+        if (!std::strcmp(k.key, "upscaler") && n == "fsr") return "fsr3";
+        if (!std::strcmp(k.key, "frame_gen")) {
+            if (n == "off" || n == "false" || n == "none" || n.empty()) return "0";
+            if (n == "1" || n == "dlssg" || n == "on") return "dlss";
+            if (n == "3" || n == "fsr") return "fsr3";
+        }
+    }
+    return n;
+}
+
+// Whether an [fefw] output value differs from 16:9 (wider, narrower, or dynamic window), so [fefw] ultrawide affects it.
+bool output_allows_ultrawide(const std::string& raw) {
+    const std::string o = lower(raw);
+    if (o.empty() || o == "console" || o == "720p" || o == "1080p" || o == "1440p" || o == "2160p" || o == "4k") return false;
+    if (o == "window") return true;
+    int w = 0, h = 0;
+    if (std::sscanf(o.c_str(), "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0) return false;
+    return wide_aspect(w, h) || static_cast<double>(w) * 9.0 * 1.01 < static_cast<double>(h) * 16.0;
 }
 
 // ---- the menu's state (one per process; the presenting thread only) --------------------------------------------------------------------
@@ -183,7 +225,7 @@ Menu& menu() {
 float px(float v) { return v * ImGui::GetFontSize() / 16.0f; }
 
 void notify(Menu& m, const std::string& text, bool err = false) {
-    m.notice = text;
+    m.notice = tr(text.c_str());
     m.notice_err = err;
     m.notice_until = ImGui::GetTime() + (err ? 8.0 : 4.0);
 }
@@ -196,7 +238,7 @@ const std::string& ini_boot(Menu& m, const IniKey& k) {
     if (it == m.boot_ini.end()) it = m.boot_ini.emplace(id, ini_now(k)).first;
     return it->second;
 }
-bool ini_pending(Menu& m, const IniKey& k) { return k.restart && normalized(k, ini_now(k)) != normalized(k, ini_boot(m, k)); }
+bool ini_pending(Menu& m, const IniKey& k) { return k.restart && canonical_ini(k, ini_now(k)) != canonical_ini(k, ini_boot(m, k)); }
 
 void ini_put(Menu& m, const IniKey& k, const std::string& value) {
     ini_boot(m, k);   // the value in force is known before the first write
@@ -204,10 +246,11 @@ void ini_put(Menu& m, const IniKey& k, const std::string& value) {
     if (config_write(k.sec, k.key, value, &err)) {
         NXLOG_I(kTag, "[%s] %s = %s written to %s%s", k.sec, k.key, value.c_str(), config_file_path().c_str(),
                 k.restart ? " (applies on restart)" : "");
-        notify(m, std::string("Saved [") + k.sec + "] " + k.key + " = " + value + (k.restart ? "  (applies on restart)" : ""));
+        notify(m, std::string(tr("Saved")) + " [" + k.sec + "] " + k.key + " = " + value +
+                      (k.restart ? std::string("  ") + tr("(applies on restart)") : std::string()));
     } else {
         NXLOG_W(kTag, "cannot write [%s] %s: %s", k.sec, k.key, err.c_str());
-        notify(m, "Could not save [" + std::string(k.sec) + "] " + k.key + ": " + err, true);
+        notify(m, std::string(tr("Could not save")) + " [" + k.sec + "] " + k.key + ": " + err, true);
     }
 }
 
@@ -230,7 +273,15 @@ int step_dir() {
     return d;
 }
 
+// Called after each row's control.
 void after_item(Menu& m) {
+    // The first control of a tab switched to with L / R takes the gamepad cursor. FocusItem only moves the cursor there:
+    // SetKeyboardFocusHere would also activate it, which turns a slider into a text box, and L / R wait while a control is active.
+    if (m.focus_first && m.tab == m.focus_tab && !(ImGui::GetItemFlags() & ImGuiItemFlags_Disabled)) {
+        ImGui::FocusItem();
+        ImGui::SetNavCursorVisible(true);   // A acts on the focused row only while the cursor shows
+        m.focus_first = false;
+    }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) || ImGui::IsItemFocused()) m.help = m.row_help;
 }
 
@@ -249,6 +300,19 @@ void section(const char* title) {
     ImGui::PopStyleColor();
 }
 
+// A collapsible section header. Pass tr("Title") so check_menu_translations.py tracks every title.
+bool collapsible_section(Menu& m, const char* translated_title, const char* id, bool default_open = false) {
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, kAccent);
+    char buf[128];
+    std::snprintf(buf, sizeof buf, "%s###%s", translated_title, id);
+    const bool open = ImGui::CollapsingHeader(buf, default_open ? ImGuiTreeNodeFlags_DefaultOpen : 0);
+    ImGui::PopStyleColor();
+    m.row_help.clear();
+    after_item(m);
+    return open;
+}
+
 // Starts a row: the label (with a "restart" tag for what applies at the next start), then the control's cell, full width.
 void row(Menu& m, const char* label, When when, const char* help) {
     ImGui::TableNextRow();
@@ -263,17 +327,12 @@ void row(Menu& m, const char* label, When when, const char* help) {
     ImGui::TableSetColumnIndex(1);
     ImGui::SetNextItemWidth(-FLT_MIN);
     m.row_help = help ? help : "";
-    if (m.focus_first && m.tab == m.focus_tab) {
-        ImGui::SetKeyboardFocusHere();
-        ImGui::SetNavCursorVisible(true);   // A acts on the focused row only while the cursor shows
-        m.focus_first = false;
-    }
 }
 
 // Under a restart-only control: what runs until the restart.
 void pending_note(bool pending, const std::string& running) {
     if (!pending) return;
-    ImGui::TextColored(kOrange, tr("Applies on restart (running: %s)"), running.empty() ? tr("default") : running.c_str());
+    ImGui::TextColored(kOrange, tr("Applies on restart (running: %s)"), running.empty() ? tr("default") : tr(running.c_str()));
 }
 
 // A value row that is set by an environment variable: shown, locked.
@@ -346,7 +405,7 @@ bool slider(Menu& m, const char* id, double* v, double lo, double hi, double ste
 // from lo or above (a step left from the minimum), which goes to 0, so 0 is reachable with a gamepad or the keyboard too.
 bool zero_or_min_slider(Menu& m, const char* id, double* v, double lo, double hi, double step, const char* zero_label) {
     const double before = *v;
-    if (!slider(m, id, v, 0, hi, step, *v <= 0 ? zero_label : "%.0f nits")) return false;
+    if (!slider(m, id, v, 0, hi, step, *v <= 0 ? tr(zero_label) : tr("%.0f nits"))) return false;
     if (*v > 0 && *v < lo) *v = before >= lo && *v < before ? 0 : lo;
     return true;
 }
@@ -373,36 +432,47 @@ bool button(Menu& m, const char* label) {
     return b;
 }
 
-// A fefw.ini list row: the entries' values in `vals`, the label of the running value when it is pending.
-void ini_combo_row(Menu& m, const IniKey& k, const char* label, const char* help, const char* const* names, const char* const* vals, int n,
+// A fefw.ini list row: the entries' values in `vals`, the label of the running value when it is pending. Returns true when changed.
+bool ini_combo_row(Menu& m, const IniKey& k, const char* label, const char* help, const char* const* names, const char* const* vals, int n,
                    const char* other = "Custom (set in the ini)") {
     row(m, label, k.restart ? When::Restart : When::Live, help);
-    if (env_locked(k)) return;
-    const std::string now = normalized(k, ini_now(k));
+    if (env_locked(k)) return false;
+    const std::string now = canonical_ini(k, ini_now(k));
     int idx = -1;
     for (int i = 0; i < n; ++i)
-        if (normalized(k, vals[i]) == now) idx = i;
+        if (canonical_ini(k, vals[i]) == now) idx = i;
     ImGui::PushID(k.key);
-    if (combo(m, "##v", &idx, names, n, other)) ini_put(m, k, vals[idx]);
+    const bool changed = combo(m, "##v", &idx, names, n, other);
+    if (changed) ini_put(m, k, vals[idx]);
     ImGui::PopID();
     if (k.restart && ini_pending(m, k)) {
-        const std::string boot = normalized(k, ini_boot(m, k));
+        const std::string boot = canonical_ini(k, ini_boot(m, k));
         std::string running = ini_boot(m, k);
         for (int i = 0; i < n; ++i)
-            if (normalized(k, vals[i]) == boot) running = names[i];
+            if (canonical_ini(k, vals[i]) == boot) running = names[i];
         pending_note(true, running);
     }
+    return changed;
 }
 
 // ---- Display ----------------------------------------------------------------------------------------------------------------------------
-constexpr const char* kWindowModeNames[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
-constexpr const char* kWindowModeKeys[] = {"windowed", "borderless", "exclusive"};
-constexpr int kSizes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-constexpr const char* kSizeNames[] = {"1280 x 720", "1600 x 900", "1920 x 1080", "2560 x 1440", "3840 x 2160"};
+constexpr const char* kWindowModeNames[] = {"Borderless fullscreen", "Windowed", "Exclusive fullscreen"};
+constexpr const char* kWindowModeKeys[] = {"borderless", "windowed", "exclusive"};
+constexpr int kSizes[][2] = {{1280, 720}, {1600, 900}, {1920, 1080}, {2560, 1440}, {3840, 2160}, {2560, 1080}, {3440, 1440}, {5120, 1440}};
+constexpr const char* kSizeNames[] = {"1280 x 720",          "1600 x 900",          "1920 x 1080",         "2560 x 1440",
+                                      "3840 x 2160",         "2560 x 1080 (21:9)",  "3440 x 1440 (21:9)",  "5120 x 1440 (32:9)"};
+constexpr int kSizeCount = static_cast<int>(std::size(kSizeNames));
 constexpr const char* kCornerNames[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
 constexpr const char* kDetailNames[] = {"Frame rate", "Frame rate and frame time", "Plus 1% low and the worst frame"};
 constexpr const char* kScaleNames[] = {"Bilinear (plain)", "FSR 1 (AMD, sharpened)", "NIS (NVIDIA Image Scaling)"};
 constexpr extras::UpscaleMode kScaleModes[] = {extras::UpscaleMode::Off, extras::UpscaleMode::Fsr1, extras::UpscaleMode::Nis};
+
+constexpr const char* kOutputNames[] = {"1280 x 720",        "1920 x 1080",       "2560 x 1440 (console)", "3840 x 2160 (4K)",
+                                        "2560 x 1080 (21:9)", "3440 x 1440 (21:9)", "5120 x 1440 (32:9)",    "Window size at start"};
+constexpr const char* kOutputVals[] = {"720p", "1080p", "1440p", "2160p", "2560x1080", "3440x1440", "5120x1440", "window"};
+constexpr int kOutputCount = static_cast<int>(std::size(kOutputVals));
+constexpr const char* kWideNames[] = {"Auto (non-16:9 outputs)", "Off (stretch 16:9)"};
+constexpr const char* kWideVals[] = {"auto", "off"};
 
 void refresh_monitors(Menu& m) {
     const double now = ImGui::GetTime();
@@ -443,28 +513,68 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
 
         row(m, "Window size", When::Live, "The client size in windowed mode. It changes at once while windowed; in fullscreen it is the size the window goes back to.");
         int sz = -1;
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < kSizeCount; ++i)
             if (kSizes[i][0] == d.width && kSizes[i][1] == d.height) sz = i;
         char custom[48];
         std::snprintf(custom, sizeof custom, "%d x %d", d.width, d.height);
-        if (combo(m, "##ws", &sz, kSizeNames, 5, custom)) {
+        if (combo(m, "##ws", &sz, kSizeNames, kSizeCount, custom, true)) {
             d.width = kSizes[sz][0];
             d.height = kSizes[sz][1];
             apply(host, m);
         }
 
-        row(m, "Keep 16:9, letterbox the rest", When::Live, "Off stretches the picture to the window.");
+        row(m, "Keep aspect ratio (letterbox)", When::Live, "Preserves the game's aspect ratio with letterboxing. Off stretches the picture to fill the window.");
         if (check(m, "##ka", &d.keep_aspect)) apply(host, m);
         end_rows();
     }
-    ImGui::TextDisabled(tr("Now: %s, %d x %d, %.2f Hz display, present mode %s"), live.window_mode, live.width, live.height,
+    ImGui::TextDisabled(tr("Now: %s, %d x %d, %.2f Hz display, present mode %s"), tr(live.window_mode), live.width, live.height,
                         static_cast<double>(live.refresh_hz), live.present_mode);
+
+    section("Resolution");
+    if (begin_rows("res")) {
+        const IniKey& out = *ini_key("fefw", "output");
+        {
+            const std::string cur = canonical_ini(out, ini_now(out));
+            row(m, "Output resolution", When::Restart,
+                "The size the game renders its picture, UI and post effects at (its DLSS output). Up to 3840 x 2160 at 16:9, or "
+                "5120 x 2160 for wider shapes, which need Ultrawide. The window scales it (Display > Scaling to the window).");
+            if (!env_locked(out)) {
+                int idx = -1;
+                for (int i = 0; i < kOutputCount; ++i)
+                    if (cur == kOutputVals[i]) idx = i;
+                const std::string other = std::string(tr("Custom")) + ": " + ini_now(out);
+                if (combo(m, "##out", &idx, kOutputNames, kOutputCount, other.c_str(), true)) ini_put(m, out, kOutputVals[idx]);
+                if (ini_pending(m, out)) {
+                    const std::string boot = canonical_ini(out, ini_boot(m, out));
+                    std::string running = ini_boot(m, out);
+                    for (int i = 0; i < kOutputCount; ++i)
+                        if (boot == kOutputVals[i]) running = kOutputNames[i];
+                    pending_note(true, running);
+                }
+            }
+        }
+        const bool uw_allowed = output_allows_ultrawide(ini_now(out));
+        ImGui::BeginDisabled(!uw_allowed);
+        ini_combo_row(m, *ini_key("fefw", "ultrawide"), "Ultrawide",
+                      uw_allowed
+                          ? "An output wider than 16:9 (21:9, 32:9, or a wide window with Output resolution = Window size at start) widens the 3D view and "
+                            "keeps the menus, HUD, text and movies in the centred 16:9 area, after Kompas9's ultrawide patch. A narrower output "
+                            "(16:10) gets the 16:9 picture letterboxed. Off: the game's 16:9 picture is stretched to a wide output."
+                          : "Only applies to non-16:9 outputs (21:9, 32:9, 16:10, or Window size at start).",
+                      kWideNames, kWideVals, 2);
+        ImGui::EndDisabled();
+        end_rows();
+    }
+    const WideInfo wi = wide_info();
+    if (wi.active)
+        ImGui::TextDisabled(tr("Ultrawide now: %d x %d, %.2fx a 16:9 picture's width; UI in the centred %d x %d"), wi.out_w, wi.out_h,
+                            static_cast<double>(wi.k), static_cast<int>(std::lround(wi.out_h * 16.0 / 9.0)), wi.out_h);
 
     section("Scaling to the window");
     if (begin_rows("scale")) {
         extras::UpscaleSettings& u = m.edit.extras.upscale;
         row(m, "Filter", When::Live,
-            "How the game's output (Graphics > Output size) is scaled to the window when they differ. FSR 1 and NIS sharpen while they enlarge; "
+            "How the game's output (Display > Output resolution) is scaled to the window when they differ. FSR 1 and NIS sharpen while they enlarge; "
             "a smaller window is always averaged.");
         int idx = -1;
         for (int i = 0; i < 3; ++i)
@@ -479,49 +589,18 @@ void display_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
         }
         end_rows();
     }
-
-    section("Frame rate counter");
-    if (begin_rows("fps")) {
-        play::FpsSettings& f = m.edit.fps;
-        row(m, "Show the counter", When::Live, "A small frame rate counter in a corner. The hotkey flips it in the game.");
-        if (check(m, "##show", &f.show)) apply(host, m);
-        row(m, "Corner", When::Live, nullptr);
-        int corner = static_cast<int>(f.corner);
-        if (combo(m, "##corner", &corner, kCornerNames, 4)) {
-            f.corner = static_cast<play::Corner>(corner);
-            apply(host, m);
-        }
-        row(m, "Detail", When::Live, nullptr);
-        int detail = std::clamp(f.detail, 0, 2);
-        if (combo(m, "##detail", &detail, kDetailNames, 3)) {
-            f.detail = detail;
-            apply(host, m);
-        }
-        row(m, "Also in screenshots", When::Live, "Screenshots leave the counter out unless this is on.");
-        if (check(m, "##shots", &f.in_screenshots)) apply(host, m);
-        row(m, "Hotkey", When::Info, "[fps] key in controls.ini.");
-        const std::string key = play::input_name(f.key);
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(key.empty() ? tr("none") : key.c_str());
-        end_rows();
-    }
 }
 
 // ---- Graphics ---------------------------------------------------------------------------------------------------------------------------
-constexpr const char* kOutputNames[] = {"Console (the game's choice: 1440p docked)", "1280 x 720", "1920 x 1080", "2560 x 1440", "3840 x 2160",
-                                        "2560 x 1080 (21:9)", "3440 x 1440 (21:9)", "5120 x 1440 (32:9, drawn at 3840 x 1080)", "The window's size at start"};
-constexpr const char* kOutputVals[] = {"console", "720p", "1080p", "1440p", "2160p", "2560x1080", "3440x1440", "5120x1440", "window"};
-constexpr int kOutputCount = static_cast<int>(std::size(kOutputVals));
-constexpr const char* kWideNames[] = {"Auto (outputs wider than 16:9)", "Off (16:9, stretched)"};
-constexpr const char* kWideVals[] = {"auto", "off"};
-constexpr const char* kRatioNames[] = {"Game default (half per side)", "33% (ultra performance)", "50% (performance)", "59% (balanced)",
-                                       "67% (quality)", "75%", "85%", "100% (native: anti-aliasing only)"};
-constexpr const char* kRatioVals[] = {"0", "0.33", "0.5", "0.59", "0.67", "0.75", "0.85", "1.0"};
-constexpr const char* kShadowNames[] = {"Game default (2048 docked)", "1024", "1536", "2048", "3072", "4096", "6144", "8192"};
-constexpr const char* kShadowVals[] = {"0", "1024", "1536", "2048", "3072", "4096", "6144", "8192"};
-constexpr const char* kQualityNames[] = {"Console (handheld configs keep their cuts)", "Docked quality in every config",
-                                        "Handheld quality in every config (lighter)"};
-constexpr const char* kQualityVals[] = {"console", "docked", "handheld"};
+constexpr const char* kRatioNames[] = {"33% (ultra performance)", "50% (performance / console)", "59% (balanced)", "67% (quality)",
+                                       "75%",                     "85%",                         "100% (native, sharpest)"};
+constexpr const char* kRatioVals[] = {"0.33", "0.5", "0.59", "0.67", "0.75", "0.85", "1.0"};
+constexpr int kRatioCount = static_cast<int>(std::size(kRatioVals));
+constexpr const char* kShadowNames[] = {"1024", "1536", "2048 (console)", "3072", "4096", "6144", "8192"};
+constexpr const char* kShadowVals[] = {"1024", "1536", "2048", "3072", "4096", "6144", "8192"};
+constexpr int kShadowCount = static_cast<int>(std::size(kShadowVals));
+constexpr const char* kQualityNames[] = {"Docked (console)", "Handheld (lighter)"};
+constexpr const char* kQualityVals[] = {"docked", "handheld"};
 constexpr const char* kReflectionNames[] = {"Full", "Reduced (8 rays, a little grainier)", "Off"};
 constexpr const char* kReflectionVals[] = {"full", "reduced", "off"};
 constexpr const char* kDetailOnOffNames[] = {"On", "Off"};
@@ -530,22 +609,23 @@ constexpr const char* kDetailLevelNames[] = {"Full", "Reduced"};
 constexpr const char* kDetailLevelVals[] = {"full", "reduced"};
 constexpr const char* kPresetNames[] = {"Low", "Medium (console)", "High", "Ultra"};
 static_assert(std::size(kPresetNames) == kGraphicsPresetCount);
-constexpr const char* kUpscalerNames[] = {"TAAU (built in, temporal)", "DLSS (NVIDIA RTX, through Streamline)", "FSR 3 (AMD FidelityFX)",
-                                          "XeSS (Intel, any GPU with DP4a)", "Bilinear (no anti-aliasing)", "Auto (DLSS, else XeSS, else FSR 3, else TAAU)"};
-constexpr const char* kUpscalerVals[] = {"taau", "dlss", "fsr3", "xess", "bilinear", "auto"};
-constexpr const char* kFgNames[] = {"Off", "DLSS Frame Generation (RTX 40 or newer)", "FSR 3 frame generation"};
+constexpr const char* kUpscalerNames[] = {"TAAU (built in, temporal)", "NVIDIA DLSS (RTX, Streamline)", "AMD FSR 3 (FidelityFX)",
+                                          "Intel XeSS (DP4a)", "Auto (DLSS, XeSS, FSR 3, TAAU)"};
+constexpr const char* kUpscalerVals[] = {"taau", "dlss", "fsr3", "xess", "auto"};
+constexpr int kUpscalerCount = static_cast<int>(std::size(kUpscalerVals));
+constexpr const char* kFgNames[] = {"Off", "NVIDIA DLSS Frame Generation (RTX 40 or newer)", "AMD FSR 3 frame generation"};
 constexpr const char* kFgVals[] = {"0", "dlss", "fsr3"};
 constexpr const char* kHdrModeNames[] = {"Off", "Auto", "On", "Native"};
 constexpr const char* kHdrFormatNames[] = {"Auto", "HDR10", "scRGB"};
 
-// The output size an [fefw] output value means (0 x 0: the config's own), as fefw_res.cpp works it out: a window is fitted to 16:9 unless
+// The output size an [fefw] output value means (0 x 0: handheld config's own), as fefw_res.cpp works it out: a window is fitted to 16:9 unless
 // it is wider and ultrawide is on; with ultrawide on a narrower size gets 16:9 inside it.
 void output_size(const std::string& v, bool wide, int* w, int* h) {
     *w = *h = 0;
     const std::string o = lower(v);
     if (o == "720p") *w = 1280, *h = 720;
     else if (o == "1080p") *w = 1920, *h = 1080;
-    else if (o == "1440p") *w = 2560, *h = 1440;
+    else if (o == "1440p" || ((o == "console" || o.empty()) && !handheld_mode())) *w = 2560, *h = 1440;
     else if (o == "2160p" || o == "4k") *w = 3840, *h = 2160;
     else if (o == "window") {
         platform::pixel_size(w, h);
@@ -556,43 +636,46 @@ void output_size(const std::string& v, bool wide, int* w, int* h) {
         }
     } else std::sscanf(o.c_str(), "%dx%d", w, h);
     if (wide && *w > 0 && *h > 0 && static_cast<double>(*w) * 9.0 * 1.01 < static_cast<double>(*h) * 16.0) *h = (*w * 9 / 16) & ~1;
-    if (wide && wide_aspect(*w, *h) && (*w > 3840 || *h > 2160)) {   // the shape within the 3840x2160 window textures
-        const double s = std::min(3840.0 / *w, 2160.0 / *h);
-        *w = 2 * static_cast<int>(std::lround(*w * s / 2));
-        *h = 2 * static_cast<int>(std::lround(*h * s / 2));
-    }
+    res_fit_output(w, h, wide);
 }
 
-void resolution_group(Menu& m) {
-    section("Resolution");
-    ImGui::TextWrapped("%s", tr("The game chooses its render configuration once, at start: these apply on restart (notes/resolution.md)."));
-    if (begin_rows("res")) {
-        // the output: the entries, or a WxH from the ini shown as it is
-        const IniKey& out = *ini_key("fefw", "output");
-        {
-            const std::string v = lower(ini_now(out));
-            const char* cur = v == "4k" ? "2160p" : v.c_str();
-            row(m, "Output size", When::Restart,
-                "The size the game renders its picture, UI and post effects at (its DLSS output). Up to 3840 x 2160 at 16:9; wider shapes "
-                "need Ultrawide. The window scales it (Display > Scaling to the window).");
-            if (!env_locked(out)) {
-                int idx = -1;
-                for (int i = 0; i < kOutputCount; ++i)
-                    if (cur == std::string(kOutputVals[i])) idx = i;
-                const std::string other = std::string(tr("Custom")) + ": " + ini_now(out);
-                if (combo(m, "##out", &idx, kOutputNames, kOutputCount, other.c_str(), true)) ini_put(m, out, kOutputVals[idx]);
-                pending_note(ini_pending(m, out), ini_boot(m, out));
+void upscaling_group(Menu& m) {
+    section("Upscaling");
+    if (begin_rows("ups")) {
+        const IniKey& up = *ini_key("dlss", "upscaler");
+        ini_combo_row(m, up, "Upscaler",
+                      "What answers the game's DLSS calls. TAAU needs nothing; DLSS needs an RTX GPU and the Streamline DLLs ([upscale] dlss_dll); "
+                      "FSR 3 runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll); "
+                      "XeSS runs on any GPU with DP4a (best on Intel Arc) and needs libxess.dll (upscalers\\xess next to the launcher, or "
+                      "[upscale] xess_dll). One that cannot run falls back to TAAU and the log names the missing file.",
+                      kUpscalerNames, kUpscalerVals, kUpscalerCount);
+        const std::string u = canonical_ini(up, ini_now(up));
+        if (u == "dlss" || u == "auto") {
+            const IniKey& pk = *ini_key("dlss", "preset");
+            if (ini_combo_row(m, pk, "DLSS model",
+                              "The neural network DLSS runs. The transformer models (K, J, L, M) look best; L and M are the second generation, M the faster "
+                              "of them. Default lets the DLSS file decide (K at full render size). A DLSS file without the chosen model uses its default. "
+                              "Applies at once.",
+                              std::array<const char*, 5>{"Default (the DLSS file decides)", "K (transformer)", "J (transformer)", "L (transformer, 2nd generation)",
+                                                         "M (transformer, 2nd generation, faster)"}.data(),
+                              std::array<const char*, 5>{"default", "k", "j", "l", "m"}.data(), 5)) {
+                extras::set_dlss_preset(std::max(0, extras::dlss_preset_from_word(ini_now(pk))));
             }
         }
-        ini_combo_row(m, *ini_key("fefw", "ultrawide"), "Ultrawide",
-                      "An output wider than 16:9 (21:9, 32:9, or a wide window with Output size = the window's size) widens the 3D view and "
-                      "keeps the menus, HUD, text and movies in the centred 16:9 area, after Kompas9's ultrawide patch. A narrower output "
-                      "(16:10) gets the 16:9 picture letterboxed. Off: the game's 16:9 picture is stretched to a wide output.",
-                      kWideNames, kWideVals, 2);
+        if (u == "fsr3")
+            ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR 3 sharpening", nullptr,
+                          std::array<const char*, 5>{"Off", "0.25", "0.5", "0.75", "1 (sharpest)"}.data(),
+                          std::array<const char*, 5>{"0", "0.25", "0.5", "0.75", "1"}.data(), 5);
+        if (u == "taau" || u.empty())
+            ini_combo_row(m, *ini_key("dlss", "history_weight"), "TAAU history",
+                          "How much of the history TAAU keeps: higher is smoother and slower to follow change.",
+                          std::array<const char*, 5>{"6 (sharper in motion)", "8", "12 (default)", "16", "24 (smoother)"}.data(),
+                          std::array<const char*, 5>{"6", "8", "12", "16", "24"}.data(), 5);
+
         ini_combo_row(m, *ini_key("fefw", "render_ratio"), "Render scale",
-                      "The 3D render size per side as a share of the output; the game's upscaler (Graphics > Upscaler) fills the rest. "
+                      "The 3D render size per side as a share of the output resolution (Display > Output resolution); the upscaler fills the rest. "
                       "100% renders at the output size and only anti-aliases.",
-                      kRatioNames, kRatioVals, 8);
+                      kRatioNames, kRatioVals, kRatioCount);
         const IniKey& fixed = *ini_key("fefw", "render");
         if (!ini_now(fixed).empty() || ini_pending(m, fixed)) {
             row(m, "Fixed render size", When::Restart, "[fefw] render = WxH wins over the render scale. Clear it to use the scale.");
@@ -606,112 +689,45 @@ void resolution_group(Menu& m) {
                 pending_note(ini_pending(m, fixed), ini_boot(m, fixed));
             }
         }
-        ini_combo_row(m, *ini_key("fefw", "shadow_size"), "Shadow resolution", "The shadow map's base size. Larger is sharper and costs GPU time and memory (8192: about 1.3 GB more).",
-                      kShadowNames, kShadowVals, 8);
-        ini_combo_row(m, *ini_key("fefw", "quality"), "Quality",
-                      "Docked gives every render configuration the docked one's shadows and effects, so a handheld or 1080p answer keeps them. "
-                      "Handheld gives every one the handheld configuration's lighter shadows and effects, for a slower GPU.",
-                      kQualityNames, kQualityVals, 3);
         end_rows();
     }
-    // what the chosen sizes mean
+    // Live internal -> output resolution preview (matches fefw_res.cpp thirds snapping and pool cap)
     int ow = 0, oh = 0;
     const bool wide_next = lower(ini_now(*ini_key("fefw", "ultrawide"))) != "off";
     output_size(ini_now(*ini_key("fefw", "output")), wide_next, &ow, &oh);
-    const double ratio = std::atof(ini_now(*ini_key("fefw", "render_ratio")).c_str());
-    if (ow > 0 && oh > 0) {
-        int rw = ratio > 0 ? 2 * static_cast<int>(std::lround(ow * std::clamp(ratio, 0.25, 1.0) / 2)) : (ow + 1) / 2;
-        int rh = ratio > 0 ? 2 * static_cast<int>(std::lround(oh * std::clamp(ratio, 0.25, 1.0) / 2)) : (oh + 1) / 2;
+    double ratio = std::atof(ini_now(*ini_key("fefw", "render_ratio")).c_str());
+    for (const double f : {1.0 / 3.0, 2.0 / 3.0})
+        if (std::fabs(ratio - f) < 0.006) ratio = f;
+    if (ow > 0 && oh > 0 && ini_now(*ini_key("fefw", "render")).empty()) {
+        int rw = ratio > 0 ? std::clamp(2 * static_cast<int>(std::lround(ow * std::clamp(ratio, 0.25, 1.0) / 2)), 64, ow) : (ow + 1) / 2;
+        int rh = ratio > 0 ? std::clamp(2 * static_cast<int>(std::lround(oh * std::clamp(ratio, 0.25, 1.0) / 2)), 64, oh) : (oh + 1) / 2;
         const bool capped = !res_rt_pool_extended() && static_cast<int64_t>(ow) * oh > 2560 * 1440 && (rw > (ow + 1) / 2 || rh > (oh + 1) / 2);
         if (capped) rw = (ow + 1) / 2, rh = (oh + 1) / 2;
         ImGui::TextDisabled(tr("Next start: %d x %d rendered into %d x %d%s%s"), rw, rh, ow, oh,
-                            capped ? " (above 1440p the game's render-target pool holds half per side at most)" : "",
-                            wide_next && wide_aspect(ow, oh) ? ", ultrawide" : "");
-    }
-    const WideInfo wi = wide_info();
-    if (wi.active)
-        ImGui::TextDisabled(tr("Ultrawide now: %d x %d, %.2fx a 16:9 picture's width; UI in the centred %d x %d"), wi.out_w, wi.out_h,
-                            static_cast<double>(wi.k), static_cast<int>(std::lround(wi.out_h * 16.0 / 9.0)), wi.out_h);
-}
-
-void upscaler_group(Menu& m) {
-    section("Upscaler and frame generation");
-    if (begin_rows("ups")) {
-        const IniKey& up = *ini_key("dlss", "upscaler");
-        ini_combo_row(m, up, "Upscaler",
-                      "What answers the game's DLSS calls. TAAU needs nothing; DLSS needs an RTX GPU and the Streamline DLLs ([upscale] dlss_dll); "
-                      "FSR 3 runs on any GPU with AMD's FidelityFX DLLs (upscalers\\fsr next to the launcher, or [upscale] fsr_dll); "
-                      "XeSS runs on any GPU with DP4a (best on Intel Arc) and needs libxess.dll (upscalers\\xess next to the launcher, or "
-                      "[upscale] xess_dll) and the Visual C++ 2015-2022 runtime. One that cannot run falls back to TAAU and the log names the "
-                      "missing file. Choosing DLSS or XeSS (or Auto with the DLLs present) takes effect at the next start.",
-                      kUpscalerNames, kUpscalerVals, 6);
-        const std::string u = lower(ini_now(up));
-        if (u == "dlss" || u == "auto") {
-            const IniKey& pk = *ini_key("dlss", "preset");
-            ini_combo_row(m, pk, "DLSS model",
-                          "The neural network DLSS runs. The transformer models (K, J, L, M) look best; L and M are the second generation, M the faster "
-                          "of them. Default lets the DLSS file decide (K at full render size). A DLSS file without the chosen model uses its default. "
-                          "Applies at once.",
-                          std::array<const char*, 5>{"Default (the DLSS file decides)", "K (transformer)", "J (transformer)", "L (transformer, 2nd generation)",
-                                                     "M (transformer, 2nd generation, faster)"}.data(),
-                          std::array<const char*, 5>{"default", "k", "j", "l", "m"}.data(), 5);
-            extras::set_dlss_preset(std::max(0, extras::dlss_preset_from_word(ini_now(pk))));
-        }
-        if (u == "fsr3")
-            ini_combo_row(m, *ini_key("dlss", "sharpness"), "FSR 3 sharpening", nullptr,
-                          std::array<const char*, 5>{"Off", "0.25", "0.5", "0.75", "1 (sharpest)"}.data(),
-                          std::array<const char*, 5>{"0", "0.25", "0.5", "0.75", "1"}.data(), 5);
-        if (u == "taau" || u.empty())
-            ini_combo_row(m, *ini_key("dlss", "history_weight"), "TAAU history",
-                          "How much of the history TAAU keeps: higher is smoother and slower to follow change.",
-                          std::array<const char*, 5>{"6 (sharper in motion)", "8", "12 (default)", "16", "24 (smoother)"}.data(),
-                          std::array<const char*, 5>{"6", "8", "12", "16", "24"}.data(), 5);
-        const IniKey& fg = *ini_key("dlss", "frame_gen");
-        {
-            row(m, "Frame generation", When::Restart,
-                "One generated frame per rendered frame; the HUD is taken from the real frame. Keep vsync and low latency off. DLSS-G needs "
-                "an RTX 40 or newer GPU, the Streamline DLLs (with the five frame generation adds) and Windows' hardware-accelerated GPU "
-                "scheduling; FSR 3 runs on any GPU and needs amd_fidelityfx_vk.dll v1.1.4 (in upscalers\\fsr next to the launcher).");
-            if (!env_locked(fg)) {
-                std::string v = lower(ini_now(fg));
-                if (v == "1") v = "dlss";
-                if (v == "3") v = "fsr3";
-                int idx = -1;
-                for (int i = 0; i < 3; ++i)
-                    if (v == kFgVals[i]) idx = i;
-                if (combo(m, "##fg", &idx, kFgNames, 3, ("Other: " + ini_now(fg)).c_str())) ini_put(m, fg, kFgVals[idx]);
-                pending_note(ini_pending(m, fg), ini_boot(m, fg));
-            }
-        }
-        end_rows();
+                            capped ? (std::string(" ") + tr("(above 1440p the game's render-target pool holds half per side at most)")).c_str() : "",
+                            wide_next && wide_aspect(ow, oh) ? tr(", ultrawide") : "");
     }
     const char* in_use = nvn::be::dlss_upscaler_in_use();
-    ImGui::TextDisabled(tr("Running: %s; frame generation %s."), in_use ? in_use : "no DLSS call yet",
-                        extras::framegen_vsync_paused() ? "paused: vsync is on and the display is under twice the game's frame rate"
-                        : extras::framegen_running()    ? "on"
-                        : extras::framegen_requested()  ? "asked for, not running (see the log)"
-                                                        : "off");
-    // "found" only when every file the feature needs is there (the log names a missing one)
-    ImGui::TextDisabled(tr("Files found: DLSS %s, DLSS-G %s, FSR 3 upscaling %s, FSR 3 frame generation %s, XeSS %s."),
-                        extras::temporal_dlss_available() ? "yes" : "no", extras::streamline_framegen_files() ? "yes" : "no",
-                        extras::temporal_ffx_available() ? "yes" : "no", extras::ffx_fg_files() ? "yes" : "no",
-                        extras::temporal_xess_available() ? "yes" : "no");
-    if (extras::framegen_requested() && (m.edit.display.vsync || m.edit.extras.latency.mode != extras::LatencyMode::Off))
-        ImGui::TextColored(kOrange, "%s", tr("Frame generation works best with vsync and low latency off (Frame rate tab). With vsync on, the game "
-                                             "renders at most half the display's refresh rate."));
+    ImGui::TextDisabled(tr("Running: %s. Files found: DLSS %s, FSR 3 %s, XeSS %s."), in_use ? in_use : tr("no DLSS call yet"),
+                        extras::temporal_dlss_available() ? tr("yes") : tr("no"), extras::temporal_ffx_available() ? tr("yes") : tr("no"),
+                        extras::temporal_xess_available() ? tr("yes") : tr("no"));
 }
 
 void hdr_group(UiHost& host, Menu& m) {
     extras::HdrSettings& h = m.edit.extras.hdr;
     section("HDR");
     if (begin_rows("hdr")) {
-        row(m, "HDR output", When::Restart, "Off keeps SDR; Auto uses HDR when the display and Windows offer it; On runs the HDR pipeline anyway; Native uses the levels the game declares for an HDR TV.");
+        row(m, "HDR output", When::Restart, "Off keeps SDR; Auto uses HDR when the display and system offer it; On runs the HDR pipeline anyway; Native uses the levels the game declares for an HDR TV.");
         int mode = static_cast<int>(h.mode);
         if (combo(m, "##hm", &mode, kHdrModeNames, 4)) {
             h.mode = static_cast<extras::HdrMode>(mode);
             apply(host, m);
         }
         pending_note(h.mode != m.boot.extras.hdr.mode, kHdrModeNames[static_cast<int>(m.boot.extras.hdr.mode)]);
+        if (h.mode == extras::HdrMode::Off) {   // HDR off: only the switch itself; the rest shows again once it is picked
+            end_rows();
+            return;
+        }
         row(m, "Signal", When::Restart, "HDR10 or scRGB; Auto picks HDR10 when the display offers it.");
         int fmt = static_cast<int>(h.format);
         if (combo(m, "##hf", &fmt, kHdrFormatNames, 3)) {
@@ -721,18 +737,19 @@ void hdr_group(UiHost& host, Menu& m) {
         pending_note(h.format != m.boot.extras.hdr.format, kHdrFormatNames[static_cast<int>(m.boot.extras.hdr.format)]);
         row(m, "Peak brightness", When::Live, "Nits of the brightest highlights; 0 = what the display reports.");
         if (zero_or_min_slider(m, "##pk", &h.peak_nits, 200, 4000, 50, "auto")) apply(host, m);
-        row(m, "Paper white", When::Live, "Nits of ordinary white; 0 = Windows' SDR content brightness (203 without it).");
+        row(m, "Game brightness", When::Live, "Nits of ordinary white; 0 = system SDR content brightness (203 without it).");
         if (zero_or_min_slider(m, "##pw", &h.paper_white_nits, 80, 500, 10, "auto")) apply(host, m);
         row(m, "Highlight boost", When::Live, "0 keeps the SDR look, 1 lets highlights reach the peak, 2 pushes them further.");
         if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
-        row(m, "UI brightness", When::Live, "Nits of white in menus, text and the HUD while the 3D scene keeps paper white; 0 = same as paper white. HDR output only.");
-        if (zero_or_min_slider(m, "##ui", &h.ui_nits, 40, 500, 10, "same as paper white")) apply(host, m);
-        row(m, "Highlight saturation", When::Live, "0 = the game's highlights, which turn white as they brighten; higher keeps the scene's own colour in bright highlights (fire, magic, sunsets). Below paper white nothing changes.");
+        row(m, "UI brightness", When::Live, "Nits of white in menus, text and the HUD. Set to 0 to match game brightness. HDR output only.");
+        if (zero_or_min_slider(m, "##ui", &h.ui_nits, 40, 500, 10, "same as game brightness")) apply(host, m);
+        row(m, "Highlight saturation", When::Live, "0 = the game's highlights, which turn white as they brighten; higher keeps the scene's own colour in bright highlights (fire, magic, sunsets). Colours below game brightness stay the same.");
         if (slider(m, "##hs", &h.highlight_saturation, 0.0, 1.0, 0.05, "%.2f")) apply(host, m);
         row(m, "Hue preservation", When::Live, "0 = the game's tone curve, which shifts strong colours as they brighten (orange toward yellow, deep blue toward cyan). Higher keeps the scene's own hues through the whole range. HDR.");
         if (slider(m, "##hp", &h.hue_preserve, 0.0, 1.0, 0.05, "%.2f")) apply(host, m);
         row(m, "Wide colour", When::Restart, "HDR enhancement: keeps the colours the game itself renders beyond the standard range (it lights the scene in BT.2020), which SDR has to clip. Everything inside the standard range stays as in SDR. Off = SDR colours exactly.");
         if (check(m, "##wg", &h.wide_gamut)) apply(host, m);
+        pending_note(h.wide_gamut != m.boot.extras.hdr.wide_gamut, m.boot.extras.hdr.wide_gamut ? "on" : "off");
         row(m, "Dither output", When::Live, "Adds very fine noise before the picture goes to the display, hiding faint steps in smooth dark gradients (night skies, fades).");
         if (check(m, "##dt", &h.dither)) apply(host, m);
         row(m, "Colour expansion", When::Live, "0 keeps the game's SDR colours exactly; higher pushes strongly saturated colours into the wider HDR range. Taste, not accuracy.");
@@ -740,17 +757,16 @@ void hdr_group(UiHost& host, Menu& m) {
         end_rows();
     }
     const extras::HdrState hs = extras::hdr_state();
-    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, paper white %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? "on" : "off",
+    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, game brightness %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? tr("on") : tr("off"),
                         extras::output_kind_name(hs.output), static_cast<double>(hs.paper_white_nits), static_cast<double>(hs.peak_nits),
-                        hs.display_hdr ? "yes" : "no");
+                        hs.display_hdr ? tr("yes") : tr("no"));
 }
 
 void grading_group(UiHost& host, Menu& m) {
     extras::HdrSettings& h = m.edit.extras.hdr;
-    section("Scene grading");
-    if (!extras::hdr_scene_active()) {   // the grade runs in the replacement HDR tone map only
-        ImGui::TextDisabled(tr("Needs the HDR scene (HDR on): the grading runs in the HDR tone map. In SDR use Picture below."));
-    } else if (begin_rows("grade")) {
+    // The grade runs in the replacement HDR tone map only, so it shows with the HDR scene; in SDR Picture takes its place.
+    if (extras::hdr_scene_active()) section("Scene grading");
+    if (extras::hdr_scene_active() && begin_rows("grade")) {
         row(m, "Exposure", When::Live, "Brightness of the 3D scene before the tone map, in stops. 0 = the game's.");
         if (slider(m, "##ge", &h.grade_exposure, -2.0, 2.0, 0.1, "%+.1f")) apply(host, m);
         row(m, "Contrast", When::Live, "Scene contrast around mid grey, before the tone map. 1 = the game's.");
@@ -824,7 +840,7 @@ const char* live_tier_name(int percent) {
     return "below ultra performance";
 }
 
-// Graphics > Live render state (render_status.h): what ran, at which sizes, and whether frame generation really inserts frames. Read only:
+// Debug > Live render state (render_status.h): what ran, at which sizes, and whether frame generation really inserts frames. Read only:
 // no row writes anything, and the snapshot is a plain copy taken here (the render thread publishes at most four times a second).
 void live_status_group() {
     const render_status::Snapshot s = render_status::snapshot();
@@ -857,7 +873,7 @@ void live_status_group() {
         else
             ImGui::Text(tr("Upscaler: %s (%s)"), tr(render_status::backend_name(s.actual)),
                         s.configured == render_status::Backend::Auto ? tr("chosen by Auto") : tr("as configured"));
-        if (s.fallback && s.reason[0]) ImGui::TextWrapped("%s", s.reason);
+        if (s.fallback && s.reason[0]) nxrt::gfx::text_wrapped("%s", s.reason);
         // The pass's own extents: the input it upscaled and the output it wrote.
         if (s.output_w > 0)
             ImGui::Text(tr("Render %d x %d -> %d x %d (%d%%, %s)"), s.render_w, s.render_h, s.output_w, s.output_h, s.percent,
@@ -866,10 +882,10 @@ void live_status_group() {
             ImGui::Text(tr("Screen %d x %d"), s.screen_w, s.screen_h);
     }
     // Frame generation: the backend, its lifecycle, and the presents it counted in the last window.
-    const char* backend = s.fg_dlss ? "DLSS Frame Generation" : s.fg_ffx ? "FSR 3 frame generation" : tr("none");
+    const char* backend = s.fg_dlss ? "DLSS Frame Generation" : s.fg_ffx ? tr("FSR 3 frame generation") : tr("none");
     ImGui::Text(tr("Frame generation: %s (%s)"), tr(render_status::framegen_name(s.fg)), backend);
     if (s.fg == render_status::FrameGen::Paused && s.pause != render_status::Pause::None)
-        ImGui::TextWrapped(tr("Why it is paused: %s"), tr(render_status::pause_name(s.pause)));
+        nxrt::gfx::text_wrapped(tr("Why it is paused: %s"), tr(render_status::pause_name(s.pause)));
     if (s.measured && s.game_frames > 0) {
         // Three separate numbers, because the backend's own count covers every present: the game's frames, what reached the display, and
         // the extra frames the difference proves.
@@ -888,9 +904,8 @@ void preset_group(Menu& m) {
     section("Preset");
     if (!begin_rows("preset")) return;
     row(m, "Graphics preset", When::Restart,
-        "Sets Render scale, Shadow resolution, Quality and the four detail settings together. Low is for a slower GPU or a handheld PC; "
-        "Medium is the console's picture (the defaults); High and Ultra render sharper. Output size and the upscaler are not changed; a fixed "
-        "render size is cleared.");
+        "Sets Render scale, the five Graphics detail settings below, and Effect profile (under Advanced) together. Low is for a slower GPU or a handheld PC; "
+        "Medium is the console's picture; High and Ultra render sharper. Output resolution and the upscaler are not changed; a fixed render size is cleared.");
     int idx = graphics_preset_current();
     const IniKey& fixed = *ini_key("fefw", "render");
     // a key set by an environment variable wins over the file: a preset could not apply, so the row is locked and says which one
@@ -903,10 +918,11 @@ void preset_group(Menu& m) {
                             config_env_name(locked->sec, locked->key).c_str());
     } else if (combo(m, "##preset", &idx, kPresetNames, kGraphicsPresetCount)) {
         const GraphicsPreset& p = kGraphicsPresets[idx];
+        const bool hh = handheld_mode();
         if (!ini_now(fixed).empty()) ini_put(m, fixed, "");
         for (int k = 0; k < kPresetKeyCount; ++k) {
             const IniKey& key = *ini_key("fefw", kPresetKeys[k]);
-            if (normalized(key, ini_now(key)) != normalized(key, p.values[k])) ini_put(m, key, p.values[k]);
+            if (!preset_detail::same(k, ini_now(key), p.values[k], hh)) ini_put(m, key, p.values[k]);
         }
         NXLOG_I(kTag, "graphics preset %s", p.name);
     }
@@ -914,13 +930,15 @@ void preset_group(Menu& m) {
 }
 
 // [fefw] npc_distance (fefw_crowd.cpp): the hub crowd's model limit, display distance and draw budget
-constexpr const char* kNpcNames[] = {"Console (the game's own)", "1.5x", "2x", "3x", "4x"};
+constexpr const char* kNpcNames[] = {"Console (1x)", "1.5x", "2x", "3x", "4x"};
 constexpr const char* kNpcVals[] = {"1", "1.5", "2", "3", "4"};
 
 void detail_group(Menu& m) {
     section("Graphics detail");
-    ImGui::TextWrapped(tr("The game's own graphics settings and limits, changed as the game loads them: these apply on restart."));
     if (!begin_rows("detail")) return;
+    ini_combo_row(m, *ini_key("fefw", "shadow_size"), "Shadow resolution",
+                  "Base resolution of the game's shadow maps. Larger is sharper and costs GPU time and video memory (2048 matches the docked console; 8192 uses about 1.3 GB extra).",
+                  kShadowNames, kShadowVals, kShadowCount);
     ini_combo_row(m, *ini_key("fefw", "reflections"), "Reflections",
                   "Screen-space reflections on floors and water. Reduced takes 8 rays instead of 32 and mostly helps in the hubs.",
                   kReflectionNames, kReflectionVals, 3);
@@ -932,23 +950,32 @@ void detail_group(Menu& m) {
     ini_combo_row(m, *ini_key("fefw", "scenery_detail"), "Scenery detail",
                   "Reduced: scenery switches to its simpler versions at 60% of the distance (50 m becomes 30 m).", kDetailLevelNames,
                   kDetailLevelVals, 2);
-    ini_combo_row(m, *ini_key("fefw", "npc_distance"), "NPC limit",
-                  "How many townspeople a town shows. The game keeps at most 70 different NPC models loaded, shows them within 80 m and "
-                  "under a draw budget; past those limits townspeople are hidden, even close by, and pop in as you walk. This multiplies all "
-                  "three. More memory and CPU work. Console = exactly the game's behaviour.",
+    end_rows();
+}
+
+void graphics_advanced_group(Menu& m) {
+    const IniKey& qk = *ini_key("fefw", "quality");
+    const IniKey& nk = *ini_key("fefw", "npc_distance");
+    const bool open_default = canonical_ini(qk, ini_now(qk)) != "docked" || canonical_ini(nk, ini_now(nk)) != "1";
+    if (!collapsible_section(m, tr("Advanced"), "gfx_adv", open_default)) return;
+    if (!begin_rows("gfx_adv_rows")) return;
+    ini_combo_row(m, qk, "Effect profile",
+                  "Chooses the game's docked or handheld effect profile. Handheld uses lighter post-processing effects for slower GPUs and is set automatically by the Low preset.",
+                  kQualityNames, kQualityVals, 2);
+    ini_combo_row(m, nk, "Hub NPC draw distance",
+                  "Multiplies hub townspeople model limit (70), display distance (80 m), and draw budget (1x is the game default). Higher values reduce pop-in in towns at the cost of more CPU and memory.",
                   kNpcNames, kNpcVals, 5);
     end_rows();
 }
 
 void graphics_page(UiHost& host, Menu& m) {
     preset_group(m);
-    resolution_group(m);
+    upscaling_group(m);
     detail_group(m);
-    upscaler_group(m);
-    live_status_group();
+    graphics_advanced_group(m);
     hdr_group(host, m);
     grading_group(host, m);
-    picture_group(host, m);
+    if (!extras::hdr_scene_active()) picture_group(host, m);   // SDR only: with HDR on, Scene grading takes its place
 }
 
 // ---- Frame rate -------------------------------------------------------------------------------------------------------------------------
@@ -956,26 +983,28 @@ constexpr int kFpsChoices[] = {-1, 0, 30, 60, 72, 90, 120, 144, 165, 240};
 constexpr const char* kLatencyNames[] = {"Off", "Auto", "On", "Boost"};
 
 void fps_name(int v, char* buf, size_t n) {
-    if (v < 0) std::snprintf(buf, n, "Refresh rate");
-    else if (v == 0) std::snprintf(buf, n, "Unlimited");
+    if (v < 0) std::snprintf(buf, n, "%s", tr("Auto (refresh rate)"));
+    else if (v == 0) std::snprintf(buf, n, "%s", tr("Unlimited"));
     else std::snprintf(buf, n, "%d fps", v);
 }
 
 void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Overlay& ov) {
     const ClockInfo ck = clock_info();
+    play::DisplaySettings& d = m.edit.display;
     section("The game's frame rate");
-    ImGui::TextWrapped("%s", tr("The game steps its world by its own frame rate; the hooks that change it are installed at start."));
+    nxrt::gfx::text_wrapped("%s", tr("The game steps its world by its own frame rate; the hooks that change it are installed at start."));
+    const IniKey& fg = *ini_key("dlss", "frame_gen");
     if (begin_rows("game")) {
         const IniKey& k60 = *ini_key("fefw", "fps60");
         const IniKey& k120 = *ini_key("fefw", "fps120");
         row(m, "Gameplay frame rate", When::Restart,
-            "30 is the game's own. 60 runs gameplay at 60 at the right speed. 120 needs a frame limit of 120 or more and a fast PC. "
-            "Frame-rate fixes below keep frame-counted effects at their 30 fps speed.");
+            "Real frames per second the game simulates and renders. 30 matches the console; 60 is smoother; 120 needs a fast CPU and a 120 Hz or higher display. "
+            "With frame generation on, extra frames are inserted between these, so the displayed frame rate is higher.");
         if (!(ini_env(k60) || ini_env(k120))) {
             const auto is_on = [](const IniKey& k) { return normalized(k, ini_now(k)) == "1"; };
             int idx = is_on(k120) ? 2 : is_on(k60) ? 1 : 0;
-            constexpr const char* kNames[] = {"30 (the game's own)", "60", "120"};
-            if (combo(m, "##rate", &idx, kNames, 3)) {
+            constexpr const char* kRateNames[] = {"30 fps (console)", "60 fps", "120 fps"};
+            if (combo(m, "##rate", &idx, kRateNames, 3)) {
                 if (idx == 2) ini_put(m, k120, "1");
                 else {
                     ini_put(m, k60, idx == 1 ? "1" : "0");
@@ -983,54 +1012,66 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
                 }
             }
             const int running = ck.fps120 ? 2 : ck.fps60 ? 1 : 0;   // the hooks installed at start
-            pending_note(idx != running, kNames[running]);
+            pending_note(idx != running, kRateNames[running]);
         } else {
             ImGui::TextDisabled(tr("set by the environment (%s / %s)"), config_env_name("fefw", "fps60").c_str(), config_env_name("fefw", "fps120").c_str());
         }
-        constexpr const char* kSmooth[] = {"Auto (on at 60 and 120)", "On", "Off"};
-        constexpr const char* kSmoothVals[] = {"auto", "1", "0"};
-        ini_combo_row(m, *ini_key("fefw", "smooth_step"), "Smooth time step",
-                      "Keeps the game clock exact when frames are uneven: the game's step plus a quarter of the time it still owes.", kSmooth,
-                      kSmoothVals, 3);
-        const IniKey& kfix = *ini_key("fefw", "frame_fixes");
-        row(m, "Frame-rate fixes", When::Live,
-            "At 60 and 120 fps: physics, capes and hair, cutscene shakes, map markers, menu animations and dialogue typing that count frames move at "
-            "their 30 fps speed. [fefw] frame_fixes_skip in the ini turns single groups off.");
-        if (!env_locked(kfix)) {
-            constexpr const char* kFix[] = {"On", "Off"};
-            int fidx = normalized(kfix, ini_now(kfix)) == "1" ? 0 : 1;
-            if (combo(m, "##fix", &fidx, kFix, 2)) {
-                frame_set_enabled(fidx == 0);   // applies at once (fefw_frame.cpp)
-                ini_put(m, kfix, fidx == 0 ? "1" : "0");
+
+        row(m, "Frame generation", When::Restart,
+            "One generated frame per rendered frame; the HUD is taken from the real frame. Keep VSync and low latency off. DLSS-G needs "
+            "an RTX 40 or newer GPU, the Streamline DLLs (with the five frame generation adds) and hardware-accelerated GPU "
+            "scheduling; FSR 3 runs on any GPU and needs amd_fidelityfx_vk.dll v1.1.4 (in upscalers\\fsr next to the launcher).");
+        if (!env_locked(fg)) {
+            const std::string v = canonical_ini(fg, ini_now(fg));
+            int idx = -1;
+            for (int i = 0; i < 3; ++i)
+                if (v == kFgVals[i]) idx = i;
+            if (combo(m, "##fg", &idx, kFgNames, 3, (std::string(tr("Other")) + ": " + ini_now(fg)).c_str(), true)) ini_put(m, fg, kFgVals[idx]);
+            if (ini_pending(m, fg)) {
+                const std::string boot = canonical_ini(fg, ini_boot(m, fg));
+                std::string running = ini_boot(m, fg);
+                for (int i = 0; i < 3; ++i)
+                    if (boot == kFgVals[i]) running = kFgNames[i];
+                pending_note(true, running);
             }
         }
         end_rows();
     }
+    const std::string fg_cur = canonical_ini(fg, ini_now(fg));
+    const bool fg_wanted = fg_cur == "dlss" || fg_cur == "fsr3" || fg_cur == "2";
+    if ((extras::framegen_requested() || fg_wanted) && (d.vsync || m.edit.extras.latency.mode != extras::LatencyMode::Off))
+        ImGui::TextColored(kOrange, "%s", tr("Frame generation works best with VSync and low latency off below. With VSync on, the game "
+                                             "renders at most half the display's refresh rate."));
+    ImGui::TextDisabled(tr("Frame generation: %s. Files found: DLSS-G %s, FSR 3 %s."),
+                        extras::framegen_vsync_paused() ? tr("paused: VSync is on and the display is under twice the game's frame rate")
+                        : extras::framegen_running()    ? tr("on")
+                        : extras::framegen_requested()  ? tr("asked for, not running (see the log)")
+                                                        : tr("off"),
+                        extras::streamline_framegen_files() ? tr("yes") : tr("no"), extras::ffx_fg_files() ? tr("yes") : tr("no"));
     if (ck.valid)
         ImGui::TextDisabled(tr("Game clock %.3fx real time over %d s (1.000 is right), target %d fps, display rate %d, step %.2f frames"), ck.rate,
                             ck.window_s, ck.target, ck.display, static_cast<double>(ck.step));
     else
         ImGui::TextDisabled("%s", tr("Game clock: not running yet (title or loading)"));
 
-    play::DisplaySettings& d = m.edit.display;
     section("Presentation");
     if (begin_rows("pres")) {
-        row(m, "Vsync", When::Live, "Off: no forced vsync, the lowest latency; works with G-Sync / FreeSync and the frame limit. On: the display paces.");
+        row(m, "VSync", When::Live, "Off: no forced VSync, the lowest latency; works best with G-Sync / FreeSync and frame generation. On: the display paces.");
         if (check(m, "##vs", &d.vsync)) apply(host, m);
-        row(m, "Frame limit", When::Live, "Refresh rate follows the display. The game's own pace (30 / 60 / 120) still holds under it.");
+        row(m, "Frame limit", When::Live, "Auto follows the display's refresh rate. The game's own pace (30 / 60 / 120) still holds under it.");
         std::vector<std::string> names;
         int idx = -1;
         for (int i = 0; i < static_cast<int>(std::size(kFpsChoices)); ++i) {
-            char b[32];
+            char b[48];
             fps_name(kFpsChoices[i], b, sizeof b);
             names.emplace_back(b);
             if (kFpsChoices[i] == d.fps_cap) idx = i;
         }
         std::vector<const char*> ptrs;
         for (const std::string& s : names) ptrs.push_back(s.c_str());
-        char cur[32];
+        char cur[48];
         fps_name(d.fps_cap, cur, sizeof cur);
-        if (combo(m, "##cap", &idx, ptrs.data(), static_cast<int>(ptrs.size()), cur)) {
+        if (combo(m, "##cap", &idx, ptrs.data(), static_cast<int>(ptrs.size()), cur, true)) {
             d.fps_cap = kFpsChoices[idx];
             apply(host, m);
         }
@@ -1040,8 +1081,8 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
             if (want > 0 && d.fps_cap > 0 && d.fps_cap < want)
                 ImGui::TextColored(kOrange, tr("%d fps gameplay raises this limit to %d fps while it is on (the setting itself stays %d)."), want, want, d.fps_cap);
             else if (want > 0 && l && l->target_fps() > 0 && l->target_fps() < want - 1)
-                ImGui::TextColored(kOrange, tr("%d fps gameplay is held to %.0f fps by %s: use a faster display, or turn vsync off and set a limit of %d or more."),
-                                   want, l->target_fps(), d.vsync ? "vsync and the display's refresh rate" : "the display's refresh rate (limit: Refresh rate)", want);
+                ImGui::TextColored(kOrange, tr("%d fps gameplay is held to %.0f fps by %s: use a faster display, or turn VSync off and set a limit of %d or more."),
+                                   want, l->target_fps(), d.vsync ? tr("VSync and the display's refresh rate") : tr("the display's refresh rate (limit: Auto)"), want);
         }
         row(m, "Low latency", When::Restart, "NVIDIA Reflex or AMD Anti-Lag 2, whichever the GPU has. Keep it off with frame generation.");
         int lat = static_cast<int>(m.edit.extras.latency.mode);
@@ -1055,6 +1096,32 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
     const FrameLimiter* lim = ov.context().limiter;
     ImGui::TextDisabled(tr("Now: %.1f fps presented; frame limit %.1f, pacing to %.1f fps (the lower of the limit and the game's rate); present mode %s"),
                         live.fps, lim ? lim->target_fps() : 0.0, lim ? lim->effective_fps() : 0.0, live.present_mode);
+
+    section("Frame rate counter");
+    if (begin_rows("fps")) {
+        play::FpsSettings& f = m.edit.fps;
+        row(m, "Show the counter", When::Live, "A small frame rate counter in a corner. The hotkey flips it in the game.");
+        if (check(m, "##show", &f.show)) apply(host, m);
+        row(m, "Corner", When::Live, nullptr);
+        int corner = static_cast<int>(f.corner);
+        if (combo(m, "##corner", &corner, kCornerNames, 4)) {
+            f.corner = static_cast<play::Corner>(corner);
+            apply(host, m);
+        }
+        row(m, "Detail", When::Live, nullptr);
+        int detail = std::clamp(f.detail, 0, 2);
+        if (combo(m, "##detail", &detail, kDetailNames, 3)) {
+            f.detail = detail;
+            apply(host, m);
+        }
+        row(m, "Also in screenshots", When::Live, "Screenshots leave the counter out unless this is on.");
+        if (check(m, "##shots", &f.in_screenshots)) apply(host, m);
+        row(m, "Hotkey", When::Info, "[fps] key in controls.ini.");
+        const std::string key = play::input_name(f.key);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(key.empty() ? tr("none") : key.c_str());
+        end_rows();
+    }
 }
 
 // ---- Audio ------------------------------------------------------------------------------------------------------------------------------
@@ -1086,14 +1153,14 @@ void audio_page(UiHost& host, Menu& m) {
         int idx = a.device.empty() || a.device == "default" ? 0 : -1;
         for (size_t i = 0; i < m.audio_devices.size(); ++i)
             if (a.device == m.audio_devices[i]) idx = static_cast<int>(i) + 1;
-        if (combo(m, "##dev", &idx, names.data(), static_cast<int>(names.size()), a.device.c_str())) {
+        if (combo(m, "##dev", &idx, names.data(), static_cast<int>(names.size()), a.device.c_str(), true)) {
             a.device = idx == 0 ? "default" : m.audio_devices[static_cast<size_t>(idx - 1)];
             apply(host, m);
         }
         pending_note(a.device != m.boot.audio.device, m.boot.audio.device);
         row(m, "Speakers", When::Restart,
-            "Stereo, or 5.1 surround (front left and right, centre, LFE, rear left and right). Windows downmixes 5.1 on a stereo device, so pick 5.1 "
-            "only for a 5.1 or 7.1 output. [audio] channels in fefw.ini or NXRT_AUDIO_CHANNELS wins over this.");
+            "Stereo, or 5.1 surround (front left and right, centre, LFE, rear left and right). Pick 5.1 only when your system sound settings are "
+            "configured for 5.1 or 7.1 speakers; on a stereo device it will be downmixed. [audio] channels in fefw.ini or NXRT_AUDIO_CHANNELS wins over this.");
         const char* const kSpeakerNames[] = {"Stereo", "5.1 surround"};
         int spk = a.channels == 6 ? 1 : 0;
         if (combo(m, "##spk", &spk, kSpeakerNames, 2)) {
@@ -1138,8 +1205,8 @@ constexpr KeyRowName kKeyRows[] = {
 };
 
 void keyboard_section(Menu& m) {
-    section("Keyboard");
-    ImGui::TextWrapped("%s", tr("The keys each Switch button or stick has. To change them, close the game and edit [bindings.all] in controls.ini."));
+    if (!collapsible_section(m, tr("Keyboard"), "ctrl_keys", false)) return;
+    nxrt::gfx::text_wrapped("%s", tr("The keys each Switch button or stick has. To change them, close the game and edit [bindings.all] in controls.ini."));
     if (!begin_rows("keys")) return;
     std::vector<std::pair<std::string, std::string>> rows;   // label, keys
     auto add = [&](const std::string& label, const std::string& key) {
@@ -1179,48 +1246,55 @@ void keyboard_section(Menu& m) {
 // set what the PC mouse sends it.
 void mouse_section(UiHost& host, Menu& m) {
     section("Mouse");
-    ImGui::TextWrapped("The mouse works as the game's Joy-Con 2 mouse: move it and the game switches to its mouse controls (camera in "
-                       "bases and dungeons, map cursor in battle, selection in menus); press a key or use the controller and it switches back. "
-                       "The game's own speeds are the (Mouse) rows of its System > Settings; System > Mouse Controls lists every button.");
+    nxrt::gfx::text_wrapped("%s", tr("The mouse works as the game's Joy-Con 2 mouse: move it and the game switches to its mouse controls (camera in "
+                                "bases and dungeons, map cursor in battle, selection in menus); press a key or use the controller and it switches back. "
+                                "The game's own speeds are the (Mouse) rows of its System > Settings; System > Mouse Controls lists every button."));
     play::MouseSettings& ms = m.edit.mouse;
     if (begin_rows("mouse")) {
-        constexpr const char* kNames[] = {"Automatic (the last device used)", "Always the mouse", "Off"};
+        constexpr const char* kMouseNames[] = {"Automatic (the last device used)", "Always the mouse", "Off"};
         constexpr const char* kVals[] = {"auto", "on", "off"};
         const IniKey& k = *ini_key("input", "jc2_mouse");
         ini_combo_row(m, k, "Mouse controls", "Automatic: moving or clicking the mouse switches the game to its mouse controls, a key or "
                       "the controller switches back. Always: the game stays in its mouse controls. Off: the game never sees a mouse.",
-                      kNames, kVals, 3);
+                      kMouseNames, kVals, 3);
         const std::string v = lower(ini_now(k));
         const hid::Jc2MouseMode want = v == "off" ? hid::Jc2MouseMode::Off : v == "on" ? hid::Jc2MouseMode::On : hid::Jc2MouseMode::Auto;
         if (want != hid::jc2_mouse_mode()) hid::jc2_mouse_set_mode(want);
+        const bool mouse_off = want == hid::Jc2MouseMode::Off;
+        ImGui::BeginDisabled(mouse_off);
         row(m, "Mouse speed", When::Live, "How far the game's cursor and camera move per mouse count, before the game's own speed settings.");
         if (slider(m, "##jc2s", &ms.jc2_speed, 0.25, 4.0, 0.05, "%.2fx", nullptr, ImGuiSliderFlags_Logarithmic)) apply(host, m);
-        row(m, "Wake distance", When::Live, "How far the mouse must move (counts, within a quarter second) to switch to mouse controls.");
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(want != hid::Jc2MouseMode::Auto);
+        row(m, "Wake distance", When::Live, "How far the mouse must move (counts, within a quarter second) to switch to mouse controls (Automatic mode only).");
         if (slider(m, "##jc2w", &ms.jc2_wake, 0.0, 100.0, 1.0, "%.0f")) apply(host, m);
-        row(m, "Capture the mouse", When::Live, "While the game is in its mouse controls the Windows pointer is hidden and held in the "
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(mouse_off);
+        row(m, "Capture the mouse", When::Live, "While the game is in its mouse controls the system pointer is hidden and held in the "
             "window (the game draws its own cursor). A key, the controller, Alt+Tab or F1 frees it.");
         if (check(m, "##jc2c", &ms.jc2_capture)) apply(host, m);
+        ImGui::EndDisabled();
         const MouseInfo mi = mouse_info();
         const hid::Jc2Stats js = hid::jc2_mouse_stats();
         row(m, "Now", When::Info, nullptr);
         ImGui::AlignTextToFramePadding();
-        if (!mi.valid) ImGui::TextDisabled("the game has not set up its mouse yet");
-        else ImGui::Text("%s (mouse used %llu times)", mi.mode ? "mouse controls" : "buttons", static_cast<unsigned long long>(js.engages));
+        if (!mi.valid) ImGui::TextDisabled("%s", tr("the game has not set up its mouse yet"));
+        else ImGui::Text(tr("%s (mouse used %llu times)"), mi.mode ? tr("mouse controls") : tr("buttons"), static_cast<unsigned long long>(js.engages));
         end_rows();
     }
 }
 
-// ---- Haptics ----------------------------------------------------------------------------------------------------------------------------
+// ---- Vibration & haptics ----------------------------------------------------------------------------------------------------------------
 // How the game's HD Rumble value reaches the pad. The backends live in gfx/haptic.cpp: the standard two-motor rumble always
 // works, the DualSense gets real haptics, a Switch Pro Controller gets HD Rumble packets, an Xbox pad its four motors. The state line reports
 // what is actually driving the pad, not what was asked for.
-constexpr const char* kHapticNames[] = {"Automatic", "Off", "Standard rumble", "DualSense haptics"};
-constexpr int kHapticCount = 4;
+constexpr const char* kHapticNames[] = {"Automatic", "Off", "Standard rumble"};
+constexpr int kHapticCount = 3;
 
-void haptic_group(UiHost& host, Menu& m) {
+void vibration_group(UiHost& host, Menu& m) {
     play::PadSettings& p = m.edit.pad;
     const haptic::Status st = haptic::status();
-    section("Haptics");
+    section("Vibration");
     if (begin_rows("haptic")) {
         row(m, "Vibration", When::Live,
             "Automatic: DualSense haptics (cable or Bluetooth), HD Rumble for a Switch Pro Controller, all four motors of "
@@ -1229,29 +1303,62 @@ void haptic_group(UiHost& host, Menu& m) {
         int mode = std::clamp(p.haptic, 0, kHapticCount - 1);
         if (combo(m, "##hap", &mode, kHapticNames, kHapticCount)) {
             p.haptic = mode;
+            if (mode != 1) p.rumble = true;
             apply(host, m);
         }
+        const bool vib_off = p.haptic == 1 || !p.rumble;
+        ImGui::BeginDisabled(vib_off);
         row(m, "Vibration strength", When::Live,
-            "For the haptic backends. Left at -1 the haptics follow the rumble strength above instead, so an untouched "
-            "controls.ini keeps one strength knob; 0 silences them.");
-        double strength = static_cast<double>(p.haptic_strength);
-        if (slider(m, "##haps", &strength, -1.0, 100.0, 1.0, "%.0f%%")) {
-            p.haptic_strength = static_cast<int>(std::lround(strength));
-            apply(host, m);
+            "Overall vibration strength from 0% to 200% for both HD haptics and standard rumble.");
+        double pct = std::clamp(p.rumble_scale, 0.0, 2.0) * 100.0;
+        bool drag = false;
+        const bool commit = slider(m, "##rums", &pct, 0.0, 200.0, 5.0, "%.0f%%", &drag);
+        if (drag || commit) p.rumble_scale = std::clamp(pct / 100.0, 0.0, 2.0);
+        if (commit) apply(host, m);
+        ImGui::EndDisabled();
+        if (st.backend == haptic::Backend::DualSenseUsb || st.backend == haptic::Backend::DualSenseBt) {
+            ImGui::BeginDisabled(p.haptic != 0 || !p.rumble);
+            row(m, "DualSense speaker taps", When::Live,
+                "A DualSense also plays taps on its own speaker, in time with the vibration. Works over a cable and Bluetooth in Automatic mode.");
+            if (check(m, "##hdhap", &p.hd_haptics)) apply(host, m);
+            ImGui::EndDisabled();
+        }
+        if (st.backend == haptic::Backend::DualSenseUsb) {
+            row(m, "DualSense full volume over USB", When::Live,
+                "Over a cable, vibration and speaker strength follow the controller's volume. This raises it to 100% while you play and puts it back afterwards. On Linux the launcher does it, from the next start with Play.");
+            if (check(m, "##dsvol", &p.dualsense_full_volume)) apply(host, m);
         }
         row(m, "Test", When::Info, nullptr);
-        const bool can_test = st.running && st.requested != haptic::Mode::Off;
+        const bool can_test = st.running && st.requested != haptic::Mode::Off && p.rumble;
         ImGui::BeginDisabled(!can_test);
         if (button(m, "Buzz once")) haptic::test_start();
         ImGui::EndDisabled();
         end_rows();
     }
+    if (!p.rumble && p.haptic != 1) {
+        ImGui::TextColored(kOrange, "%s", tr("Rumble is turned off in controls.ini, so no vibration will play until enabled."));
+        ImGui::SameLine();
+        if (button(m, "Enable rumble")) {
+            p.rumble = true;
+            apply(host, m);
+        }
+    }
+    if (p.haptic_strength >= 0) {
+        ImGui::TextColored(kOrange, tr("Separate HD haptic strength (%d%%) is set in controls.ini."), p.haptic_strength);
+        ImGui::SameLine();
+        if (button(m, "Follow Vibration strength")) {
+            p.haptic_strength = -1;
+            apply(host, m);
+        }
+    }
+    if (st.backend == haptic::Backend::DualSenseUsb)
+        nxrt::gfx::text_wrapped("%s", tr("Weak vibration over USB? Raise the controller's volume in your system sound settings."));
     if (!st.dll) ImGui::TextDisabled("%s", tr("renhdrum.dll is not next to the game: the standard rumble only."));
     if (st.device[0] == 0) {
         ImGui::TextDisabled("%s", tr("No pad for the haptics yet."));
     } else {
         ImGui::TextDisabled(tr("%s: %s, %s"), st.device, tr(haptic::backend_name(st.backend)), tr(st.wired ? "on a cable" : "wireless"));
-        if (st.detail[0]) ImGui::TextWrapped("%s", tr(st.detail));
+        if (st.detail[0]) nxrt::gfx::text_wrapped("%s", tr(st.detail));
         ImGui::TextDisabled(tr("Live: %s; %llu values from the game, %llu packets sent."), st.running ? tr("yes") : tr("no"),
                             static_cast<unsigned long long>(st.pushes), static_cast<unsigned long long>(st.packets));
     }
@@ -1264,8 +1371,8 @@ void controls_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
         row(m, "Face buttons", When::Live,
             "By label: the button printed A is the Switch A (Xbox layout). By position: the bottom button is the Switch B, as on a Switch pad.");
         int lay = p.label_abxy ? 0 : 1;
-        constexpr const char* kLayout[] = {"By label (Xbox A = Switch A)", "By position (bottom = Switch B)"};
-        if (combo(m, "##lay", &lay, kLayout, 2)) {
+        constexpr const char* kLayoutNames[] = {"By label (Xbox A = Switch A)", "By position (bottom = Switch B)"};
+        if (combo(m, "##lay", &lay, kLayoutNames, 2)) {
             p.label_abxy = lay == 0;
             apply(host, m);
         }
@@ -1283,38 +1390,35 @@ void controls_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
         if (slider(m, "##smax", &p.stick_max, 0.5, 1.0, 0.01, "%.2f")) apply(host, m);
         row(m, "Trigger threshold", When::Live, "Analog trigger travel that counts as ZL / ZR pressed.");
         if (slider(m, "##trig", &p.trigger_threshold, 0.05, 1.0, 0.05, "%.2f")) apply(host, m);
-        row(m, "Rumble", When::Live, nullptr);
-        if (check(m, "##rum", &p.rumble)) apply(host, m);
-        row(m, "Rumble strength", When::Live, nullptr);
-        if (slider(m, "##rums", &p.rumble_scale, 0.0, 2.0, 0.1, "%.1fx")) apply(host, m);
         end_rows();
     }
     if (live.pads == 0) ImGui::TextDisabled("%s", tr("No controller connected."));
-    else ImGui::TextDisabled(tr("%d connected: %s (rumble %s)"), live.pads, live.pad_name.c_str(), live.pad_rumble ? "yes" : "no");
-    haptic_group(host, m);
+    else ImGui::TextDisabled(tr("%d connected: %s (rumble %s)"), live.pads, live.pad_name.c_str(), live.pad_rumble ? tr("yes") : tr("no"));
+    vibration_group(host, m);
     mouse_section(host, m);
 
-    section("Button mapping");
-    ImGui::TextWrapped("%s", tr("What each controller button presses on the Switch pad. Default keeps the layout above."));
-    if (begin_rows("map")) {
-        for (int i = 0; i < play::kPadSrcCount; ++i) {
-            uint64_t& v = p.remap[i];
-            int sel = -1;
-            for (int c = 0; c < kPadChoiceCount; ++c)
-                if (pad_choice_value(c) == v) sel = c;
-            ImGui::PushID(i);
-            row(m, kPadSrcLabels[i], When::Live, "Left / right or A to change.");
-            if (combo(m, "##map", &sel, kPadChoiceNames, kPadChoiceCount, "Custom (set in controls.ini)")) {
-                v = pad_choice_value(sel);
-                apply(host, m);
+    if (collapsible_section(m, tr("Button mapping"), "ctrl_map", false)) {
+        nxrt::gfx::text_wrapped("%s", tr("What each controller button presses on the Switch pad. Default keeps the layout above."));
+        if (begin_rows("map")) {
+            for (int i = 0; i < play::kPadSrcCount; ++i) {
+                uint64_t& v = p.remap[i];
+                int sel = -1;
+                for (int c = 0; c < kPadChoiceCount; ++c)
+                    if (pad_choice_value(c) == v) sel = c;
+                ImGui::PushID(i);
+                row(m, kPadSrcLabels[i], When::Live, "Left / right or A to change.");
+                if (combo(m, "##map", &sel, kPadChoiceNames, kPadChoiceCount, "Custom (set in controls.ini)")) {
+                    v = pad_choice_value(sel);
+                    apply(host, m);
+                }
+                ImGui::PopID();
             }
-            ImGui::PopID();
+            end_rows();
         }
-        end_rows();
-    }
-    if (button(m, "Reset the mapping")) {
-        for (uint64_t& v : p.remap) v = play::kPadDefault;
-        apply(host, m);
+        if (button(m, "Reset the mapping")) {
+            for (uint64_t& v : p.remap) v = play::kPadDefault;
+            apply(host, m);
+        }
     }
     keyboard_section(m);
     ImGui::Spacing();
@@ -1323,8 +1427,8 @@ void controls_page(UiHost& host, Menu& m, const play::LiveStatus& live) {
 
 // ---- Game -------------------------------------------------------------------------------------------------------------------------------
 // The languages the game ships (games/fefw/fefw_data.cpp), by the names the settings service reads (services/common.cpp). "" is Automatic.
-// ImGui's font has no CJK glyphs, so the names are English.
-constexpr const char* kLangNames[] = {"Automatic (Windows language)", "English (US)",   "English (UK)",           "Japanese",
+// The names are keys of the menu's translation tables.
+constexpr const char* kLangNames[] = {"Automatic (system language)", "English (US)",   "English (UK)",           "Japanese",
                                       "French",                       "French (Canada)", "German",                 "Italian",
                                       "Spanish (Spain)",              "Spanish (Latin America)", "Korean",         "Chinese (Simplified)",
                                       "Chinese (Traditional)"};
@@ -1336,31 +1440,58 @@ void game_page(UiHost& host, Menu& m) {
     section("Language");
     if (begin_rows("lang")) {
         row(m, "Game language", When::Restart,
-            "The language of the game's text and voices. Automatic uses your Windows display language when the game has it, else English. "
+            "The language of the game's text and voices. Automatic uses your system display language when the game has it, else English. "
             "It applies the next time the game starts. [tweaks] language in controls.ini; [system] language in fefw.ini wins over it.");
         std::string& lang = m.edit.fastboot.language;
-        int sel = -1;
-        for (int i = 0; i < kLangCount; ++i) {
-            const std::string want = kLangVals[i];
-            if (want.size() == lang.size() && std::equal(want.begin(), want.end(), lang.begin(), [](char a, char b) { return std::tolower(a) == std::tolower(b); }))
-                sel = i;
-        }
-        if (combo(m, "##lang", &sel, kLangNames, kLangCount, lang.c_str())) {
+        const auto lang_index = [](const std::string& s) {
+            const std::string l = lower(s);
+            for (int i = 0; i < kLangCount; ++i)
+                if (lower(kLangVals[i]) == l) return i;
+            return -1;
+        };
+        int sel = lang_index(lang);
+        if (combo(m, "##lang", &sel, kLangNames, kLangCount, lang.c_str(), true)) {
             lang = kLangVals[sel];
             apply(host, m);
         }
+        if (lower(lang) != lower(m.boot.fastboot.language)) {
+            const int boot_i = lang_index(m.boot.fastboot.language);
+            pending_note(true, boot_i >= 0 ? kLangNames[boot_i] : m.boot.fastboot.language);
+        }
+        end_rows();
+    }
+    section("Pause");
+    if (begin_rows("pause")) {
+        row(m, "Pause while this menu is open", When::Live,
+            "Freezes the game, cutscenes, movies and audio while the F1 menu is open. [tweaks] pause_in_menu in controls.ini.");
+        if (check(m, "##pause_menu", &m.edit.fastboot.pause_in_menu)) apply(host, m);
+        row(m, "Pause in the background", When::Live,
+            "Freezes the game, cutscenes, movies and audio while the window is not in focus (Alt+Tab, Steam menu, Quick Access). [tweaks] pause_unfocused in controls.ini.");
+        if (check(m, "##pause_bg", &m.edit.fastboot.pause_unfocused)) apply(host, m);
         end_rows();
     }
     section("Movies");
     if (begin_rows("mov")) {
-        constexpr const char* kNames[] = {"Play them (AV1 on the CPU)", "Skip them"};
+        constexpr const char* kMovieNames[] = {"Play them (AV1 on the CPU)", "Skip them"};
         constexpr const char* kVals[] = {"host", "skip"};
         ini_combo_row(m, *ini_key("media", "movies"), "Movies", "The game's movies are decoded on the CPU (dav1d). Skip makes each one end at once, as a skip does.",
-                      kNames, kVals, 2);
+                      kMovieNames, kVals, 2);
         end_rows();
     }
+    if (!update::current_version().empty()) {   // a release package; a build from source never checks
+        section("Updates");
+        if (begin_rows("upd")) {
+            constexpr const char* kNames[] = {"Off", "On"};
+            constexpr const char* kVals[] = {"0", "1"};
+            ini_combo_row(m, *ini_key("update", "check"), "Check for updates",
+                          "Asks GitHub once at start whether a newer release is out, and says so. Nothing is downloaded: the launcher installs updates.",
+                          kNames, kVals, 2);
+            end_rows();
+        }
+        update::start();   // turned on just now (it runs once, and not at all while off)
+    }
     section("Files");
-    ImGui::TextDisabled(tr("Game settings: %s"), config_file_path().empty() ? "(none)" : config_file_path().c_str());
+    ImGui::TextDisabled(tr("Game settings: %s"), config_file_path().empty() ? tr("(none)") : config_file_path().c_str());
     ImGui::TextDisabled(tr("Controls and display: %s"), host.settings_path().c_str());
     ImGui::TextDisabled("%s", tr("Every key: runtime/docs/CONFIG.md"));
     section("About");
@@ -1389,6 +1520,7 @@ constexpr PhaseRow kPhases[] = {
     {kHpGameSvc, "Game thread: system calls", 0},
     {kHpGameIpc, "service requests", 1},
     {kHpGameWait, "waits and sleeps", 1},
+    {kHpGameGuestSync, "Game thread: guest sync / spin waits", 0},
     {kHpFaults, "Write-watch faults (all threads)", 0},
     {kHpPoolImport, "Memory pool imports", 0},
 };
@@ -1443,8 +1575,10 @@ void cpu_group(Menu& m) {
     }
     ImGui::TextUnformatted(c.brand.empty() ? tr("Unknown processor") : c.brand.c_str());
     char split[96] = "";
-    if (c.perf_cores || c.eff_cores)
-        std::snprintf(split, sizeof split, tr(" (%d performance with %d threads, %d efficiency)"), c.perf_cores, c.perf_threads, c.eff_cores);
+    if (c.perf_cores || c.eff_cores) {
+        split[0] = ' ';
+        std::snprintf(split + 1, sizeof split - 1, tr("(%d performance with %d threads, %d efficiency)"), c.perf_cores, c.perf_threads, c.eff_cores);
+    }
     ImGui::TextDisabled(tr("%d cores%s, %d threads; base clock %.2f GHz; L2 %.1f MB, L3 %.1f MB; %.1f GB of memory"), c.cores, split, c.logical,
                         c.base_mhz / 1000.0, c.l2_kb / 1024.0, c.l3_kb / 1024.0, static_cast<double>(c.ram_total) / 1073741824.0);
     const char* build = cpu::game_build();
@@ -1508,7 +1642,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
         const float p99 = n ? sorted[std::min(n - 1, static_cast<size_t>(static_cast<double>(n) * 0.99))] : 0.f;
         const float avg = n ? sum / static_cast<float>(n) : 0.f;
         char overlay[128];
-        std::snprintf(overlay, sizeof overlay, "avg %.2f ms (%.1f fps)  99%% %.1f ms  worst %.1f ms", avg, avg > 0 ? 1000.0 / avg : 0.0, p99, mx);
+        std::snprintf(overlay, sizeof overlay, tr("avg %.2f ms (%.1f fps)  99%% %.1f ms  worst %.1f ms"), avg, avg > 0 ? 1000.0 / avg : 0.0, p99, mx);
         const float top = std::max(34.f, std::ceil(mx / 8.33f) * 8.33f);
         ImGui::PlotLines("##ft", ft, static_cast<int>(n), 0, overlay, 0.f, top, ImVec2(-FLT_MIN, px(110)));
         ImGui::TextDisabled(tr("The last %d presented frames; the scale tops out at %.0f ms (16.7 ms = 60 fps, 33.3 ms = 30 fps)."), static_cast<int>(n),
@@ -1518,15 +1652,15 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
     section("Where the frame goes (ms per presented frame, last half second)");
     sample_timings(m, r);
     if (ImGui::BeginTable("phases", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV)) {
-        ImGui::TableSetupColumn("Phase", ImGuiTableColumnFlags_WidthStretch, 0.62f);
-        ImGui::TableSetupColumn("ms / frame", ImGuiTableColumnFlags_WidthStretch, 0.19f);
-        ImGui::TableSetupColumn("share of the frame", ImGuiTableColumnFlags_WidthStretch, 0.19f);
+        ImGui::TableSetupColumn(tr("Phase"), ImGuiTableColumnFlags_WidthStretch, 0.62f);
+        ImGui::TableSetupColumn(tr("ms / frame"), ImGuiTableColumnFlags_WidthStretch, 0.19f);
+        ImGui::TableSetupColumn(tr("share of the frame"), ImGuiTableColumnFlags_WidthStretch, 0.19f);
         ImGui::TableHeadersRow();
         for (const PhaseRow& p : kPhases) {
             ImGui::TableNextRow();
             ImGui::TableSetColumnIndex(0);
             if (p.depth) ImGui::Indent(px(18));
-            ImGui::TextUnformatted(p.name);
+            ImGui::TextUnformatted(tr(p.name));
             if (p.depth) ImGui::Unindent(px(18));
             ImGui::TableSetColumnIndex(1);
             ImGui::Text("%.2f", m.phase_ms[p.phase]);
@@ -1557,6 +1691,8 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
 
     cpu_group(m);
 
+    live_status_group();
+
     section("Game clock");
     const ClockInfo ck = clock_info();
     if (ck.valid)
@@ -1564,7 +1700,22 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
                     ck.display, static_cast<double>(ck.step));
     else
         ImGui::TextDisabled("%s", tr("Not running yet (title or loading)."));
-    ImGui::TextDisabled(tr("Hooks at start: fps60 %s, fps120 %s, smooth step %s"), ck.fps60 ? "on" : "off", ck.fps120 ? "on" : "off", ck.smooth ? "on" : "off");
+    ImGui::TextDisabled(tr("Hooks at start: fps60 %s, fps120 %s, smooth step %s"), ck.fps60 ? tr("on") : tr("off"), ck.fps120 ? tr("on") : tr("off"), ck.smooth ? tr("on") : tr("off"));
+    if (begin_rows("clk_dbg")) {
+        const IniKey& kfix = *ini_key("fefw", "frame_fixes");
+        row(m, "Frame-rate fixes", When::Live,
+            "At 60 and 120 fps: physics, capes and hair, cutscene shakes, map markers, menu animations and dialogue typing that count frames move at "
+            "their 30 fps speed. [fefw] frame_fixes_skip in the ini turns single groups off.");
+        if (!env_locked(kfix)) {
+            constexpr const char* kFix[] = {"On", "Off"};
+            int fidx = normalized(kfix, ini_now(kfix)) == "1" ? 0 : 1;
+            if (combo(m, "##fix", &fidx, kFix, 2)) {
+                frame_set_enabled(fidx == 0);   // applies at once (fefw_frame.cpp)
+                ini_put(m, kfix, fidx == 0 ? "1" : "0");
+            }
+        }
+        end_rows();
+    }
 
     section("Ultrawide");
     const WideInfo wi = wide_info();
@@ -1584,7 +1735,7 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
         row(m, "Game clock log", When::Live, "A log line with the game clock's speed every this many seconds ([fefw] clock_log); 0 is off.");
         if (!env_locked(clk)) {
             int period = ck.period_s;
-            if (islider(m, "##clk", &period, 0, 60, 5, period ? "every %d s" : "off")) {
+            if (islider(m, "##clk", &period, 0, 60, 5, period ? tr("every %d s") : tr("off"))) {
                 set_clock_log(period);
                 ini_put(m, clk, std::to_string(period));
             }
@@ -1621,20 +1772,35 @@ void debug_page(UiHost& host, Menu& m, gfx::Overlay& ov) {
                         static_cast<unsigned long long>(log_count(LogLevel::Warn)));
 }
 
+// ---- code mods' own settings (mod API version 4, add_panel) ---------------------------------------------------------------------------
+void mods_page(Menu& m) {
+    m.help = "Settings from your code mods.";
+    if (m.focus_first && m.tab == m.focus_tab) {   // the gamepad cursor starts on the first panel
+        ImGui::SetKeyboardFocusHere();
+        ImGui::SetNavCursorVisible(true);
+        m.focus_first = false;
+    }
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);   // a mod's widgets carry their labels to the right
+    gfx::draw_mod_panels();
+    ImGui::PopItemWidth();
+}
+
 // ---- what waits for a restart -----------------------------------------------------------------------------------------------------------
 std::string pending_list(Menu& m) {
     std::string s;
-    auto add = [&](const char* what) { s += (s.empty() ? "" : ", ") + std::string(what); };
+    auto add = [&](const char* what) { s += (s.empty() ? "" : ", ") + std::string(tr(what)); };
     for (const IniKey& k : kIni)
         if (ini_pending(m, k)) add(k.label);
     const play::Settings& e = m.edit;
     const play::Settings& b = m.boot;
     if (e.extras.hdr.mode != b.extras.hdr.mode) add("HDR output");
     if (e.extras.hdr.format != b.extras.hdr.format) add("HDR signal");
+    if (e.extras.hdr.wide_gamut != b.extras.hdr.wide_gamut) add("wide colour");
     if (e.extras.latency.mode != b.extras.latency.mode) add("low latency");
     if (e.extras.latency.log_timings != b.extras.latency.log_timings) add("latency log");
     if (e.audio.device != b.audio.device) add("audio device");
     if (e.audio.channels != b.audio.channels) add("speakers");
+    if (lower(e.fastboot.language) != lower(b.fastboot.language)) add("game language");
     return s;
 }
 
@@ -1642,8 +1808,6 @@ std::string pending_list(Menu& m) {
 
 // ---- the window -------------------------------------------------------------------------------------------------------------------------
 void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
-    static bool i18n_once = [] { nxrt::gfx::menu_i18n_init(); return true; }();
-    (void)i18n_once;
     Menu& m = menu();
     if (!m.loaded) {
         m.boot = host.settings();
@@ -1661,6 +1825,7 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     if (!ImGui::IsAnyItemActive()) m.edit = host.settings();   // the working copy follows the game (the counter hotkey, Alt+Enter)
     const play::LiveStatus live = host.status();
 
+    const int tabs = gfx::has_mod_panels() ? kTabCount : kTabMods;   // no Mods tab without a mod that has a panel
     // B or Escape go back; with nothing open or held they close the menu
     const bool back = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || ImGui::IsKeyPressed(ImGuiKey_Escape, false);
     if (back && !m.busy_last && !opened) ov.request_hide();
@@ -1668,7 +1833,7 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     if (!ImGui::IsAnyItemActive() && !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopup)) {
         int step = ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) ? 1 : ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) ? -1 : 0;
         if (step) {
-            m.tab_request = (m.tab + step + kTabCount) % kTabCount;
+            m.tab_request = (m.tab + step + tabs) % tabs;
             m.focus_tab = m.tab_request;
             m.focus_first = true;
         }
@@ -1689,16 +1854,16 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
     if (ImGui::Begin("##fefw_menu", nullptr, wf)) {
         ImGui::TextColored(kAccent, "%s", tr("Fire Emblem: Fortune's Weave"));
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", tr(" settings"));
-        const char* hint = "L / R tabs   A select   B close";
+        ImGui::TextDisabled(" %s", tr("settings"));
+        const char* hint = tr("L / R tabs   A select   B close");
         ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(hint).x);
-        ImGui::TextDisabled("%s", tr(hint));
+        ImGui::TextDisabled("%s", hint);
 
         m.help.clear();
         const float help_h = ImGui::GetTextLineHeightWithSpacing() * 2.2f;
         const float bottom = help_h + ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y * 3;
         if (ImGui::BeginTabBar("##tabs", ImGuiTabBarFlags_NoTabListScrollingButtons | ImGuiTabBarFlags_FittingPolicyShrink)) {
-            for (int t = 0; t < kTabCount; ++t) {
+            for (int t = 0; t < tabs; ++t) {
                 char label[48];
                 std::snprintf(label, sizeof label, "  %s  ###tab%d", tr(kTabNames[t]), t);
                 if (!ImGui::BeginTabItem(label, nullptr, m.tab_request == t ? ImGuiTabItemFlags_SetSelected : 0)) continue;
@@ -1713,6 +1878,7 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
                     case kTabControls: controls_page(host, m, live); break;
                     case kTabGame: game_page(host, m); break;
                     case kTabDebug: debug_page(host, m, ov); break;
+                    case kTabMods: mods_page(m); break;
                 }
                 ImGui::PopItemWidth();
                 ImGui::EndChild();
@@ -1725,8 +1891,8 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
         // bottom: the row's description, the notice or what waits for a restart, Close
         ImGui::Separator();
         ImGui::PushTextWrapPos(0.f);
-        if (!m.help.empty()) ImGui::TextUnformatted(tr(m.help.c_str()));
-        else ImGui::TextDisabled("%s", tr("Changes apply at once and are saved. Rows marked restart apply when the game starts again."));
+        if (!m.help.empty()) nxrt::gfx::text_wrapped("%s", tr(m.help.c_str()));
+        else nxrt::gfx::text_wrapped_disabled("%s", tr("Changes apply at once and are saved. Rows marked restart apply when the game starts again."));
         ImGui::PopTextWrapPos();
         ImGui::SetCursorPosY(ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - ImGui::GetFrameHeight());
         const std::string waits = pending_list(m);
@@ -1736,6 +1902,9 @@ void settings_menu(play::UiHost& host, gfx::Overlay& ov) {
         } else if (!waits.empty()) {
             ImGui::AlignTextToFramePadding();
             ImGui::TextColored(kOrange, tr("Restart the game to apply: %s"), waits.c_str());
+        } else if (m.tab == kTabMods) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", tr("Each mod decides whether its settings are saved."));
         } else {
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled(tr("Saved to %s and %s"), config_file_path().c_str(), host.settings_path().c_str());

@@ -12,6 +12,9 @@
 //   * steady clock: ticks since start-up (kernel::system_tick, 19.2 MHz, 1 tick = 625/12 ns) + a fixed epoch of 3600 s + the internal
 //     offset + the test offset (both in ns, TimeSpanType). Seconds are the floor of that sum; the sequence is monotonic.
 //   * every change of an offset rewrites the shared memory, so the guest's fast GetCurrentTime path sees the same values.
+//   * that path reads posix time as a context's offset + steady time, so the contexts also go stale when the host clock moves against
+//     the steady clock: the host clock is set or synchronised, or the performance counter stands still while the PC sleeps (Proton).
+//     Once the shared memory is handed out, a thread compares the two every second and rewrites the contexts after 500 ms of movement.
 //
 // Time shared memory (0x1000 bytes, offsets as TimeSharedMemory.cs writes them). A block is a u32 index at `off`, `pad` bytes, then two
 // slots; the live slot is (index & 1). Writers bump the index after writing the free slot.
@@ -20,15 +23,19 @@
 //   0x080 Network SystemClockContext x2 (pad 4; slots 0x088, 0x0A8)
 //   0x0C8 automatic correction flag x2 (pad 0; slots 0x0CC, 0x0CD; 1 byte each)
 //   0x0D0 ContinuousAdjustmentTimePoint x2 (pad 4; slots 0x0D8, 0x110; 0x38 each): u64 clock_offset (= start tick in ns),
-//         i64 multiplier (1), i64 divisor_log2 (0), SystemClockContext {offset 0, {time_point 0, uuid}}
+//         i64 diff_scale (0), i64 shift_amount (0), i64 base, i64 limit (both = epoch + internal + test - tick0, ns), uuid source
+//         The SDK reads steady ns = now + correction (now = raw tick in ns), with v = (((now - clock_offset) * diff_scale)
+//         >> shift_amount) + base and correction = max(v, limit) if diff_scale < 0, else min(v, limit).
 // The user clock has no slot of its own (the layout of the console has none): it is the local context.
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -43,6 +50,9 @@
 
 #include "nxrt/config.h"
 #include "nxrt/kernel.h"
+#include "nxrt/log.h"
+#include "nxrt/memory.h"
+#include "nxrt/services_api.h"
 #include "nxrt/tt.h"
 #include "services_internal.h"
 #include "timezone.h"
@@ -56,6 +66,8 @@ constexpr uint64_t kSteadyEpochNs = kSteadyEpochSeconds * 1000000000ull;
 constexpr uint8_t kSourceId[16] = {'n', 'x', 'r', 't', '-', 's', 't', 'e', 'a', 'd', 'y', '-', 'c', 'l', 'k', '1'};   // clock_source_id
 constexpr uint32_t kShmSize = 0x1000;
 constexpr int64_t kRtcEpochUnix = 946684800;                            // 2000-01-01T00:00:00Z in posix seconds (RTC counts from here)
+constexpr auto kShmCheckPeriod = std::chrono::seconds(1);               // how often the clock contexts in the shared memory are checked
+constexpr int64_t kShmMaxDriftNs = 500000000;                           // movement of host against steady clock that rewrites them
 
 constexpr uint32_t kOffSteady = 0x000, kPadSteady = 4;
 constexpr uint32_t kOffLocal = 0x038, kPadLocal = 4;
@@ -92,9 +104,11 @@ struct SysCtx {
 };
 struct Adjust {
     uint64_t clock_offset;
-    int64_t multiplier;
-    int64_t divisor_log2;
-    SysCtx ctx;
+    int64_t diff_scale;
+    int64_t shift_amount;
+    int64_t base;       // added to the scaled elapsed time
+    int64_t limit;      // one-sided bound of that sum: a floor when diff_scale < 0, else a ceiling
+    uint8_t source[16];
 };
 static_assert(sizeof(SteadyCtx) == 0x18);
 static_assert(sizeof(SysCtx) == 0x20);
@@ -112,18 +126,25 @@ struct State {
     std::string host_name;
     std::vector<uint8_t> host_rule, utc_rule;
     int64_t location_updated = 0;                         // steady seconds when the device location was last set
+    int64_t shm_lead_ns = 0;                              // host minus steady clock when the shared memory contexts were last written
+    uint64_t shm_paused_ns = 0;                           // kernel::paused_ns() when the shared memory contexts were last written
     std::unique_ptr<ServiceSharedMemory> shm;
     ServiceEvent clock_event, tz_event;                   // never signaled
+    std::thread refresher;                                // runs refresh_main from the first hand-out of the shared memory
+    std::condition_variable refresher_cv;
+    bool refresher_stop = false;
 };
 
+// Neither is ever destroyed: the refresher thread (joined by time_reset()) may still run while the process exits.
 std::mutex& mu() {
-    static std::mutex m;
-    return m;
+    static std::mutex* m = new std::mutex();
+    return *m;
 }
 State& raw_state() {
-    static State s;
-    return s;
+    static State* s = new State();
+    return *s;
 }
+std::atomic<int64_t> g_host_skew_ns{0};                   // added to the host clock: tests move it as a clock change would
 
 std::string ascii_lower(std::string s) {
     for (char& c : s)
@@ -144,19 +165,23 @@ uint64_t raw_ticks_ns() {
     return (t / hz) * 1000000000ull + (t % hz) * 1000000000ull / hz;
 }
 
-int64_t host_unix_now() {
+int64_t host_unix_ns() {
 #if defined(_WIN32)
     const uint64_t t = tt::wall_filetime();   // 100 ns ticks since 1601-01-01 (the host clock; a fixed epoch + virtual time in deterministic test mode)
-    return static_cast<int64_t>((t - 116444736000000000ull) / 10000000ull);
+    const int64_t ns = static_cast<int64_t>(t - 116444736000000000ull) * 100;
 #else
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 #endif
+    return ns + g_host_skew_ns.load(std::memory_order_relaxed);
 }
+int64_t host_unix_now() { return host_unix_ns() / 1000000000; }
 
 int64_t steady_total_ns(const State& s) {
     return static_cast<int64_t>(raw_ticks_ns() - s.tick0_ns) + static_cast<int64_t>(kSteadyEpochNs) + s.internal_ns + s.test_ns;
 }
 int64_t steady_secs(const State& s) { return steady_total_ns(s) / 1000000000; }
+// How far the host clock is ahead of the steady clock: constant while both run and nothing sets the host clock.
+int64_t host_lead_ns(const State& s) { return host_unix_ns() - steady_total_ns(s); }
 
 struct Now {
     int64_t host, steady;
@@ -225,7 +250,11 @@ const std::vector<uint8_t>* rule_for_name(State& s, const std::string& name) {
 }
 
 // ---- shared memory ------------------------------------------------------------------------------------------------------------
-uint8_t* shm_base(State& s) { return (s.shm && s.shm->ok()) ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(s.shm->host())) : nullptr; }
+// Runs fn on the shared memory, which the guest can neither map nor unmap meanwhile; nothing when there is none. Caller holds mu().
+template <class F>
+void with_shm(State& s, F fn) {
+    if (s.shm) s.shm->with_host([&](uint64_t host) { fn(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(host))); });
+}
 
 // Ryujinx TimeSharedMemory.WriteObjectToSharedMemory: write the free slot, then publish the new index.
 void lifo_write(uint8_t* base, uint32_t off, uint32_t pad, const void* obj, uint32_t size) {
@@ -237,30 +266,94 @@ void lifo_write(uint8_t* base, uint32_t off, uint32_t pad, const void* obj, uint
     std::memcpy(base + off, &n, 4);
 }
 
-void write_shm(State& s) {
-    uint8_t* b = shm_base(s);
-    if (!b) return;
-    const Now n = now_of(s);
+// The local and network clock contexts from one reading of the clocks. An offset is the host clock's lead over the steady clock rounded
+// down. A difference of two whole-second readings would depend on where in the second the write lands, and a rewrite could then step the
+// guest's date back although the host clock moved forward.
+void write_clock_contexts(State& s, uint8_t* b) {
+    const int64_t steady_ns = steady_total_ns(s);
+    const uint64_t paused_ns = kernel::paused_ns();
+    s.shm_lead_ns = host_unix_ns() - steady_ns;
+    s.shm_paused_ns = paused_ns;
+    Now n{};
+    n.steady = steady_ns / 1000000000;
+    n.host = n.steady + s.shm_lead_ns / 1000000000;   // sys_ctx() then gives offset = lead in whole seconds + delta
+    const SysCtx lc = sys_ctx(n, s.local_delta);
+    lifo_write(b, kOffLocal, kPadLocal, &lc, sizeof lc);
+    const SysCtx nc = sys_ctx(n, s.network_delta);
+    lifo_write(b, kOffNetwork, kPadNetwork, &nc, sizeof nc);
+}
 
+void write_blocks(State& s, uint8_t* b) {
     SteadyCtx sc{};
     sc.internal_offset = static_cast<uint64_t>(static_cast<int64_t>(kSteadyEpochNs) + s.internal_ns + s.test_ns);
     std::memcpy(sc.source, kSourceId, 16);
     lifo_write(b, kOffSteady, kPadSteady, &sc, sizeof sc);
 
-    const SysCtx lc = sys_ctx(n, s.local_delta);
-    lifo_write(b, kOffLocal, kPadLocal, &lc, sizeof lc);
-    const SysCtx nc = sys_ctx(n, s.network_delta);
-    lifo_write(b, kOffNetwork, kPadNetwork, &nc, sizeof nc);
+    write_clock_contexts(s, b);
 
     const uint8_t ac = s.auto_correction ? 1 : 0;
     lifo_write(b, kOffAutoCorr, kPadAutoCorr, &ac, 1);
 
+    // Publish a constant correction (scale 0, base == limit) so the SDK's shared-memory reader matches steady_total_ns().
+    const int64_t adj_ns = static_cast<int64_t>(kSteadyEpochNs) + s.internal_ns + s.test_ns - static_cast<int64_t>(s.tick0_ns);
     Adjust adj{};
     adj.clock_offset = s.tick0_ns;
-    adj.multiplier = 1;
-    adj.divisor_log2 = 0;
-    std::memcpy(adj.ctx.source, kSourceId, 16);
+    adj.diff_scale = 0;
+    adj.shift_amount = 0;
+    adj.base = adj_ns;
+    adj.limit = adj_ns;
+    std::memcpy(adj.source, kSourceId, 16);
     lifo_write(b, kOffAdjust, kPadAdjust, &adj, sizeof adj);
+}
+
+void write_shm(State& s) {
+    with_shm(s, [&](uint8_t* b) { write_blocks(s, b); });
+}
+
+// Rewrites the clock contexts when the host clock has moved against the steady clock since they were written. Caller holds mu().
+void refresh_shm_locked(State& s) {
+    if (tt::deterministic() || kernel::is_paused()) return;   // virtual clock in tt; steady clock is intentionally frozen while paused
+    const int64_t prev_lead_ns = s.shm_lead_ns;
+    const uint64_t prev_paused_ns = s.shm_paused_ns;
+    const int64_t moved = host_lead_ns(s) - prev_lead_ns;
+    const int64_t pause_delta = static_cast<int64_t>(kernel::paused_ns() - prev_paused_ns);
+    const int64_t host_moved = moved - pause_delta;
+    const bool need_rewrite = moved <= -kShmMaxDriftNs || moved >= kShmMaxDriftNs;
+    const bool host_jumped = host_moved <= -kShmMaxDriftNs || host_moved >= kShmMaxDriftNs;
+    if (!need_rewrite && !host_jumped) return;
+    if (kernel::is_paused()) return;
+    with_shm(s, [&](uint8_t* b) {
+        if (!mem::is_mapped(reinterpret_cast<uint64_t>(b), kShmSize)) return;   // the memory map was torn down (tests)
+        write_clock_contexts(s, b);
+        // Runtime pause freezes the steady clock while wall time keeps moving; subtract pause time before logging host-clock drift.
+        const int64_t actual_moved = s.shm_lead_ns - prev_lead_ns;
+        const int64_t actual_pause_delta = static_cast<int64_t>(s.shm_paused_ns - prev_paused_ns);
+        const int64_t actual_host_moved = actual_moved - actual_pause_delta;
+        if (actual_host_moved <= -kShmMaxDriftNs || actual_host_moved >= kShmMaxDriftNs) {
+            NXLOG_I("time", "the host clock moved %+.3f s against the steady clock: shared memory clock contexts rewritten",
+                    static_cast<double>(actual_host_moved) * 1e-9);
+        }
+    });
+}
+
+void refresh_main() {
+    State& s = raw_state();
+    std::unique_lock<std::mutex> lk(mu());
+    while (!s.refresher_cv.wait_for(lk, kShmCheckPeriod, [&] { return s.refresher_stop; })) refresh_shm_locked(s);
+}
+
+void stop_refresher() {
+    State& s = raw_state();
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> lk(mu());
+        s.refresher_stop = true;
+        t = std::move(s.refresher);
+    }
+    s.refresher_cv.notify_all();
+    if (t.joinable()) t.join();
+    std::lock_guard<std::mutex> lk(mu());
+    s.refresher_stop = false;
 }
 
 // Start-up state: every offset zero, the start tick taken now, the shared memory zeroed and written once.
@@ -279,10 +372,10 @@ void init_locked(State& s) {
     s.utc_rule.clear();
     if (!s.shm) s.shm = std::make_unique<ServiceSharedMemory>(kShmSize, "time");
     s.location_updated = steady_secs(s);
-    if (uint8_t* b = shm_base(s)) {
+    with_shm(s, [&](uint8_t* b) {
         std::memset(b, 0, kShmSize);
-        write_shm(s);
-    }
+        write_blocks(s, b);
+    });
 }
 
 // Lazily brings the state up (the shared memory needs the kernel region, so nothing is allocated before the first service use).
@@ -574,6 +667,8 @@ std::shared_ptr<ipc::Service> make_static(const char* name, uint32_t perm) {
             std::lock_guard<std::mutex> lk(mu());
             State& st = state_locked();
             rsp.out_copy.push_back(st.shm->new_handle());
+            // Not while time_reset() is stopping one: a thread started then would end at once and never be replaced.
+            if (!st.refresher.joinable() && !st.refresher_stop) st.refresher = std::thread(refresh_main);
             return 0;
         });
         s.add_cmd(50, "SetStandardSteadyClockInternalOffset", [perm](ipc::Request& req, ipc::Response&) -> uint32_t {
@@ -648,9 +743,21 @@ void register_time() {
 }
 
 void time_reset() {
+    stop_refresher();
+    g_host_skew_ns.store(0);
     std::lock_guard<std::mutex> lk(mu());
     State& s = raw_state();
     if (s.created) init_locked(s);
 }
+
+void time_set_host_skew_for_test(int64_t ns) { g_host_skew_ns.store(ns); }
+
+namespace timeapi {
+void refresh_shm() {
+    std::lock_guard<std::mutex> lk(mu());
+    State& s = raw_state();
+    if (s.created) refresh_shm_locked(s);
+}
+}  // namespace timeapi
 
 }  // namespace nxrt::services

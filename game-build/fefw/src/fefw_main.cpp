@@ -45,6 +45,7 @@
 #include "fefw_cpu.h"         // the CPU features the lifted code needs (per build: FMA3 + AVX or SSE4.2 + POPCNT; CX16), checked first
 #include "fefw_paths.h"       // FEFW_EXEFS_DEFAULT, FEFW_MAIN_DEFAULT, FEFW_ROMFS_DEFAULT (game-build/fefw/CMakeLists.txt)
 #include "fagrishot_entry.h"
+#include "fefw_build_id.h"    // FEFW_BUILD_ID: version and commit (cmake/build_id.cmake)
 
 // Two builds of this file (game-build/fefw/CMakeLists.txt):
 //   FagriShot.exe     (default): the lifted libraries are linked in, main() below names their module tables.
@@ -251,9 +252,15 @@ int direct_start() {
 #endif
 uint32_t g_cpu_needs = FEFW_CPU_NEEDS;
 
+// Dedicated pre-launch exit codes, distinct from the runtime's own (1 startup die, 2 dispatch/CLI, 3 memguard/unimpl,
+// 4 crash handler, 5 GPU lost/fatal:p/watchdog, 6 testtools close, 124 deadline, 134 std::terminate), so external launchers
+// reading recomplauncher.json never misreport a runtime crash as a CPU or release mismatch (#269).
+[[maybe_unused]] constexpr UINT kExitAbiMismatch = 10;
+constexpr UINT kExitCpuTooOld = 11;
+
 // Before the first lifted instruction: a CPU without what this build of the game code needs (`needs`: FMA3 / AVX for the default build,
 // SSE4.2 / POPCNT for the compatible one, CX16 for both) would die on an illegal instruction in a blank window (issues 33, 5). Says which
-// feature is missing in a message box, on stderr and in FagriShot_fatal.txt (the launcher offers it), then ends with code 4.
+// feature is missing in a message box, on stderr and in FagriShot_fatal.txt (the launcher offers it), then ends with code kExitCpuTooOld.
 void check_cpu_or_exit(uint32_t needs) {
     g_cpu_needs = needs;
     const fefw_cpu::Report r = fefw_cpu::probe();
@@ -268,7 +275,7 @@ void check_cpu_or_exit(uint32_t needs) {
         std::fclose(f);
     }
     MessageBoxA(nullptr, msg.c_str(), "FagriShot: this processor is too old", MB_OK | MB_ICONERROR);
-    TerminateProcess(GetCurrentProcess(), 4);
+    TerminateProcess(GetCurrentProcess(), kExitCpuTooOld);
     for (;;) {}
 }
 
@@ -282,7 +289,7 @@ extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
     check_cpu_or_exit(has_needs ? m->cpu_needs : FEFW_CPU_NEEDS_FMA_BUILD);
     if (!m || m->size < offsetof(FefwRtModules, cpu_needs) || m->api != FEFW_RT_API) {
         MessageBoxA(nullptr, "FagriShot.exe and fefw_rt.dll are from different releases: run Set up again in the launcher.", "FagriShot", MB_OK | MB_ICONERROR);
-        return 3;
+        return static_cast<int>(kExitAbiMismatch);
     }
     const NxModule* nx[6] = {m->rtld, m->main, m->subsdk0, m->subsdk1, m->subsdk2, m->sdk};
     const uint32_t* abi[6] = {m->rtld_abi, m->main_abi, m->subsdk0_abi, m->subsdk1_abi, m->subsdk2_abi, m->sdk_abi};
@@ -374,6 +381,7 @@ int fefw_run(int argc, char** argv) {
     nxrt::InitOptions opt;
     opt.ini_path = ini;
     opt.log_path = logp ? logp : "FagriShot.log";
+    opt.app_build = FEFW_BUILD_ID;   // the log's first line and the crash reports name the build
     if (!nxrt::init(opt)) die("runtime start-up failed (address-space layout)");
     for (const auto& kv : boot_opts) nxrt::config_set("boot", kv.first.c_str(), kv.second.c_str());
     const std::string exefs = fs_path("exefs", exefs_arg, FEFW_EXEFS_DEFAULT);
@@ -399,6 +407,7 @@ int fefw_run(int argc, char** argv) {
         if (gfxmode != "none") {
             const bool headless = gfxmode != "window";
             nxrt::play::DisplayConfig disp;
+            if (prepare_mode) nxrt::play::load();   // controls.ini's [display] gpu becomes [gfx] gpu before the device is created, so the shader cache is built for the card the game will normally use (headless skips the present-support checks, so an unusual setup can still differ)
             if (!headless) {
                 disp = nxrt::play::display();       // controls.ini: window size, present mode, frame cap
                 nxrt::platform::init();
@@ -406,6 +415,7 @@ int fefw_run(int argc, char** argv) {
                 wd.title = "FagriShot \xE2\x80\x94 Fire Emblem: Fortune\xE2\x80\x99s Weave";
                 wd.width = disp.width;
                 wd.height = disp.height;
+                wd.monitor = disp.monitor;
                 if (!nxrt::platform::create_window(wd)) die("cannot create the game window (Vulkan 1.3 driver needed; the reason is in the log)");
             }
             nxrt::gfx::DeviceDesc dd;

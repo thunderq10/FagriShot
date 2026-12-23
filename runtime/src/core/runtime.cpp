@@ -34,17 +34,21 @@ void trace_sites_install();   // src/diag/trace_sites.cpp
 namespace {
 std::mutex g_lock;
 bool g_up = false;
+bool g_init_started = false;   // init has run at least once: shutdown must tear down what it started, even if it failed
 }  // namespace
 
 bool init(const InitOptions& opt) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_up) return true;
+    g_init_started = true;
     const char* ini = opt.ini_path ? opt.ini_path : std::getenv("NXRT_INI");
     config_load_file(ini && *ini ? ini : "nxrt.ini");
     LogOptions lo;
     lo.path = opt.log_path;
     log_init(lo);
-    NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
+    set_app_build(opt.app_build);
+    if (*app_build()) NXLOG_I("runtime", "%s starting (ABI %s)", app_build(), abi_source());
+    else NXLOG_I("runtime", "nxrt starting (ABI %s)", abi_source());
     if (opt.load_symbols) {
         size_t n = symbols_load_map();
         NXLOG_I("runtime", "host symbols: %zu from the linker map%s%s", n, n ? " " : " (no map next to the exe or in its PDB's folder: host frames show module+offset only)", n ? symbols_map_path().c_str() : "");
@@ -109,8 +113,8 @@ std::string summary() {
 
 void shutdown() {
     std::lock_guard<std::mutex> lk(g_lock);
-    if (!g_up) return;
-    NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
+    if (!g_init_started) return;
+    if (g_up) NXLOG_I("runtime", "end-of-run summary:\n%s", summary().c_str());
     timestep::shutdown();
     tt::shutdown();
     prof_sampler_stop();
@@ -121,6 +125,7 @@ void shutdown() {
     memguard_stop();
     log_flush();
     g_up = false;
+    g_init_started = false;
 }
 
 bool initialised() {

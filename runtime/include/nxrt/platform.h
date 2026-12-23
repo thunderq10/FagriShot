@@ -18,6 +18,7 @@ bool initialised();
 struct WindowDesc {
     const char* title = "nxrt";
     int width = 1280, height = 720;     // client size in screen coordinates at creation
+    int monitor = 0;                    // 0 = OS default, 1.. = centre on that display (falls back to default if not connected)
     bool resizable = true;
     bool hidden = false;                // also forced by [gfx] hidden / NXRT_GFX_HIDDEN
 };
@@ -40,12 +41,17 @@ enum class FullscreenMode { Windowed, Borderless, Exclusive };
 // reports the new state or ~2 s.
 bool set_fullscreen(FullscreenMode mode, int w = 0, int h = 0, float hz = 0.f);
 FullscreenMode fullscreen_mode();
+// While on, windowed mode is not used (a GPU quirk, [gfx] borderless_only): set_fullscreen(Windowed) asks for Borderless instead.
+// A window that is already windowed stays so until the next set_fullscreen.
+void set_borderless_only(bool on);
+FullscreenMode allowed_mode(FullscreenMode mode);   // what set_fullscreen(mode) really asks for
 float display_refresh_hz();                   // refresh rate of the display the window is on (desktop mode), 0 if unknown
 
 // Displays (monitors), numbered 1.. in the system's order. display_name is "Name (1920x1080 @ 144 Hz)"-style text for menus, empty for a bad number.
 int display_count();
 bool display_name(int number, char* out, int cap);
 int window_display();                         // the number of the display the window is on, 0 if unknown
+uint32_t window_display_id();                 // stable OS/SDL id of the display the window is on, 0 if unknown
 // Moves the window to the centre of that display, keeping its mode (a fullscreen window leaves fullscreen, moves and goes back).
 bool move_to_display(int number);
 

@@ -157,10 +157,14 @@ bool fill_and_decode(Tex& x, const std::vector<uint8_t>& pool, std::vector<std::
 }
 
 // Every level and layer of the image as the GPU holds it (RGBA8 texels, or 16-byte blocks of a BC7 image), level after level, layer after layer.
-bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::vector<std::vector<uint8_t>>& out) {
+// `drop`: top NVN levels omitted from the image (0 for a full image, 1 after a single demotion / texture_detail = half).
+bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::vector<std::vector<uint8_t>>& out, uint32_t drop = 0) {
+    if (drop >= L.levels) return false;
+    const uint32_t img_levels = L.levels - drop;
     std::vector<uint64_t> off, size;
     uint64_t total = 0;
-    for (const tegra::LevelLayout& lv : L.layout.levels) {
+    for (uint32_t l = 0; l < img_levels; ++l) {
+        const tegra::LevelLayout& lv = L.layout.levels[l + drop];
         const uint64_t n = blocks ? static_cast<uint64_t>((lv.width + 3) / 4) * ((lv.height + 3) / 4) * 16 : static_cast<uint64_t>(lv.width) * lv.height * 4;
         off.push_back(total);
         size.push_back(n);
@@ -173,13 +177,16 @@ bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::v
         const VkImageLayout prev = gpu::tex_layout(t);
         gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         std::vector<VkBufferImageCopy> regions;
-        for (uint32_t l = 0; l < L.levels; ++l) {
-            const tegra::LevelLayout& lv = L.layout.levels[l];
-            VkBufferImageCopy r = {};
-            r.bufferOffset = off[l];
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, L.layers};
-            r.imageExtent = {lv.width, lv.height, 1};
-            regions.push_back(r);
+        for (uint32_t l = 0; l < img_levels; ++l) {
+            const tegra::LevelLayout& lv = L.layout.levels[l + drop];
+            // One copy per layer: a multi-layer copy loses the last block column of a block-compressed level with a partial row.
+            for (uint32_t layer = 0; layer < L.layers; ++layer) {
+                VkBufferImageCopy r = {};
+                r.bufferOffset = off[l] + size[l] * layer;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, layer, 1};
+                r.imageExtent = {lv.width, lv.height, 1};
+                regions.push_back(r);
+            }
         }
         vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()), regions.data());
         if (prev != VK_IMAGE_LAYOUT_UNDEFINED) gpu::tex_transition(t, f, prev);
@@ -187,7 +194,7 @@ bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::v
     if (!rb) return false;
     dev.invalidate_buffer(rb);
     const uint8_t* p = static_cast<const uint8_t*>(rb.mapped);
-    for (uint32_t l = 0; l < L.levels; ++l)
+    for (uint32_t l = 0; l < img_levels; ++l)
         for (uint32_t layer = 0; layer < L.layers; ++layer) out.emplace_back(p + off[l] + size[l] * layer, p + off[l] + size[l] * (layer + 1));
     dev.destroy_buffer(rb);
     return true;
@@ -320,6 +327,279 @@ uint64_t gpu_transcodes() {
 }  // namespace
 
 // ---- 1: an RGBA8 image holds the CPU decoder's bytes --------------------------------------------------------------------------
+// AstcRateWindow: what the hand-back to the CPU and the cost estimates go by (no device).
+NXTEST(rate_window_judges_slow_gpus_by_their_usual_pass) {
+    using nxrt::nvn::be::gpu::AstcRateWindow;
+    const uint64_t sec = 1000000000ull, hold = 5 * sec;
+    const double limit = 10.0;                                   // ms per M texel
+    auto rate = [](double ms_per_mtexel) { return 1e6 / ms_per_mtexel; };
+    {   // a slow GPU (e.g. GTX 970): about 40 ms per M texel, with a fast pass now and then. The best pass says "fast"; the window does not.
+        AstcRateWindow w;
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 40 && !off; ++i, t += sec / 10) {    // a first burst of 4 s
+            w.add(rate(i % 13 == 5 ? 2.0 : 40.0));
+            off = w.slow_for(limit, t, hold);
+        }
+        CHECK(!off);                                             // slow, but not for 5 s yet
+        CHECK(w.full());
+        CHECK(w.quarter_ms() > 30.0);
+        CHECK(1e6 / w.ranked(0) < 2.5);                          // its best pass is a fast one
+        CHECK(1e6 / w.median() > 30.0);                          // the estimates use the median
+        t += 30 * sec;                                           // nothing for half a minute, then the next load
+        int passes = 0;
+        for (; passes < 64 && !off; ++passes, t += sec / 100) {
+            w.add(rate(passes % 13 == 5 ? 2.0 : 45.0));
+            off = w.slow_for(limit, t, hold);
+        }
+        CHECK(off);
+        CHECK(passes <= 32);                                     // within the first window of that load
+    }
+    {   // a fast GPU whose first passes time slowly (a 3090 Ti's first load: 10.6 ms per M texel at best, 0.8 afterwards)
+        AstcRateWindow w;
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 200; ++i, t += sec / 10) {
+            w.add(rate(i < 24 ? 12.0 : 0.8));
+            off = off || w.slow_for(limit, t, hold);
+        }
+        CHECK(!off);
+        CHECK(w.quarter_ms() < 1.0);
+    }
+    {   // a fast GPU with a whole window of slow passes in one load: slow for a moment, not for 5 s
+        AstcRateWindow w;
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 40; ++i, t += sec / 100) {           // 0.4 s of slow passes
+            w.add(rate(12.0));
+            off = off || w.slow_for(limit, t, hold);
+        }
+        CHECK(w.slow_since_ns != 0);
+        for (int i = 0; i < 40; ++i, t += sec) {                 // then its usual rate, a pass a second
+            w.add(rate(0.8));
+            off = off || w.slow_for(limit, t, hold);
+        }
+        CHECK(!off);
+        CHECK(w.slow_since_ns == 0);
+    }
+    {   // not full: no verdict, and an empty window has no rates
+        AstcRateWindow w;
+        CHECK(w.median() == 0.0);
+        for (int i = 0; i < 31; ++i) w.add(rate(100.0));
+        CHECK(!w.slow_for(limit, 100 * sec, hold));
+        CHECK(w.quarter_ms() == 0.0);
+    }
+}
+
+// AstcRateTracker: fast BC1 passes must not mask slow BC7 passes in cost estimates, cache speed or CPU hand-off (#248).
+NXTEST(rate_tracker_separates_bc1_and_bc7) {
+    using nxrt::nvn::be::gpu::AstcKind;
+    using nxrt::nvn::be::gpu::AstcRateTracker;
+    const uint64_t sec = 1000000000ull, hold = 5 * sec;
+    const double limit = 10.0, cache_rate = 400e3;               // 10 ms/M texel hand-off, 2.5 ms/M texel cache threshold
+    auto rate = [](double ms_per_mtexel) { return 1e6 / ms_per_mtexel; };
+    {   // Maxwell-like GPU with astc_bc = bc1: ~2/3 fast BC1 (1.5 ms/M texel), ~1/3 slow BC7 (160 ms/M texel)
+        AstcRateTracker tr;
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 400 && !off; ++i, t += sec / 20) {
+            const bool is_bc7 = (i % 3 == 0);
+            const AstcKind k = is_bc7 ? AstcKind::Bc7 : AstcKind::Bc1;
+            const bool trig = tr.record(k, rate(is_bc7 ? 160.0 : 1.5), 1.0, limit, t, hold, true);
+            CHECK_MSG(!trig || is_bc7, "only BC7 should trigger slow-GPU hand-off");
+            off = off || trig;
+        }
+        CHECK(off);
+        CHECK(1e6 / tr.rate_now(AstcKind::Bc7, 1.0) > 100.0);    // BC7 estimate stays slow
+        CHECK(1e6 / tr.rate_now(AstcKind::Bc1, 1.0) < 5.0);      // BC1 estimate stays fast
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 2);            // slow BC7 turns disk caching on despite fast BC1
+        // Once BC7 hands back to the CPU, active_mask excludes BC7 so remaining fast BC1 reports fast (1) and probes stop targeting BC7 (#315)
+        const uint8_t bc1_active = static_cast<uint8_t>(nxrt::nvn::be::gpu::kAstcKindAll & ~nxrt::nvn::be::gpu::astc_kind_bit(AstcKind::Bc7));
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, false, bc1_active), 1);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, false, bc1_active), static_cast<uint8_t>(0));
+        CHECK(!tr.holds_cached(AstcKind::Bc7, 1.0, cache_rate, false, bc1_active));
+    }
+    {   // Steam Deck (RADV VANGOGH, Wine + integrated AMD GPU): BC1 ~2 ms/M texel, BC7 ~15-28 ms/M texel stays on GPU under default handoff (#315)
+        using nxrt::nvn::be::gpu::astc_gpu_default_handoff_ms;
+        CHECK(std::abs(astc_gpu_default_handoff_ms(true, true) - 60.0) < 1e-6);
+        CHECK(std::abs(astc_gpu_default_handoff_ms(false, false) - 25.0) < 1e-6);
+        CHECK(std::abs(astc_gpu_default_handoff_ms(true, false) - 25.0) < 1e-6);
+        CHECK(std::abs(astc_gpu_default_handoff_ms(false, true) - 25.0) < 1e-6);
+        AstcRateTracker tr;
+        const double deck_limit = astc_gpu_default_handoff_ms(true, true);
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 400; ++i, t += sec / 10) {
+            const bool is_bc7 = (i % 3 == 0);
+            off = off || tr.record(is_bc7 ? AstcKind::Bc7 : AstcKind::Bc1, rate(is_bc7 ? 28.0 : 2.0), 1.0, deck_limit, t, hold, true);
+        }
+        CHECK(!off);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);      // stays cached (BC7 slower than kCacheRate)
+    }
+    {   // Fast GPU with both BC1 and BC7: never hands off, cache speed reports fast
+        AstcRateTracker tr;
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 300; ++i, t += sec / 10) {
+            const bool is_bc7 = (i % 3 == 0);
+            off = off || tr.record(is_bc7 ? AstcKind::Bc7 : AstcKind::Bc1, rate(is_bc7 ? 1.5 : 0.8), 1.0, limit, t, hold, true);
+        }
+        CHECK(!off);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 1);
+    }
+    {   // A single fast outlier pass must not mark a slow BC7 GPU as fast
+        AstcRateTracker tr;
+        tr.record(AstcKind::Bc7, rate(1.5), 1.0, limit, sec, hold, false);
+        for (int i = 0; i < 8; ++i) tr.record(AstcKind::Bc7, rate(8.0), 1.0, limit, sec + i * (sec / 10), hold, false);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 2);
+    }
+    {   // Integrated GPU starts in slow/cached class, stays slow through fast BC1 passes until BC7 itself proves fast
+        AstcRateTracker tr;
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, true), static_cast<uint8_t>(1u << static_cast<unsigned>(AstcKind::Bc7)));
+        for (int i = 0; i < 10; ++i) tr.record(AstcKind::Bc1, rate(0.5), 1.0, limit, sec + i * (sec / 10), hold, false);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);      // BC7 still unmeasured
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, true), static_cast<uint8_t>(1u << static_cast<unsigned>(AstcKind::Bc7)));
+        for (int i = 0; i < 6; ++i) tr.record(AstcKind::Bc7, rate(1.5), 1.0, limit, sec + (10 + i) * (sec / 10), hold, false);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 1);      // BC7 itself measured fast
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, true), static_cast<uint8_t>(0));
+    }
+    {   // Fast GPU that entered cached class during a slow load recovers via periodic probes once loading ends
+        using nxrt::nvn::be::gpu::AstcCacheProbe;
+        AstcRateTracker tr;
+        AstcCacheProbe probe;
+        uint64_t t = sec;
+        probe.reset(t);
+        auto feed = [&](AstcKind k, double ms_per_mtexel, uint64_t now_ns, bool integrated) {
+            const double r = rate(ms_per_mtexel);
+            const bool needed = tr.holds_cached(k, 1.0, cache_rate, integrated);
+            tr.record(k, r, 1.0, limit, now_ns, hold, false);
+            const int sp = tr.cache_speed(1.0, cache_rate, integrated);
+            const uint8_t mask = tr.cached_kind_mask(1.0, cache_rate, integrated);
+            const bool needed_after = (mask & static_cast<uint8_t>(1u << static_cast<unsigned>(k))) != 0;
+            probe.note_sample(now_ns, sp == 2, needed || needed_after, r >= cache_rate);
+            return sp;
+        };
+        // 1 fast pass followed by 6 slow load-time passes selects the cached class
+        CHECK_EQ(feed(AstcKind::Bc7, 1.0, t, false), 0);
+        for (int i = 0; i < 6; ++i) {
+            t += sec / 10;
+            feed(AstcKind::Bc7, 10.0, t, false);
+        }
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 2);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate), static_cast<uint8_t>(1u << static_cast<unsigned>(AstcKind::Bc7)));
+        // Before kBaseNs elapses, warm cache hits do not probe
+        CHECK(!probe.claim(t + AstcCacheProbe::kBaseNs - 1));
+        // After kBaseNs, exactly one caller claims the probe
+        t += AstcCacheProbe::kBaseNs;
+        CHECK(probe.claim(t));
+        CHECK(!probe.claim(t));                                  // concurrent worker blocked until probe completes
+        // Loading has ended: fast probe arms immediate follow-up probes until median recovers to fast (speed 1)
+        int probes = 0;
+        while (tr.cache_speed(1.0, cache_rate) == 2 && probes < 32) {
+            t += sec / 60;
+            feed(AstcKind::Bc7, 0.8, t, false);
+            ++probes;
+            if (tr.cache_speed(1.0, cache_rate) == 2) {
+                CHECK(probe.claim(t));                           // immediate follow-up armed without waiting kBaseNs
+                CHECK(!probe.claim(t));
+            }
+        }
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 1);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate), static_cast<uint8_t>(0));
+        CHECK(probes <= 8);
+    }
+    {   // Slow GPU backs off probe interval up to kMaxNs, suppresses probes during slow cache misses, and resists a single fast outlier
+        using nxrt::nvn::be::gpu::AstcCacheProbe;
+        AstcRateTracker tr;
+        AstcCacheProbe probe;
+        uint64_t t = sec;
+        probe.reset(t);
+        auto feed = [&](AstcKind k, double ms_per_mtexel, uint64_t now_ns) {
+            const double r = rate(ms_per_mtexel);
+            const bool needed = tr.holds_cached(k, 1.0, cache_rate, true);
+            tr.record(k, r, 1.0, limit, now_ns, hold, false);
+            const int sp = tr.cache_speed(1.0, cache_rate, true);
+            const uint8_t mask = tr.cached_kind_mask(1.0, cache_rate, true);
+            const bool needed_after = (mask & static_cast<uint8_t>(1u << static_cast<unsigned>(k))) != 0;
+            probe.note_sample(now_ns, sp == 2, needed || needed_after, r >= cache_rate);
+            return sp;
+        };
+        // Natural slow misses every 2 s keep pushing the probe deadline forward without doubling the base interval
+        for (int i = 0; i < 6; ++i) {
+            t += 2 * sec;
+            CHECK(!probe.claim(t));
+            CHECK_EQ(feed(AstcKind::Bc7, 10.0, t), 2);
+        }
+        CHECK_EQ(probe.interval_ns.load(), AstcCacheProbe::kBaseNs);
+        // Fast BC1 passes do not arm follow-up probes while BC7 is the slow kind
+        for (int i = 0; i < 6; ++i) CHECK_EQ(feed(AstcKind::Bc1, 0.5, t + i), 2);
+        CHECK(!probe.claim(t + AstcCacheProbe::kBaseNs - 1));
+        // Consecutive slow probes double interval: 5 s -> 10 s -> 20 s -> 30 s (kMaxNs)
+        const uint64_t expected[] = { 10 * sec, 20 * sec, AstcCacheProbe::kMaxNs, AstcCacheProbe::kMaxNs };
+        uint64_t wait = AstcCacheProbe::kBaseNs;
+        for (uint64_t next_wait : expected) {
+            t += wait;
+            CHECK(probe.claim(t));
+            CHECK_EQ(feed(AstcKind::Bc7, 10.0, t), 2);
+            CHECK_EQ(probe.interval_ns.load(), next_wait);
+            CHECK(!probe.claim(t + next_wait - 1));
+            wait = next_wait;
+        }
+        // A single lucky fast outlier triggers one follow-up probe; when that times slow, speed stays 2 and backoff resumes
+        t += wait;
+        CHECK(probe.claim(t));
+        CHECK_EQ(feed(AstcKind::Bc7, 1.5, t), 2);
+        CHECK(probe.claim(t + 1));                               // one immediate follow-up
+        CHECK(!probe.claim(t + 1));                              // only one at a time
+        CHECK_EQ(feed(AstcKind::Bc7, 10.0, t + 2), 2);           // slow again: stays cached and backs off
+        CHECK(!probe.claim(t + 2 + AstcCacheProbe::kBaseNs));
+    }
+    {   // Slow BC7 banded into minimum-size bands (e.g. 1024x1024 ASTC 6x6, 2048x2048 ASTC 10x10) must still reach record() and hand off
+        using nxrt::nvn::be::gpu::astc_band_rows;
+        using nxrt::nvn::be::gpu::kAstcMinTimedTexels;
+        const struct { uint32_t w, h, bh; } shapes[] = {
+            {1024, 1024, 6},
+            {2048, 2048, 6},
+            {2048, 2048, 10},
+            {1024, 1024, 12},
+        };
+        for (const auto& s : shapes) {
+            AstcRateTracker tr;
+            uint64_t t = sec;
+            bool off = false;
+            for (int tex = 0; tex < 10 && !off; ++tex) {
+                const uint64_t band_texels = static_cast<uint64_t>(std::clamp(tr.rate_now(AstcKind::Bc7, 1.0) * 2.0,
+                                                                              static_cast<double>(kAstcMinTimedTexels), 4194304.0));
+                const uint32_t rows = astc_band_rows(s.w, s.bh, band_texels);
+                CHECK_EQ(rows % 4, 0u);
+                CHECK_EQ(rows % s.bh, 0u);
+                CHECK(static_cast<uint64_t>(rows) * s.w >= kAstcMinTimedTexels);
+                for (uint32_t y = 0; y < s.h && !off; y += rows, t += sec / 10) {
+                    const uint64_t n = static_cast<uint64_t>(std::min(rows, s.h - y)) * s.w;
+                    if (n >= kAstcMinTimedTexels) off = tr.record(AstcKind::Bc7, rate(160.0), 1.0, limit, t, hold, true);
+                }
+            }
+            CHECK(off);
+        }
+    }
+}
+
+NXTEST(budget_lifts_during_loading_screens) {
+    using nxrt::nvn::be::gpu::astc_gpu_budget_ms;
+    // Gameplay: capped at 4 ms (2 ms under >= 92% OS VRAM pressure), even on slow frames.
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 1000.0 / 60.0, false, 50) - 4.0) < 1e-6);
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 1000.0 / 30.0, false, 50) - 4.0) < 1e-6);
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 100.0, false, 50) - 4.0) < 1e-6);
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 1000.0 / 30.0, false, 92) - 2.0) < 1e-6);
+    // Loading screens at 60 fps: lifted to 64 ms (16 ms under VRAM pressure) so queued BC7 drains before gameplay.
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 1000.0 / 60.0, true, 50) - 64.0) < 1e-6);
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 1000.0 / 60.0, true, 92) - 16.0) < 1e-6);
+    // Custom small budget_ms still scales proportionally; very slow loading frames keep their scaled budget above the floor.
+    CHECK(std::abs(astc_gpu_budget_ms(0.5, 1000.0 / 60.0, true, 50) - 4.0) < 1e-6);
+    CHECK(std::abs(astc_gpu_budget_ms(8.0, 500.0, true, 50) - 120.0) < 1e-6);
+}
+
 NXTEST(decode_to_rgba8_is_bit_exact) {
     if (!astctest::transcoder_or_skip()) return;
     Rig r;
@@ -373,6 +653,7 @@ NXTEST(encode_to_bc7_layers_and_levels) {
         const struct { int target, format, w, h, depth, levels; bool opaque; const char* what; } cases[] = {
             {NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_ASTC_8x8, 256, 128, 1, 9, false, "8x8 256x128, full chain"},
             {NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA_ASTC_5x4_SRGB, 60, 44, 3, 2, false, "5x4 sRGB 60x44, 3 layers, 2 levels"},
+            {NVN_TEXTURE_TARGET_2D_ARRAY, NVN_FORMAT_RGBA_ASTC_8x8, 300, 200, 2, 7, false, "8x8 300x200, 2 layers, 7 levels (level 5 is 9x6: partial BC7 column)"},
             {NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, 128, 128, 1, 1, true, "8x8 sRGB 128x128, opaque blocks"},
         };
         for (const auto& c : cases) {
@@ -511,6 +792,154 @@ NXTEST(encoded_blocks_reach_the_cache) {
             for (const auto& lvl : got_a) all.insert(all.end(), lvl.begin(), lvl.end());
             CHECK(prep.data == all);
             std::printf("    256x256, 9 levels: %zu cache file, second texture %s\n", files, got_a == got_b ? "identical from the entry" : "DIFFERS");
+        } else {
+            CHECK(false);
+        }
+    }
+    teardown(r);
+}
+
+// ---- 5: residency demotion while queued: tex_demote replaces g->img in place (same TexGpu*), so astc_gpu_pump must drop the stale job ----
+NXTEST(queued_texture_demoted_before_pump_is_dropped) {
+    if (!astctest::transcoder_or_skip()) return;
+    Rig r;
+    if (!bring_up(r, false, "0.5", "400")) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        Tex x;
+        std::vector<std::vector<uint8_t>> expect;
+        if (make_tex(x, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8) && fill_and_decode(x, valid_blocks(8, 8, false, 91, false), expect)) {
+            Texture* t = x.t.get();
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(t, f); });
+            CHECK(gpu::astc_gpu_work());
+            const uint64_t id_before = gpu::tex_gpu_identity(t);
+            const uint32_t drop_before = gpu::tex_level_drop(t);
+            CHECK(id_before != 0);
+            bool demoted = false;
+            gpu::run_frame_sync([&](Frame& f) { demoted = gpu::tex_demote_for_test(t, f); });
+            CHECK(demoted);
+            CHECK(gpu::tex_level_drop(t) > drop_before);
+            CHECK(gpu::tex_gpu_identity(t) != id_before);
+            CHECK(!t->cpu_dirty.load());
+            // Pumping must drop the stale job via the !live identity check (leaving cpu_dirty false) rather than running it and hitting
+            // Pass::Failed (which would set cpu_dirty true) or issuing out-of-bounds vkCmdCopyBufferToImage on the smaller image.
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([&](Frame& f) { gpu::astc_gpu_pump(f); });
+            CHECK(!t->cpu_dirty.load());
+            // A subsequent pump also sees nothing left in the queue (only the idle scratch buffer until kScratchIdlePresents).
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([&](Frame& f) { gpu::astc_gpu_pump(f); });
+            CHECK(!t->cpu_dirty.load());
+        } else {
+            CHECK(false);
+        }
+    }
+    teardown(r);
+}
+
+// ---- 6: top mip dropped (drop == 1, as with [gfx] texture_detail = half): GPU-encoded blocks reach the drop-1 cache and serve drop-1 loads ----
+NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
+    if (!astctest::transcoder_or_skip()) return;
+    Rig r;
+    if (!bring_up(r, true)) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        Tex a, b;
+        std::vector<std::vector<uint8_t>> expect, expect_b_init, got_a, got_b_before, got_b;
+        if (make_tex(a, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(a, valid_blocks(8, 8, true, 13, false), expect) &&
+            make_tex(b, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(b, valid_blocks(8, 8, true, 99, false), expect_b_init)) {
+            // Create both images (in separate presents so neither can defer under the per-present budget)
+            // and demote each once to drop == 1 (256x256, 9 levels — matching texture_detail = half).
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(b.t.get(), f); });
+            bool demoted_a = false, demoted_b = false;
+            gpu::run_frame_sync([&](Frame& f) {
+                demoted_a = gpu::tex_demote_for_test(a.t.get(), f);
+                demoted_b = gpu::tex_demote_for_test(b.t.get(), f);
+            });
+            CHECK(demoted_a && demoted_b);
+            CHECK_EQ(gpu::tex_level_drop(a.t.get()), 1u);
+            CHECK_EQ(gpu::tex_level_drop(b.t.get()), 1u);
+            CHECK(read_image(*r.dev, b.t.get(), b.L, true, got_b_before, 1));
+            // Flush any initial full-detail writes, then wipe cache_dir so only a's drop-1 upload writes a cache file.
+            for (int i = 0; i < 20; ++i) {
+                gpu::run_frame_sync([](Frame&) {});
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            std::error_code ec;
+            for (const auto& de : std::filesystem::directory_iterator(r.cache_dir, ec)) std::filesystem::remove_all(de.path(), ec);
+            a.t->cpu_dirty.store(true);
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            CHECK(read_image(*r.dev, a.t.get(), a.L, true, got_a, 1));
+            CHECK_EQ(got_a.size(), static_cast<size_t>(9));
+            auto count_cache_files = [&] {
+                size_t n = 0;
+                for (const auto& de : std::filesystem::recursive_directory_iterator(r.cache_dir, ec))
+                    if (de.is_regular_file(ec) && de.path().extension() == ".bc7") ++n;
+                return n;
+            };
+            size_t files = 0;
+            for (int i = 0; i < 200 && files == 0; ++i) {
+                gpu::run_frame_sync([](Frame&) {});
+                files = count_cache_files();
+                if (files == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK_EQ(files, static_cast<size_t>(1));
+            // Give b the same storage as a, verify prepare_texture hits the drop-1 cache with matching pixels,
+            // and verify a full (drop-0) preparation does not read the drop-1 entry.
+            b.lin = a.lin;
+            b.mem = a.mem;
+            b.t->mem = b.mem.data();
+            be::TexCaps caps_drop1;
+            caps_drop1.cache_only = true;
+            caps_drop1.level_drop = 1;
+            be::PreparedTexture prep1;
+            CHECK(be::prepare_texture(*b.t, caps_drop1, prep1));
+            CHECK(prep1.from_cache && !prep1.gpu_astc);
+            CHECK_EQ(prep1.level_drop, 1u);
+            CHECK_EQ(prep1.levels, 9u);
+            CHECK_EQ(prep1.level.size(), static_cast<size_t>(9));
+            if (!prep1.level.empty()) CHECK_EQ(prep1.level[0].width, 256u);
+            std::vector<uint8_t> all_a;
+            for (const auto& lvl : got_a) all_a.insert(all_a.end(), lvl.begin(), lvl.end());
+            CHECK(prep1.data == all_a);
+            double worst = 99.0;
+            bool decoded = true;
+            for (size_t i = 0; i < prep1.level.size() && i + 1 < expect.size(); ++i) {
+                const be::PreparedLevel& pl = prep1.level[i];
+                if (!prep1.from_cache || pl.offset + pl.size > prep1.data.size()) {
+                    decoded = false;
+                    break;
+                }
+                const std::vector<uint8_t> lvl_blocks(prep1.data.begin() + static_cast<std::ptrdiff_t>(pl.offset),
+                                                      prep1.data.begin() + static_cast<std::ptrdiff_t>(pl.offset + pl.size));
+                CHECK(i < got_a.size() && lvl_blocks == got_a[i]);
+                const Quality q = bc7_quality(lvl_blocks, expect[i + 1], pl.width, pl.height);
+                decoded = decoded && q.decoded;
+                worst = std::min(worst, q.db);
+            }
+            if (decoded) CHECK_MSG(worst >= 25.0, "a cached drop-1 mip level does not match expect[1..]");
+            be::TexCaps caps_full;
+            caps_full.cache_only = true;
+            caps_full.level_drop = 0;
+            be::PreparedTexture prep0;
+            CHECK(!be::prepare_texture(*b.t, caps_full, prep0));
+            // Upload b from the drop-1 cache hit into its drop-1 GPU image and verify every mip level matches got_a.
+            b.t->prep_gen.fetch_add(1);
+            b.t->cpu_dirty.store(true);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(b.t.get(), f); });
+            CHECK(read_image(*r.dev, b.t.get(), b.L, true, got_b, 1));
+            CHECK(got_b == got_a);
+            CHECK(got_b != got_b_before);
+            CHECK_EQ(count_cache_files(), static_cast<size_t>(1));
+            std::printf("    512x512 (drop 1 -> 256x256, 9 levels): %zu drop-1 cache file, cached upload identical (lowest PSNR %.1f dB)\n",
+                        files, decoded ? worst : 0.0);
         } else {
             CHECK(false);
         }

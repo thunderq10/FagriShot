@@ -31,14 +31,15 @@ struct Texture;
 namespace nxrt::nvn::be::gpu {
 struct Frame;
 
-constexpr uint32_t kPoolFeedback = 3;   // binding of kPoolSet: uint[kPoolTextureCount], 1 where a shader indexed that texture id
+constexpr uint32_t kPoolFeedback = 3;   // binding of kPoolSet: uint[kPoolTextureCount + 1], 1 where a shader indexed that texture id (last slot = OOB sink)
 
 // [gfx] residency: the shaders mark what they sample and idle textures are demoted under pressure. Decided once (before the first shader
 // is loaded); the pool set layout and every shader that indexes the pools follow it.
 bool residency_on();
 
 // Adds the marks to a module whose pool texture arrays are already in kPoolSet (move_pool_arrays): after each access chain into binding
-// kPoolTex2D or kPoolTexCube, `feedback[index] = 1`. Fragment shaders that cannot discard and write no depth or sample mask also get
+// kPoolTex2D or kPoolTexCube, `feedback[min(uint(index), kPoolTextureCount)] = 1` (out-of-range handles land in the extra sink word so
+// robustBufferAccess=false never faults). Fragment shaders that cannot discard and write no depth or sample mask also get
 // EarlyFragmentTests (a store would otherwise keep the depth test after the shader). False (w untouched) when the module cannot be
 // rewritten; true also when there was nothing to mark.
 bool spirv_pool_feedback(std::vector<uint32_t>& w);
@@ -66,6 +67,10 @@ void tex_residency_tick(Frame& f);   // nvn_gpu_texture.cpp
 // nvn_gpu_texture.cpp, once per present: the demoted textures seen again are made whole, most recently sampled first, within [gfx]
 // residency_restore_max / residency_restore_mb a present
 void tex_residency_restore(Frame& f);
+// nvn_gpu_texture.cpp, once per present: evacuates sparse draining Demotable VMA blocks via GPU-side copies ([gfx] residency_compact)
+void tex_residency_compact(Frame& f);
+// nvn_gpu_texture.cpp, once per present while loading: [nvn] load_uploads_ms of first uploads whose background preparation is done
+void tex_load_uploads(Frame& f);
 void tex_mark_seen(Texture* t);      // nvn_gpu_texture.cpp: a shader indexed t through a pool array
 // Set by the pool arrays around their tex_sampled_view calls: writing a pool descriptor is not a use (only the marks are).
 extern thread_local bool g_resid_pool_view;

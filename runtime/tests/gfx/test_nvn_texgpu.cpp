@@ -5,16 +5,20 @@
 // the dummy views. Each case builds its own device and textures and checks that validation reports nothing and that no VMA
 // allocation is left after shutdown.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nxrt/config.h>
@@ -29,6 +33,7 @@
 #include "nvn_texture_layout.h"
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
+#include "nxrt/memory.h"
 #include "tegra_tiling.h"
 #include "test_framework.h"
 #include "astc_test_util.h"
@@ -1048,11 +1053,16 @@ bool read_back_tight(Device& dev, Texture* t, const std::vector<be::PreparedLeve
         gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         std::vector<VkBufferImageCopy> regions;
         for (uint32_t l = 0; l < table.size(); ++l) {
-            VkBufferImageCopy r = {};
-            r.bufferOffset = table[l].offset;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, layers};
-            r.imageExtent = {table[l].width, table[l].height, table[l].depth};
-            regions.push_back(r);
+            const be::PreparedLevel& pl = table[l];
+            // Regular level: one copy per layer with contiguous per-layer layout.
+            const uint64_t layer_bytes = layers ? pl.size / layers : pl.size;
+            for (uint32_t layer = 0; layer < layers; ++layer) {
+                VkBufferImageCopy r = {};
+                r.bufferOffset = pl.offset + static_cast<uint64_t>(layer) * layer_bytes;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, layer, 1};
+                r.imageExtent = {pl.width, pl.height, pl.depth};
+                regions.push_back(r);
+            }
         }
         vkCmdCopyImageToBuffer(f.cb, gpu::tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
                                regions.data());
@@ -1339,6 +1349,8 @@ NXTEST(compact_standin_upload_and_replacement) {
         be::TexCaps si;
         si.provisional = true;
         si.standin_first = true;
+        // Keep every expected row so two image rows cannot overwrite the same readback bytes.
+        si.compact_standin = false;
         si.image_format = VK_FORMAT_BC7_UNORM_BLOCK;
         be::PreparedTexture want_si, want_full;
         CHECK_MSG(be::prepare_texture(*t, si, want_si), want_si.error);
@@ -1364,6 +1376,384 @@ NXTEST(compact_standin_upload_and_replacement) {
         CHECK_MSG(read_back_tight(*r.dev, t, want_full.level, x.L.layers, got), "final readback failed");
         const long d1 = first_diff(got, want_full.data);
         CHECK_MSG(d1 < 0, (std::string(arr ? "array" : "2D") + ": the image differs from the full transcode at byte " + std::to_string(d1)).c_str());
+    }
+    teardown(r);
+}
+
+// ---- a rewrite that would pick another image format (issue #146) ---------------------------------------------------------------
+// The image's format is fixed by the storage's content when it is made (BC7, or BC1 for opaque content with [gfx] astc_bc; the format of a disk
+// cache entry). A background job for a later rewrite must make its data in that format: data in another one cannot be uploaded, so the stand-in
+// stayed on screen and the job was queued again at every use, for good.
+namespace {
+// Constant-colour ASTC blocks (void extent). opaque: alpha 1 in every block.
+void fill_astc_void_extent(Tex& x, uint32_t seed, bool opaque) {
+    std::mt19937 rng(seed);
+    for (const tegra::LevelLayout& lv : x.L.layout.levels)
+        for (uint32_t y = 0; y < lv.blocks_y; ++y)
+            for (uint32_t bx = 0; bx < lv.blocks_x; ++bx) {
+                uint8_t* blk = x.lin.data() + lv.linear_offset + y * lv.linear_row_stride + bx * 16;
+                blk[0] = 0xFC;
+                blk[1] = 0xFD;
+                std::memset(blk + 2, 0xFF, 6);
+                uint16_t c[4];
+                for (uint16_t& v : c) v = static_cast<uint16_t>(rng());
+                c[3] = opaque ? 0xFFFF : 0x8000;
+                std::memcpy(blk + 8, c, 8);
+            }
+    tile_into_storage(x);
+}
+
+// The CPU wrote t: its uses after that, with the background jobs given time to finish between them, end with the real data of the new content in
+// the image (whose format stayed) and no further jobs.
+void check_rewrite_settles(Device& dev, Tex& x, VkFormat image_format) {
+    namespace tp = nxrt::nvn::be::texprep;
+    Texture* t = x.t.get();
+    gpu::mark_texture_cpu_dirty(t);
+    VkFormat vk = VK_FORMAT_UNDEFINED;
+    auto use = [&] {
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(t, f);
+            vk = gpu::tex_vk_format(t);
+        });
+        tp::wait_idle_for_test();
+    };
+    use();   // the stand-in; its job is queued
+    use();   // the job's result goes in
+    const tp::Stats s0 = tp::stats();
+    for (int i = 0; i < 4; ++i) use();
+    const tp::Stats s1 = tp::stats();
+    CHECK_EQ(vk, image_format);
+    CHECK(!tp::standin_on_screen(t));
+    CHECK_EQ(s1.scheduled - s0.scheduled, 0ull);
+    be::TexCaps full;
+    full.image_format = image_format;
+    be::PreparedTexture want;
+    CHECK_MSG(be::prepare_texture(*t, full, want), want.error);
+    std::vector<uint8_t> got;
+    CHECK_MSG(read_back_tight(dev, t, want.level, x.L.layers, got), "readback failed");
+    const long diff = first_diff(got, want.data);
+    CHECK_MSG(diff < 0, "the image differs from the full transcode at byte " + std::to_string(diff));
+}
+}  // namespace
+
+// The second content has an RGBA8 cache entry; the image was made as BC7.
+NXTEST(texprep_rewrite_keeps_image_format_cache_entry) {
+    if (!astctest::transcoder_or_skip()) return;
+    config_set("gfx", "astc_gpu", "off");
+    struct Restore { ~Restore() { config_set("gfx", "astc_gpu", "auto"); no_cache(); } } restore;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc || r.dev->features().astc_ldr) {
+        nxtest::skip("needs BC and no native ASTC (the stand-in path)");
+        teardown(r);
+        return;
+    }
+    const fs::path dir = new_cache_dir("rewrite");
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA_ASTC_4x4)));
+        // the second content's entry: made by a transcode, then replaced by an RGBA8 one under the same key
+        fill_astc_void_extent(x, 31, false);
+        be::PreparedTexture prep;
+        CHECK_MSG(be::prepare_texture(*x.t, be::TexCaps(), prep), prep.error);
+        fs::path file;
+        uint64_t key = 0;
+        CHECK_MSG(single_entry(dir, file, key), "expected one cache file after the transcode");
+        const std::vector<be::PreparedLevel> table = tight_table(x.L, true);
+        std::vector<uint8_t> rgba = rgba8_pattern(x.L);
+        write_entry(file, key, VK_FORMAT_R8G8B8A8_UNORM, table, x.L.layers, rgba);
+        // the first content has no entry: the image is made as BC7
+        fill_astc_void_extent(x, 30, false);
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        fill_astc_void_extent(x, 31, false);
+        check_rewrite_settles(*r.dev, x, VK_FORMAT_BC7_UNORM_BLOCK);
+    }
+    teardown(r);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// [gfx] astc_bc = bc1: the first content has alpha (BC7 image), the second is opaque (a job would choose BC1). The setting is read once per
+// process, so this skips unless nothing resolved it before (run it by name).
+NXTEST(texprep_rewrite_keeps_image_format_bc1) {
+    if (!astctest::transcoder_or_skip()) return;
+    config_set("gfx", "astc_gpu", "off");
+    config_set("gfx", "astc_bc", "bc1");
+    struct Restore { ~Restore() { config_set("gfx", "astc_gpu", "auto"); config_set("gfx", "astc_bc", "auto"); } } restore;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc || r.dev->features().astc_ldr || !be::astc_bc1_active()) {
+        nxtest::skip("needs BC, no native ASTC and [gfx] astc_bc = bc1 in effect");
+        teardown(r);
+        return;
+    }
+    no_cache();
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA_ASTC_4x4)));
+        fill_astc_void_extent(x, 40, false);
+        gpu::texture_bound(x.t.get());   // as in the game: the first bind sets up what the jobs may make (BC1 among it)
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        fill_astc_void_extent(x, 41, true);
+        check_rewrite_settles(*r.dev, x, VK_FORMAT_BC7_UNORM_BLOCK);
+    }
+    teardown(r);
+}
+
+// The residency restore (tex_promote) makes the image again, in the format the storage's content asks for then: not in the old one a finished
+// job made its data in, and jobs follow the new one. The first image is RGBA8 (the content's cache entry), the new one BC7.
+NXTEST(texprep_rewrite_keeps_image_format_remade) {
+    if (!astctest::transcoder_or_skip()) return;
+    config_set("gfx", "astc_gpu", "off");
+    struct Restore { ~Restore() { config_set("gfx", "astc_gpu", "auto"); no_cache(); } } restore;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc || r.dev->features().astc_ldr) {
+        nxtest::skip("needs BC and no native ASTC (the stand-in path)");
+        teardown(r);
+        return;
+    }
+    const fs::path dir = new_cache_dir("remade");
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA_ASTC_4x4)));
+        fill_astc_void_extent(x, 50, false);
+        be::PreparedTexture prep;
+        CHECK_MSG(be::prepare_texture(*x.t, be::TexCaps(), prep), prep.error);
+        fs::path file;
+        uint64_t key = 0;
+        CHECK_MSG(single_entry(dir, file, key), "expected one cache file after the transcode");
+        std::vector<uint8_t> rgba = rgba8_pattern(x.L);
+        write_entry(file, key, VK_FORMAT_R8G8B8A8_UNORM, tight_table(x.L, true), x.L.layers, rgba);
+        gpu::texture_bound(x.t.get());   // as in the game: the job finds the entry before the image is made
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        VkFormat vk = VK_FORMAT_UNDEFINED;
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(x.t.get(), f);
+            vk = gpu::tex_vk_format(x.t.get());
+        });
+        CHECK_EQ(vk, VK_FORMAT_R8G8B8A8_UNORM);
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        fill_astc_void_extent(x, 51, false);   // no entry for this content
+        gpu::mark_texture_cpu_dirty(x.t.get());
+        gpu::texture_bound(x.t.get());
+        nxrt::nvn::be::texprep::wait_idle_for_test();   // its job's RGBA8 result is waiting when the image is made again
+        bool remade = false;
+        gpu::run_frame_sync([&](Frame& f) {
+            remade = gpu::tex_promote_for_test(x.t.get(), f);
+            vk = gpu::tex_vk_format(x.t.get());
+        });
+        CHECK(remade);
+        CHECK_EQ(vk, VK_FORMAT_BC7_UNORM_BLOCK);
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        fill_astc_void_extent(x, 52, false);
+        check_rewrite_settles(*r.dev, x, VK_FORMAT_BC7_UNORM_BLOCK);
+    }
+    teardown(r);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// A BC5 image whose storage is rewritten with uncached ASTC content (#177): the image is remade in a format chosen from the new content
+// (here BC7) and uploaded with the new data instead of being cleared to zero.
+NXTEST(bc5_rewrite_with_uncached_content_remakes_image) {
+    if (!astctest::transcoder_or_skip()) return;
+    config_set("gfx", "astc_gpu", "off");
+    struct Restore { ~Restore() { config_set("gfx", "astc_gpu", "auto"); no_cache(); } } restore;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc || r.dev->features().astc_ldr) {
+        nxtest::skip("needs BC and no native ASTC (the stand-in path)");
+        teardown(r);
+        return;
+    }
+    const fs::path dir = new_cache_dir("bc5_rewrite");
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA_ASTC_4x4)));
+        fill_astc_void_extent(x, 55, false);
+        be::PreparedTexture prep;
+        CHECK_MSG(be::prepare_texture(*x.t, be::TexCaps(), prep), prep.error);
+        fs::path file;
+        uint64_t key = 0;
+        CHECK_MSG(single_entry(dir, file, key), "expected one cache file after the transcode");
+        const std::vector<be::PreparedLevel> table = tight_table(x.L, false);
+        std::vector<uint8_t> bc5(static_cast<size_t>(table.back().offset + table.back().size), 0);
+        fill_random(bc5, 902);
+        write_entry(file, key, VK_FORMAT_BC5_UNORM_BLOCK, table, x.L.layers, bc5);
+        gpu::texture_bound(x.t.get());
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        VkFormat vk = VK_FORMAT_UNDEFINED;
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(x.t.get(), f);
+            vk = gpu::tex_vk_format(x.t.get());
+        });
+        CHECK_EQ(vk, VK_FORMAT_BC5_UNORM_BLOCK);
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        // Rewrite the storage with uncached content (also bind it first so a background job sees the old BC5 image_format).
+        fill_astc_void_extent(x, 56, false);
+        gpu::mark_texture_cpu_dirty(x.t.get());
+        gpu::texture_bound(x.t.get());
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        check_rewrite_settles(*r.dev, x, VK_FORMAT_BC7_UNORM_BLOCK);
+    }
+    teardown(r);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// A BC1 image takes later content with alpha too, as BC1. That data must not become a cache entry: a BC1 entry says the content is opaque, and
+// a texture with the same content would be given a BC1 image without an alpha scan. Run by name (as the test above this one).
+NXTEST(texprep_bc1_image_caches_opaque_content_only) {
+    if (!astctest::transcoder_or_skip()) return;
+    config_set("gfx", "astc_gpu", "off");
+    config_set("gfx", "astc_bc", "bc1");
+    struct Restore {
+        ~Restore() { config_set("gfx", "astc_gpu", "auto"); config_set("gfx", "astc_bc", "auto"); no_cache(); }
+    } restore;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc || r.dev->features().astc_ldr || !be::astc_bc1_active()) {
+        nxtest::skip("needs BC, no native ASTC and [gfx] astc_bc = bc1 in effect");
+        teardown(r);
+        return;
+    }
+    const fs::path dir = new_cache_dir("bc1alpha");
+    {
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA_ASTC_4x4)));
+        fill_astc_void_extent(x, 60, true);
+        gpu::texture_bound(x.t.get());
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        nxrt::nvn::be::texprep::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        CHECK_EQ(be::cache_entry_format(*x.t, true), VK_FORMAT_BC1_RGB_UNORM_BLOCK);   // opaque content: cached
+        fill_astc_void_extent(x, 61, false);
+        check_rewrite_settles(*r.dev, x, VK_FORMAT_BC1_RGB_UNORM_BLOCK);
+        CHECK_EQ(be::cache_entry_format(*x.t, true), VK_FORMAT_UNDEFINED);             // alpha: BC7 for a texture made from it
+    }
+    teardown(r);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// [nvn] tex_prep_verify compares a job's result with a preparation of its own, also when no cache entry holds the result (here RGBA8 data for
+// an RGBA8 image). The setting is read once per process, so this skips unless nothing started the background preparation before (run it by name).
+NXTEST(texprep_verifies_uncached_result) {
+    if (!astctest::transcoder_or_skip()) return;
+    config_set("gfx", "astc_gpu", "off");
+    config_set("nvn", "tex_prep_verify", "true");
+    struct Restore {
+        ~Restore() { config_set("gfx", "astc_gpu", "auto"); config_set("nvn", "tex_prep_verify", "false"); no_cache(); }
+    } restore;
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc || r.dev->features().astc_ldr) {
+        nxtest::skip("needs BC and no native ASTC (the stand-in path)");
+        teardown(r);
+        return;
+    }
+    const fs::path dir = new_cache_dir("verify");
+    {
+        namespace tp = nxrt::nvn::be::texprep;
+        Tex x;
+        CHECK(make_tex(x, info(NVN_TEXTURE_TARGET_2D, 256, 256, 1, 1, NVN_FORMAT_RGBA_ASTC_4x4)));
+        fill_astc_void_extent(x, 70, false);
+        be::PreparedTexture prep;
+        CHECK_MSG(be::prepare_texture(*x.t, be::TexCaps(), prep), prep.error);
+        fs::path file;
+        uint64_t key = 0;
+        CHECK_MSG(single_entry(dir, file, key), "expected one cache file after the transcode");
+        std::vector<uint8_t> rgba = rgba8_pattern(x.L);
+        write_entry(file, key, VK_FORMAT_R8G8B8A8_UNORM, tight_table(x.L, true), x.L.layers, rgba);
+        gpu::texture_bound(x.t.get());
+        tp::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });   // an RGBA8 image
+        const tp::Stats before = tp::stats();
+        fill_astc_void_extent(x, 71, false);   // no entry for this content
+        gpu::mark_texture_cpu_dirty(x.t.get());
+        gpu::texture_bound(x.t.get());
+        tp::wait_idle_for_test();
+        gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(x.t.get(), f); });
+        const tp::Stats after = tp::stats();
+        if (after.verified == before.verified) {
+            nxtest::skip("needs [nvn] tex_prep_verify in effect");
+        } else {
+            CHECK_EQ(after.mismatches - before.mismatches, 0ull);
+            CHECK_EQ(after.hits - before.hits, 1ull);
+        }
+    }
+    teardown(r);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// A 2D array read back with download_texture must equal the game's storage byte for byte, including a level whose width is not a whole
+// number of blocks: level 5 here is 9x6, a 3x2 BC7 level, and a multi-layer copy loses its last block column.
+NXTEST(download_array_with_partial_block_column) {
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().bc) {
+        nxtest::skip("needs textureCompressionBC");
+        teardown(r);
+        return;
+    }
+    no_cache();
+    {
+        Tex x;
+        if (!make_tex(x, info(NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 2, 7, NVN_FORMAT_BPTC_UNORM))) {
+            CHECK_MSG(false, "array layout");
+            teardown(r);
+            return;
+        }
+        std::mt19937 rng(106);
+        for (uint8_t& b : x.lin) b = static_cast<uint8_t>(rng());
+        tile_into_storage(x);
+        const std::vector<uint8_t> want = x.mem;
+        CHECK_MSG(x.L.layout.levels[5].width == 9 && x.L.layout.levels[5].height == 6, "the partial level is 9x6");
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(t, f);
+            gpu::tex_mark_gpu_written(t);
+        });
+        // Make the host buffer stale so the comparison can only pass after a real image readback.
+        std::fill(x.mem.begin(), x.mem.end(), 0);
+        CHECK_MSG(gpu::download_texture(t), "download_texture");
+        size_t diff = 0;
+        long first = -1;
+        for (size_t i = 0; i < x.mem.size() && i < want.size(); ++i)
+            if (x.mem[i] != want[i]) {
+                ++diff;
+                if (first < 0) first = static_cast<long>(i);
+            }
+        CHECK_MSG(diff == 0, ("the readback differs from the storage in " + std::to_string(diff) + " bytes, first at " + std::to_string(first)).c_str());
     }
     teardown(r);
 }
@@ -1436,4 +1826,162 @@ NXTEST(sparse_texture_segments) {
     Texture plain;
     uint64_t hp = 0;
     CHECK(!texture_hash_virtual(plain, hp));
+}
+
+// Off-thread defer_destroy (~MemoryPool, ~Texture, GPL workers) must wait for submissions already queued (g->reserved), not just g->submitted.
+NXTEST(off_thread_defer_destroy_waits_for_queued_submissions) {
+    if (!config_get_bool("nvn", "async_submit", true)) {
+        nxtest::skip("requires [nvn] async_submit = true");
+        return;
+    }
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    // Prime one completed submission so g->submitted == g->completed >= 1.
+    gpu::run_frame_sync([](Frame&) {});
+    gpu::finish();
+
+    // Pause the render thread so we can queue a submission ahead of g->submitted and then call defer_destroy from this (non-render) thread.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false, release = false;
+    std::thread blocker([&] {
+        gpu::run_on_render_thread([&] {
+            std::unique_lock<std::mutex> lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return paused; });
+    }
+
+    const uint64_t queued_serial = gpu::submit({});
+    std::atomic<bool> destroyed{false};
+    std::atomic<bool> destroyed_early{false};
+    gpu::defer_destroy([&] {
+        if (!gpu::serial_done(queued_serial)) destroyed_early.store(true);
+        destroyed.store(true);
+    });
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release = true;
+    }
+    cv.notify_all();
+    blocker.join();
+
+    gpu::finish();
+    CHECK(!destroyed_early.load());
+    CHECK(destroyed.load());
+    teardown(r);
+}
+
+// A direct host-pointer pool import (Wine/RADV without section views, or any pool outside kHeapBase) must be retired before host pages
+// overlapping it are restricted to PAGE_NOACCESS; otherwise Linux amdgpu hmm_range_fault rejects the next vkQueueSubmit2 with -EPERM.
+NXTEST(host_restrict_retires_deferred_unviewed_pool) {
+    if (!config_get_bool("nvn", "async_submit", true)) {
+        nxtest::skip("requires [nvn] async_submit = true");
+        return;
+    }
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().external_memory_host) {
+        nxtest::skip("no VK_EXT_external_memory_host");
+        teardown(r);
+        return;
+    }
+    const uint64_t storage_size = 64ull << 10;
+    uint64_t addr = mem::kMainBase + (128ull << 20);
+    bool reserved = false;
+    for (int i = 0; i < 8 && !reserved; ++i) {
+        if (mem::reserve_fixed(addr, storage_size, "restrict-pool-test")) reserved = true;
+        else addr += (16ull << 20);
+    }
+    if (!reserved) {
+        CHECK(false);
+        teardown(r);
+        return;
+    }
+    CHECK(mem::commit(addr, storage_size, mem::Prot::RW));
+
+    Ref<be::MemoryPool> mp(new be::MemoryPool());
+    mp->base = reinterpret_cast<uint8_t*>(addr);
+    mp->gpu_base = addr;
+    mp->size = storage_size;
+    mp->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    be::pool_register(mp.get());
+
+    bool imported_ok = false;
+    gpu::run_on_render_thread([&] {
+        (void)gpu::resolve_buffer(addr, 4096);
+        const gpu::BufRef br = gpu::resolve_buffer_imported(addr, 4096);
+        imported_ok = br.ok && br.buffer != VK_NULL_HANDLE;
+    });
+    if (!imported_ok) {
+        be::pool_unregister(mp.get());
+        mp->dead.store(true);
+        be::lifetime_pool_retired(mp.get());
+        mp = nullptr;
+        gpu::finish();
+        CHECK(mem::release_fixed(addr));
+        nxtest::skip("driver refused direct external_memory_host import");
+        teardown(r);
+        return;
+    }
+
+    // While the direct pool is still live, prepare_host_restrict reports that an active import still covers the sub-range.
+    CHECK(!mem::prepare_host_restrict(addr + 4096, 4096));
+
+    // Pause the render thread so finalizing the pool leaves its PoolGpu queued in pending_destroy / g_live behind an in-flight submit.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false, release = false;
+    std::thread blocker([&] {
+        gpu::run_on_render_thread([&] {
+            std::unique_lock<std::mutex> lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return paused; });
+    }
+
+    gpu::submit({});
+    be::pool_unregister(mp.get());
+    mp->dead.store(true);
+    be::lifetime_pool_retired(mp.get());
+    mp = nullptr;   // ~MemoryPool() queues destroy_pool_gpu via defer_destroy
+
+    std::thread unblocker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+    });
+
+    // Restricting a sub-range of the finalized pool must drain and retire the PoolGpu first so PAGE_NOACCESS is safe.
+    CHECK(mem::prepare_host_restrict(addr + 4096, 4096));
+    CHECK(mem::protect(addr + 4096, 4096, mem::Prot::None));
+    unblocker.join();
+    blocker.join();
+
+    // Subsequent GPU work must submit and complete cleanly after the pages became PAGE_NOACCESS.
+    gpu::run_frame_sync([](Frame&) {});
+    gpu::finish();
+
+    CHECK(mem::release_fixed(addr));
+    teardown(r);
 }

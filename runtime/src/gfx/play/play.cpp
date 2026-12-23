@@ -39,6 +39,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/svc.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "nxrt/jc2_mouse.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/hooks.h"
@@ -53,6 +54,8 @@
 #include "nxrt/runtime.h"
 #include "nxrt/timestep.h"
 #include "nxrt/tt.h"
+#include "nxrt/update_check.h"
+#include "extras/win_display.h"
 #include "menu_mouse.h"
 #include "play_engine.h"
 #include "play_game.h"
@@ -261,6 +264,7 @@ struct G {
     bool jc2_captured = false;           // play captured the mouse for the Joy-Con 2 mouse (not for a camera)
     uint64_t jc2_click_until[2] = {};    // a click shorter than a frame still reaches the game: left (R), right (ZR) held until then
     uint64_t last_status_ns = 0;
+    uint32_t last_display_id = 0;        // stable display id last seen on the main thread (survives list renumbering on unplug)
     bool warned_thread = false;
 
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
@@ -476,8 +480,10 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
 }  // namespace
 
 [[noreturn]] void exit_process(int code, const char* verdict, const std::string& message) {
+    nxrt::watchdog_stop();                          // saving the pipeline cache on exit can exceed watchdog_seconds; don't write a freeze report
     G& st = g();
     NXLOG_I(kTag, "ending the process (%s): %s", verdict, message.c_str());
+    NXLOG_I("runtime", "session: %s", nxrt::session_stamp().c_str());
     if (st.dirty) {
         std::string err;
         std::lock_guard<std::mutex> lk(st.mu);
@@ -485,6 +491,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
         st.dirty = false;
     }
     nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
+    haptic::release_for_exit();                     // a DualSense would keep its speaker route and volume
     nxrt::log_flush();
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
@@ -498,9 +505,13 @@ namespace {
 void set_window_mode(const std::string& mode) {
     G& st = g();
     if (!st.window) return;
-    const platform::FullscreenMode want = mode == "borderless" ? platform::FullscreenMode::Borderless
+    platform::FullscreenMode want = mode == "borderless" ? platform::FullscreenMode::Borderless
                                          : mode == "exclusive" ? platform::FullscreenMode::Exclusive
                                                                : platform::FullscreenMode::Windowed;
+    if (platform::allowed_mode(want) != want) {
+        NXLOG_W(kTag, "windowed mode is not used on this GPU ([gfx] borderless_only): borderless instead");
+        want = platform::allowed_mode(want);
+    }
     if (platform::fullscreen_mode() == want) return;
     if (!platform::set_fullscreen(want)) {
         NXLOG_W(kTag, "window mode '%s' was refused", mode.c_str());
@@ -512,6 +523,23 @@ void set_window_mode(const std::string& mode) {
         }
     }
     st.limiter.reset_schedule();
+}
+
+// Re-queries Windows' HDR state and luminance when the window moves to another display (F1 Monitor or dragging the window).
+// Updates auto peak / paper white levels and triggers an HDR metadata resend; scene_hdr and swapchain format stay as decided at start.
+void on_display_changed() {
+    G& st = g();
+    if (!st.window) return;
+    const uint32_t id = platform::window_display_id();
+    if (id == 0 || id == st.last_display_id) return;
+    st.last_display_id = id;
+    st.limiter.reset_schedule();
+    apply_frame_cap(st.settings);   // another display can mean another refresh rate
+    extras::DisplayHdrInfo di;
+    extras::query_display_hdr(platform::native_hwnd(), &di);
+    extras::hdr_update_display(di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.valid ? di.sdr_white_nits : 80.0f);
+    NXLOG_I(kTag, "display %d (%s): hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", platform::window_display(), di.monitor,
+            di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);
 }
 
 void toggle_fullscreen() {
@@ -673,6 +701,9 @@ void handle_event(const input::Event& e, uint64_t now) {
         case EventType::WindowMinimized:
             st.limiter.reset_schedule();
             break;
+        case EventType::WindowDisplayChanged:
+            on_display_changed();
+            break;
         case EventType::GamepadAdded:
             NXLOG_I(kTag, "controller %u connected", static_cast<unsigned>(e.u.gamepad.id));
             // a pad that replaces the one in use: the prompts follow its kind at once (without it they change at the first press)
@@ -693,7 +724,7 @@ void poll_pads(uint64_t now) {
     const size_t n = input::gamepad_list(infos, 8);
     bool have_six = false;
     uint16_t lo = 0, hi = 0;
-    {
+    if (!kernel::is_paused()) {
         const float l = std::max(st.vib[0][0].load(), st.vib[1][0].load()), h = std::max(st.vib[0][1].load(), st.vib[1][1].load());
         map_rumble(l, h, st.settings.pad, &lo, &hi);
         // 16 levels: the game changes the amplitude a little almost every frame in battle, and a report per frame over Bluetooth backs up
@@ -812,7 +843,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     if (st.window && on_pump_thread) platform::pump_events();
 
     // settings queued by the page
-    {
+    auto apply_pending_settings = [&](uint64_t ts_now) {
         std::unique_lock<std::mutex> lk(st.mu);
         if (st.have_pending) {
             Settings s = st.pending;
@@ -823,7 +854,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
             st.settings = s;
             st.settings_epoch++;
             lk.unlock();
-            st.engine->set_settings(s, now);
+            st.engine->set_settings(s, ts_now);
             apply_frame_cap(s);
             display_tuning(s.display);
             if (const GamePlay* gp = game_play(); gp && gp->settings_changed) gp->settings_changed(s);     // the game's display options, lock-on
@@ -832,9 +863,13 @@ int update_hook(::Ctx*, uint64_t, void*) {
             apply_fps_counter(s.fps);
             st.want_present.store(static_cast<int>(present_mode_for(s.display)));
             apply_audio(s.audio);
-            haptic::configure(static_cast<haptic::Mode>(s.pad.haptic), s.pad.haptic_strength, s.pad.rumble_scale, s.pad.rumble);
+            haptic::configure(static_cast<haptic::Mode>(s.pad.haptic), s.pad.haptic_strength, s.pad.rumble_scale, s.pad.rumble, s.pad.hd_haptics,
+                              s.pad.dualsense_full_volume);
             if (st.window && s.display.monitor != old_monitor && s.display.monitor > 0) {
-                if (platform::move_to_display(s.display.monitor)) st.limiter.reset_schedule();
+                if (platform::move_to_display(s.display.monitor)) {
+                    st.limiter.reset_schedule();
+                    on_display_changed();
+                }
                 apply_frame_cap(s);                        // another display can mean another refresh rate
             }
             if (s.display.window_mode != old_mode) {
@@ -848,7 +883,8 @@ int update_hook(::Ctx*, uint64_t, void*) {
             if (!save_settings(st.path, s, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
             else NXLOG_I(kTag, "settings applied and saved to %s", st.path.c_str());
         }
-    }
+    };
+    apply_pending_settings(now);
 
     apply_unfocused_mute();
 
@@ -912,6 +948,96 @@ int update_hook(::Ctx*, uint64_t, void*) {
     const bool overlay_visible = st.overlay && st.overlay->blocks_game();
     if (overlay_visible && !st.overlay_was_visible) st.engine->release_all(now);
     st.overlay_was_visible = overlay_visible;
+
+    // External pause signal (e.g. Decky plugin watching Steam Game Mode focus / QAM / Steam menu / sleep).
+    // Default path Z:\tmp\fefw-recomp-pause is only probed under Wine/Proton (where Z:\ is Linux /); on native Windows,
+    // Z: may be an offline/slow mapped network drive that blocks GetFileAttributesA for ~21 s per timeout.
+    // Checked at most every 40 ms so normal gameplay pays near-zero cost.
+    static const std::string ext_pause_path = [] {
+        const HMODULE nt = GetModuleHandleA("ntdll.dll");
+        const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+        return resolve_external_pause_path(std::getenv("NXRT_PAUSE_FILE"), wine);
+    }();
+    auto external_pause_active = [&]() {
+        if (ext_pause_path.empty()) return false;
+        static uint64_t last_check_ms = 0;
+        static bool cached = false;
+        const uint64_t t_ms = SDL_GetTicks();
+        if (t_ms - last_check_ms >= 40) {
+            last_check_ms = t_ms;
+            cached = GetFileAttributesA(ext_pause_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+        }
+        return cached;
+    };
+    auto should_pause = [&]() {
+        const bool ov = st.overlay && st.overlay->blocks_game();
+        if (ov && st.settings.fastboot.pause_in_menu) return true;
+        const bool unfoc = st.window && !platform::focused();
+        if (unfoc && st.settings.fastboot.pause_unfocused) return true;
+        return st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
+    };
+    if (should_pause()) {
+        const bool unfoc_start = st.window && !platform::focused();
+        const bool ext_start = !overlay_visible && !unfoc_start && st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
+        NXLOG_I(kTag, "pause: entering runtime pause (%s)",
+                overlay_visible ? "F1 menu open" : (ext_start ? "Steam menu / external" : (unfoc_start ? "window unfocused" : "other")));
+        st.engine->release_all(now);
+        kernel::set_paused(true, GetCurrentThreadId());
+        audio::set_paused(true);
+        // Silence any active rumble/haptics so controllers do not keep buzzing while the guest is paused.
+        st.vib[0][0].store(0.f);
+        st.vib[0][1].store(0.f);
+        st.vib[1][0].store(0.f);
+        st.vib[1][1].store(0.f);
+        haptic::push(0, 0, 0.f, 0.f, 0.f, 0.f);
+        haptic::push(0, 1, 0.f, 0.f, 0.f, 0.f);
+        {
+            input::GamepadInfo pads[8];
+            const size_t np = input::gamepad_list(pads, 8);
+            for (size_t i = 0; i < np; ++i) {
+                if (haptic::legacy_rumble(pads[i].id)) platform::gamepad_rumble(pads[i].id, 0, 0, 0);
+            }
+            st.rumble_lo = 0;
+            st.rumble_hi = 0;
+            st.last_rumble_ns = now;
+        }
+        st.limiter.reset_schedule();
+        if (st.window) {
+            if (platform::relative_mouse()) platform::set_relative_mouse(false);
+            platform::set_cursor_visible(true);
+        }
+        uint64_t last_present_ms = 0;
+        while (should_pause()) {
+            const uint64_t pnow = now_ns();
+            if (st.window && on_pump_thread) {
+                platform::pump_events();
+                g_last_pump_ms.store(SDL_GetTicks(), std::memory_order_relaxed);
+                platform::set_text_input(st.overlay && st.overlay->keyboard_open());
+                if (platform::relative_mouse()) platform::set_relative_mouse(false);
+                platform::set_cursor_visible(true);
+            }
+            apply_pending_settings(pnow);
+            input::Event pbuf[64];
+            for (;;) {
+                const size_t got = input::queue_drain(pbuf, 64);
+                if (!got) break;
+                for (size_t i = 0; i < got; ++i) handle_event(pbuf[i], pnow);
+            }
+            if (st.overlay && st.overlay->blocks_game()) poll_pads(pnow);
+            const uint64_t t_ms = SDL_GetTicks();
+            if (t_ms - last_present_ms >= 16) {
+                last_present_ms = t_ms;
+                if ((st.window && platform::minimized()) || !nvn::present_last_frame_again()) diag_progress();
+            }
+            Sleep(4);
+        }
+        st.overlay_was_visible = st.overlay && st.overlay->blocks_game();
+        audio::set_paused(false);
+        kernel::set_paused(false);
+        services::timeapi::refresh_shm();
+        st.limiter.reset_schedule();
+        NXLOG_I(kTag, "pause: resumed");
+    }
 
     if (st.window) {
         platform::set_text_input(st.overlay && st.overlay->keyboard_open());   // typed text for the on-screen keyboard only
@@ -1174,6 +1300,13 @@ public:
         return s;
     }
     std::string settings_path() const override { return g().path; }
+    std::vector<std::string> gpu_names() const override {
+        std::vector<std::string> names;
+        if (!g().device) return names;
+        for (const gfx::GpuInfo& gi : g().device->gpus())
+            if (gi.can_present && std::find(names.begin(), names.end(), gi.name) == names.end()) names.push_back(gi.name);
+        return names;
+    }
     void begin_capture() override {
         G& st = g();
         std::lock_guard<std::mutex> lk(st.cap_mu);
@@ -1344,6 +1477,8 @@ bool load() {
     if (!config_has("gfx", "astc_quality")) config_set("gfx", "astc_quality", st.settings.display.astc_quality.c_str());
     // ASTC storage (BC1 for opaque textures on small GPUs): the same, as [gfx] astc_bc (read once, at the first ASTC image).
     if (!config_has("gfx", "astc_bc")) config_set("gfx", "astc_bc", st.settings.display.astc_bc.c_str());
+    // Graphics card: the file's choice becomes [gfx] gpu unless the ini or the environment set it (read once, when the Vulkan device is created, after this).
+    if (!config_has("gfx", "gpu") && st.settings.display.gpu != "auto") config_set("gfx", "gpu", st.settings.display.gpu.c_str());
     // Audio: a volume or device set in the ini or the environment wins over the file; the page then shows what is in force.
     if (config_has("audio", "volume")) st.settings.audio.volume = audio::master_volume();
     else audio::set_master_volume(static_cast<float>(st.settings.audio.volume));
@@ -1369,6 +1504,7 @@ DisplayConfig display() {
     DisplayConfig d;
     d.width = st.settings.display.width;
     d.height = st.settings.display.height;
+    d.monitor = st.settings.display.monitor;
     d.window_mode = st.settings.display.window_mode;
     d.vsync = st.settings.display.vsync;
     d.fps_cap = st.settings.display.fps_cap;
@@ -1404,7 +1540,8 @@ bool start(const StartOptions& opt) {
     st.source = std::shared_ptr<hid::InputSource>(st.source_owner.get(), [](hid::InputSource*) {});   // owned by G
     hid::set_input_source(st.source);
     hid::set_vibration_sink(&vib_sink, nullptr);
-    haptic::configure(static_cast<haptic::Mode>(st.settings.pad.haptic), st.settings.pad.haptic_strength, st.settings.pad.rumble_scale, st.settings.pad.rumble);
+    haptic::configure(static_cast<haptic::Mode>(st.settings.pad.haptic), st.settings.pad.haptic_strength, st.settings.pad.rumble_scale, st.settings.pad.rumble,
+                      st.settings.pad.hd_haptics, st.settings.pad.dualsense_full_volume);
     tt::set_mouse_sink(&test_mouse_sink);
     tt::set_key_sink(&key_sink);
     if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);
@@ -1442,6 +1579,7 @@ bool start(const StartOptions& opt) {
                 }
                 st.overlay->install_on_renderer();
                 apply_fps_counter(st.settings.fps);
+                if (st.window) update::start();   // a newer release? (the overlay says so; not in headless test runs)
             }
         }
     }
@@ -1456,7 +1594,10 @@ bool start(const StartOptions& opt) {
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
     kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
     if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
-    if (st.window && st.settings.display.window_mode != "windowed") set_window_mode(st.settings.display.window_mode);
+    if (st.window) st.last_display_id = platform::window_display_id();
+    // The window starts windowed: also call this for "windowed" where that is not allowed. The saved setting is left as it is.
+    const bool no_windowed = platform::allowed_mode(platform::FullscreenMode::Windowed) != platform::FullscreenMode::Windowed;
+    if (st.window && (st.settings.display.window_mode != "windowed" || no_windowed)) set_window_mode(st.settings.display.window_mode);
 
     const GamePlay* gp = game_play();
     {   // display options: the internal resolution comes from the window as it is now (after the window mode change above)
@@ -1483,6 +1624,8 @@ bool start(const StartOptions& opt) {
 void stop() {
     G& st = g();
     if (!st.started) return;
+    audio::set_paused(false);
+    kernel::set_paused(false);
     vpad_shutdown();      // a virtual pad from a test script does not outlive play mode
     if (const GamePlay* gp = game_play(); gp && gp->remove) gp->remove();
     kernel::set_blocked_hook(0, nullptr);

@@ -17,6 +17,7 @@
 #include <utility>
 
 #include "nxrt/log.h"
+#include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
 
 namespace stdfs = std::filesystem;
@@ -57,6 +58,7 @@ public:
         if (offset < 0) return rc::kOutOfRange;
         if (!(mode_ & kModeRead)) return rc::kReadNotPermitted;
         uint8_t* d = static_cast<uint8_t*>(dst);
+        if (!mem::heap_touch(reinterpret_cast<uint64_t>(d), size)) return rc::kGenericFailure;   // [memory] heap_lazy_commit
         const mem::ww::OsWriteScope ws(d, size);   // ReadFile fails on a page the write tracker made read-only
         while (size) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
@@ -80,12 +82,14 @@ public:
     uint32_t write(int64_t offset, const void* src, uint64_t size) override {
         if (offset < 0) return rc::kOutOfRange;
         if (!(mode_ & kModeWrite)) return rc::kWriteNotPermitted;
+        const uint8_t* s = static_cast<const uint8_t*>(src);
+        // [memory] heap_lazy_commit. Before the journal lock: short of memory this can wait for seconds, and commit() needs that lock.
+        if (!mem::heap_touch(reinterpret_cast<uint64_t>(s), size)) return rc::kGenericFailure;
         auto lock = lock_journal();
         if (journal_ && journal_->decided) return rc::kTargetLocked;
         int64_t cur = 0;
         get_size(&cur);
         if (static_cast<uint64_t>(offset) + size > static_cast<uint64_t>(cur) && !(mode_ & kModeAppend)) return rc::kNoAppend;
-        const uint8_t* s = static_cast<const uint8_t*>(src);
         const mem::ww::OsReadScope rs(s, size);   // WriteFile fails on a page the write tracker guarded (a deferred GPU result)
         while (size) {
             const DWORD chunk = static_cast<DWORD>(std::min<uint64_t>(size, 0x40000000));
@@ -140,7 +144,9 @@ bool flush_path(const stdfs::path& path) {
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     const bool flushed = FlushFileBuffers(h) != FALSE;
+    const DWORD error = GetLastError();
     CloseHandle(h);
+    SetLastError(error);   // the caller logs why
     return flushed;
 }
 
@@ -843,13 +849,19 @@ uint32_t Volume::commit() {
     std::lock_guard<std::mutex> lk(s.mu);
     RootLock lock(to_u8(s.root));
     std::error_code ec;
+    // Every failure names its step in the log: a save that was not written must not pass unnoticed. (finish_pending_commit logs its own.)
+    const auto failed = [&s](const std::string& step, DWORD error) -> uint32_t {
+        const std::string code = error ? " (error " + std::to_string(error) + ")" : std::string();
+        NXLOG_E("fs", "save commit %s: %s failed%s", to_u8(s.root).c_str(), step.c_str(), code.c_str());
+        return rc::kGenericFailure;
+    };
     std::lock_guard<std::mutex> hold_writes(s.writes->mu);
     if (!finish_pending_commit(s.root, s.marker)) return rc::kGenericFailure;
     if (s.writes->decided) {
         // This mount is retrying its own decision, which recovery here or in another process has finished.
-        return s.reset_work() ? 0 : rc::kGenericFailure;
+        return s.reset_work() ? 0u : failed("clearing the work folder", 0);
     }
-    if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return ec ? rc::kGenericFailure : 0;
+    if (s.tomb.empty() && !stdfs::exists(s.work, ec)) return ec ? failed("looking for the work folder", static_cast<DWORD>(ec.value())) : 0u;
 
     // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
     std::string body = "V 2\nP " + std::to_string(GetCurrentProcessId()) + "\n";
@@ -858,18 +870,21 @@ uint32_t Volume::commit() {
     std::vector<std::string> files, dirs;
     for (stdfs::recursive_directory_iterator it(s.work, ec), end; !ec && it != end; it.increment(ec)) {
         std::string g = to_u8(stdfs::relative(it->path(), s.work, ec));
-        if (ec) return rc::kGenericFailure;
+        if (ec) break;
         std::replace(g.begin(), g.end(), '\\', '/');
         const bool directory = it->is_directory(ec);
-        if (ec) return rc::kGenericFailure;
+        if (ec) break;
         if (directory) {
             dirs.push_back(g);
         } else {
-            if (!flush_path(it->path())) return rc::kGenericFailure;
+            if (!flush_path(it->path())) {
+                const DWORD error = GetLastError();
+                return failed("flushing " + g, error);
+            }
             files.push_back(g);
         }
     }
-    if (ec) return rc::kGenericFailure;
+    if (ec) return failed("listing the changed files", static_cast<DWORD>(ec.value()));   // a partial list must never be decided
     for (const std::string& d : dirs) body += "M " + d + "\n";
     for (const std::string& f : files) body += "F " + f + "\n";
     changes += static_cast<int>(dirs.size() + files.size());
@@ -877,19 +892,19 @@ uint32_t Volume::commit() {
         std::ofstream j(s.journal_file, std::ios::binary | std::ios::trunc);
         j << body;
         j.close();
-        if (!j) return rc::kGenericFailure;
+        if (!j) return failed("writing the journal", GetLastError());
     }
-    if (!flush_path(s.journal_file)) return rc::kGenericFailure;
-    if (!MoveFileExW(s.journal_file.c_str(), s.marker.c_str(), MOVEFILE_WRITE_THROUGH)) return rc::kGenericFailure;
+    if (!flush_path(s.journal_file)) return failed("flushing the journal", GetLastError());
+    if (!MoveFileExW(s.journal_file.c_str(), s.marker.c_str(), MOVEFILE_WRITE_THROUGH)) return failed("making the decided marker", GetLastError());
     s.writes->decided = true;
     if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied
 
     // Phase 2: apply. A crash in here is repaired by the next recover().
     const int applied = apply_marker(s.marker, s.root, &s.work, g_crash_point == 2 ? 1 : 0);
     if (g_crash_point == 2) return rc::kGenericFailure;
-    if (applied < 0) return rc::kGenericFailure;
-    if (!s.reset_work()) return rc::kGenericFailure;
-    NXLOG_D("fs", "commit %s: %d changes", to_u8(s.root).c_str(), changes);
+    if (applied < 0) return failed("applying the decided marker", 0);   // the marker and the staged files stay for the next attempt
+    if (!s.reset_work()) return failed("clearing the work folder", 0);
+    NXLOG_I("fs", "save commit %s: %d changes applied", to_u8(s.root).c_str(), changes);
     return 0;
 }
 

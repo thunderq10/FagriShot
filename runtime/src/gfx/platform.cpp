@@ -9,12 +9,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/haptic.h"
 #include "nxrt/input.h"
 #include "nxrt/log.h"
+#include "pad_diag.h"
 
 namespace nxrt::platform {
 namespace {
@@ -26,12 +28,23 @@ constexpr Uint64 kFullscreenWaitMs = 2000;
 bool g_inited = false;
 bool g_quit = false;
 SDL_Window* g_window = nullptr;
+bool g_borderless_only = false;
 
 struct OpenPad {
     SDL_JoystickID id;
     SDL_Gamepad* pad;
 };
 std::vector<OpenPad> g_pads;
+
+// The controllers are logged once more this long after init if no gamepad is open by then.
+constexpr Uint64 kPadSnapshotAfterMs = 10000;
+Uint64 g_pad_snapshot_at = 0;   // SDL ticks; 0 = not due (logged, or gamepads off)
+
+// Under Proton a pad that is there at start can be missing from SDL's list until some other device is plugged in or removed
+// (issue 176). While SDL lists nothing and XInput has a controller, the joystick subsystems are restarted so that SDL looks again.
+constexpr Uint64 kPadRescanAfterMs[] = {500, 2000, 5000};   // each counted from init or the attempt before
+size_t g_pad_rescan = std::size(kPadRescanAfterMs);         // the next one; the size = none left
+Uint64 g_pad_rescan_from = 0;
 
 input::Event make_event(input::EventType type, uint64_t ts) {
     input::Event e;
@@ -259,6 +272,19 @@ void translate(const SDL_Event& ev) {
             break;
         }
 
+        case SDL_EVENT_JOYSTICK_ADDED: {
+            // every joystick, also one SDL has no gamepad mapping for (which gets no GAMEPAD_ADDED)
+            const SDL_JoystickID id = ev.jdevice.which;
+            const char* name = SDL_GetJoystickNameForID(id);
+            NXLOG_I(kTag, "joystick %u added: \"%s\" %04x:%04x gamepad=%d", static_cast<unsigned>(id), name ? name : "unknown",
+                    SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), SDL_IsGamepad(id) ? 1 : 0);
+            break;
+        }
+
+        case SDL_EVENT_JOYSTICK_REMOVED:
+            NXLOG_I(kTag, "joystick %u removed", static_cast<unsigned>(ev.jdevice.which));
+            break;
+
         case SDL_EVENT_GAMEPAD_ADDED:
             gamepad_opened(ev.gdevice.which, ts);
             break;
@@ -326,9 +352,47 @@ void translate(const SDL_Event& ev) {
             break;
         }
 
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            input::queue_push(make_event(input::EventType::WindowDisplayChanged, ts));
+            break;
+
         default:
             break;
     }
+}
+
+// The display ids in the system's order; empty when SDL has none. The caller frees nothing.
+std::vector<SDL_DisplayID> display_ids() {
+    std::vector<SDL_DisplayID> out;
+    int n = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
+        out.assign(ids, ids + (n > 0 ? n : 0));
+        SDL_free(ids);
+    }
+    return out;
+}
+
+void rescan_missed_pads() {
+    if (g_pad_rescan >= std::size(kPadRescanAfterMs) || SDL_GetTicks() - g_pad_rescan_from < kPadRescanAfterMs[g_pad_rescan]) return;
+    int listed = 0;
+    SDL_free(SDL_GetJoysticks(&listed));
+    // nothing to do once SDL has any joystick (a restart would also close it), or when the system has none to find
+    if (listed > 0) {
+        g_pad_rescan = std::size(kPadRescanAfterMs);
+        return;
+    }
+    ++g_pad_rescan;
+    g_pad_rescan_from = SDL_GetTicks();
+    if (pad_diag::xinput_slots() <= 0) return;
+    NXLOG_W(kTag, "XInput has a controller that SDL does not list: restarting SDL's joystick support");
+    constexpr SDL_InitFlags kFlags = SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD;
+    SDL_QuitSubSystem(kFlags);
+    if (!SDL_InitSubSystem(kFlags)) {
+        NXLOG_E(kTag, "restarting SDL's joystick support failed: %s", SDL_GetError());
+        g_pad_rescan = std::size(kPadRescanAfterMs);
+        return;
+    }
+    pad_diag::log_snapshot("after the restart");
 }
 
 }  // namespace
@@ -354,6 +418,13 @@ bool init(const InitOptions& opt) {
     const int v = SDL_GetVersion();
     NXLOG_I(kTag, "SDL %d.%d.%d initialised (gamepads %s)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v),
             SDL_VERSIONNUM_MICRO(v), opt.gamepads ? "on" : "off");
+    g_pad_rescan = opt.gamepads ? 0 : std::size(kPadRescanAfterMs);
+    g_pad_rescan_from = SDL_GetTicks();
+    g_pad_snapshot_at = opt.gamepads ? g_pad_rescan_from + kPadSnapshotAfterMs : 0;
+    if (opt.gamepads) {
+        pad_diag::log_environment();
+        pad_diag::log_snapshot("at start");
+    }
     return true;
 }
 
@@ -379,19 +450,39 @@ bool create_window(const WindowDesc& desc) {
     if (!g_inited && !init()) return false;
     if (g_window) destroy_window();  // one window at a time
 
-    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
-    if (desc.hidden || config_get_bool("gfx", "hidden", false)) flags |= SDL_WINDOW_HIDDEN;
-
-    g_window = SDL_CreateWindow(desc.title ? desc.title : "nxrt", desc.width, desc.height, flags);
+    const bool hidden = desc.hidden || config_get_bool("gfx", "hidden", false);
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) {
+        NXLOG_E(kTag, "SDL_CreateProperties failed: %s", SDL_GetError());
+        return false;
+    }
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, desc.title ? desc.title : "nxrt");
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, desc.width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, desc.height);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, desc.resizable);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, hidden);
+    if (desc.monitor > 0) {
+        const std::vector<SDL_DisplayID> ids = display_ids();
+        if (desc.monitor <= static_cast<int>(ids.size())) {
+            const SDL_DisplayID id = ids[static_cast<size_t>(desc.monitor - 1)];
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, static_cast<Sint64>(SDL_WINDOWPOS_CENTERED_DISPLAY(id)));
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, static_cast<Sint64>(SDL_WINDOWPOS_CENTERED_DISPLAY(id)));
+        } else {
+            NXLOG_W(kTag, "monitor %d is not connected (%zu available): using the default display", desc.monitor, ids.size());
+        }
+    }
+    g_window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
     if (!g_window) {
-        NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
+        NXLOG_E(kTag, "SDL_CreateWindowWithProperties failed: %s", SDL_GetError());
         return false;
     }
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
-    NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
-            static_cast<double>(pixel_density()), (flags & SDL_WINDOW_HIDDEN) ? " (hidden)" : "");
+    NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f, display %d%s", desc.width, desc.height, pw, ph,
+            static_cast<double>(pixel_density()), window_display(), hidden ? " (hidden)" : "");
     return true;
 }
 
@@ -431,8 +522,15 @@ bool visible() { return g_window != nullptr && !window_flag(SDL_WINDOW_HIDDEN); 
 
 // ---- fullscreen ---------------------------------------------------------------------------------------------------
 
+void set_borderless_only(bool on) { g_borderless_only = on; }
+
+FullscreenMode allowed_mode(FullscreenMode mode) {
+    return g_borderless_only && mode == FullscreenMode::Windowed ? FullscreenMode::Borderless : mode;
+}
+
 bool set_fullscreen(FullscreenMode mode, int w, int h, float hz) {
     if (!g_window) return false;
+    mode = allowed_mode(mode);
     bool ok = false;
     switch (mode) {
         case FullscreenMode::Windowed:
@@ -488,19 +586,6 @@ float display_refresh_hz() {
 
 // ---- displays -----------------------------------------------------------------------------------------------------
 
-namespace {
-// The display ids in the system's order; empty when SDL has none. The caller frees nothing.
-std::vector<SDL_DisplayID> display_ids() {
-    std::vector<SDL_DisplayID> out;
-    int n = 0;
-    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        out.assign(ids, ids + (n > 0 ? n : 0));
-        SDL_free(ids);
-    }
-    return out;
-}
-}  // namespace
-
 int display_count() { return static_cast<int>(display_ids().size()); }
 
 bool display_name(int number, char* out, int cap) {
@@ -523,6 +608,10 @@ int window_display() {
     for (size_t i = 0; i < ids.size(); ++i)
         if (ids[i] == cur) return static_cast<int>(i) + 1;
     return 0;
+}
+
+uint32_t window_display_id() {
+    return g_window ? static_cast<uint32_t>(SDL_GetDisplayForWindow(g_window)) : 0u;
 }
 
 bool move_to_display(int number) {
@@ -593,6 +682,11 @@ int pump_events(bool wait, int timeout_ms) {
         ++handled;
         translate(ev);
         have = SDL_PollEvent(&ev);
+    }
+    rescan_missed_pads();
+    if (g_pad_snapshot_at != 0 && SDL_GetTicks() >= g_pad_snapshot_at) {
+        g_pad_snapshot_at = 0;
+        if (g_pads.empty()) pad_diag::log_snapshot("after 10 s with no gamepad open");
     }
     return handled;
 }
