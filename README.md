@@ -41,7 +41,7 @@ Open **Mods** and drop a `.zip`, `.7z` or `.rar` file on the window, or choose *
 
 ## Graphics settings
 
-Open **Graphics settings** beside **Play** to choose a window or full screen, output resolution, 3D render scale, gameplay frame-rate target and upscaler. For native 4K, select **3840 × 2160 (4K)** and **100% (native)**. Click **Save graphics settings**, then start the game. In-game, **F1 → Graphics → Live render state** shows the actual render and output sizes. The 60 and 120 FPS settings are targets. Performance varies by scene and hardware.
+Open **Graphics settings** beside **Play** to choose a window or full screen, output resolution, 3D render scale, gameplay frame-rate target and upscaler. For native 4K, select **3840 × 2160 (4K)** and **100% (native)**. Click **Save graphics settings**, then start the game. In-game, **F1 → Debug → Live render state** shows the actual render and output sizes. The 60 and 120 FPS settings are targets. Performance varies by scene and hardware.
 
 **Experimental ray-traced reflections** is off by default. It requires a Vulkan GPU with hardware ray-query support and traces surfaces visible to the current camera. **Screen-space reflections** controls the game's original reflection effect separately.
 

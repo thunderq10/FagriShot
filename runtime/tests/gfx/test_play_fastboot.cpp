@@ -68,3 +68,15 @@ NXTEST(external_pause_path_resolution) {
     CHECK_EQ(resolve_external_pause_path("C:\\temp\\custom-pause", false), std::string("C:\\temp\\custom-pause"));
     CHECK_EQ(resolve_external_pause_path("Z:\\run\\custom-pause", true), std::string("Z:\\run\\custom-pause"));
 }
+
+// [tweaks] pause_unfocused holds the game when its window loses the focus, not when it never had it (a start behind another window).
+NXTEST(focus_pause_waits_for_the_first_focus) {
+    FocusHold hold;
+    CHECK(!hold(false));
+    CHECK(!hold(false));
+    CHECK(!hold(true));
+    CHECK(hold(false));      // Alt+Tab
+    CHECK(hold(false));
+    CHECK(!hold(true));      // and back
+    CHECK(hold(false));
+}

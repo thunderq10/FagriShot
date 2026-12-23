@@ -9,7 +9,7 @@ const options = {
   window: {windowed: 'graphics.windowed', borderless: 'graphics.borderless', exclusive: 'graphics.exclusive'},
   output: {console: 'graphics.default', '720p': '1280 × 720', '1080p': '1920 × 1080', '1440p': '2560 × 1440',
     '2160p': '3840 × 2160 (4K)', window: 'graphics.windowSize', '2560x1080': '2560 × 1080',
-    '3440x1440': '3440 × 1440', '5120x1440': 'graphics.wideNote'},
+    '3440x1440': '3440 × 1440', '5120x1440': '5120 × 1440'},
   scale: {'0': 'graphics.half', '0.33': '33%', '0.5': '50%', '0.59': '59%', '0.67': '67%',
     '0.75': '75%', '0.85': '85%', '1.0': 'graphics.native'},
   fps: {'30': 'graphics.fps30', '60': 'graphics.fps60', '120': 'graphics.fps120'},

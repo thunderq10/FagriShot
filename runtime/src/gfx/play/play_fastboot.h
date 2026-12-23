@@ -26,6 +26,17 @@ struct FastbootSettings {
     bool pause_unfocused = true;    // [tweaks] pause_unfocused: freeze the game, cutscenes, movies and audio while the window is not in focus
 };
 
+// Whether the window's focus holds the game (pause_unfocused). Only a window that has had the focus can lose it: a game that starts behind
+// another window (FagriShot's launcher starts it through a helper process) runs, instead of standing still, black and silent, until it is
+// clicked.
+struct FocusHold {
+    bool seen = false;
+    bool operator()(bool focused) {
+        seen = seen || focused;
+        return seen && !focused;
+    }
+};
+
 // One `key = value` of the [tweaks] section. Returns false with *msg set for a bad value of one of these keys. *known is false (and the
 // return true) for a key that is not one of them, so another tweak's reader can take it.
 bool fastboot_apply(const std::string& key, const std::string& value, FastbootSettings* s, bool* known, std::string* msg);
