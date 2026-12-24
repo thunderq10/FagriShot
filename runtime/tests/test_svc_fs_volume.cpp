@@ -78,6 +78,10 @@ NXTEST(normalize_paths) {
     CHECK(!normalize_path("/a/./b", 0x301, &out, &err));
     CHECK(!normalize_path("/a\\b", 0x301, &out, &err));
     CHECK(!normalize_path("/a:b", 0x301, &out, &err));
+    CHECK(normalize_path("/a./b. /c", 0x301, &out, &err));       // Windows leaves out dots and spaces at the end of a name
+    CHECK_EQ(out, std::string("/a/b/c"));
+    CHECK(!normalize_path("/a/...", 0x301, &out, &err));
+    CHECK(!normalize_path("/ /a", 0x301, &out, &err));
     CHECK_EQ(err, nxrt::services::fs::rc::kInvalidArgument);
     std::string longp = "/" + std::string(0x310, 'x');
     CHECK(!normalize_path(longp.c_str(), 0x301, &out, &err));
@@ -1284,10 +1288,11 @@ NXTEST(save_random_operations_match_a_model) {
                 if (want) next[p] = data;
                 got = put(*v, p, data, false) ? 0 : 1;
             } else if (op <= 11) {
-                const int crash = static_cast<int>(rng() % 4);
-                trace += crash == 1 || crash == 2 ? " commit(crash)" : " commit";
+                const int crash = static_cast<int>(rng() % 12);       // 1: decided, 2 to 6: after the first, second, ... step
+                const bool dies = crash >= 1 && crash <= 6;
+                trace += dies ? " commit(crash)" : " commit";
                 want = true;
-                if (crash == 1 || crash == 2) {
+                if (dies) {
                     ++crashes;
                     Volume::set_crash_point_for_tests(crash);
                     v->commit();
@@ -1555,28 +1560,29 @@ NXTEST(save2_lost_staged_file_after_a_partial_apply_does_not_block_the_save) {
     CHECK_EQ(game_save(next, "/b", "newer"), 0u);
 }
 
-// The same with a folder that the commit deletes and makes again: once the old one is deleted, the rest of the new one is put in place.
+// The same with a folder that the commit deletes and makes again: once a part of the old one is deleted, the rest of the new one is put in place. A file
+// that the new folder has as well stays until its new version arrives, so the lost one keeps its older version.
 NXTEST(save2_lost_staged_file_after_a_deletion_keeps_the_others) {
-    for (const bool deleted : {false, true}) {
+    for (const bool begun : {false, true}) {
         TempDir t("r2_lost4");
         const auto root = t.p / "save";
         auto v = std::make_unique<Volume>(root.string(), true, false, 0);
         REQUIRE(v->create_dir("/d") == 0);
         REQUIRE(put(*v, "/d/x", "old"));
+        REQUIRE(put(*v, "/d/z", "old"));
         REQUIRE(v->commit() == 0);
         REQUIRE(v->delete_dir_recursive("/d") == 0);
         REQUIRE(v->create_dir("/d") == 0);
         REQUIRE(put(*v, "/d/x", "new"));
         REQUIRE(put(*v, "/d/y", "new"));
-        killed_while_saving(std::move(v), deleted ? 2 : 1);
-        REQUIRE(stdfs::exists(root / "d") != deleted);
+        killed_while_saving(std::move(v), begun ? 2 : 1);
+        REQUIRE(stdfs::exists(root / "d" / "z") != begun);
         REQUIRE(stdfs::remove(own_work(root) / "d" / "x"));
         Volume next(root.string(), true, false, 0);
-        const std::string x = host_text(root / "d" / "x"), y = host_text(root / "d" / "y");
-        std::printf("    the old folder was deleted: %s; the save opens: %s, x '%s', y '%s'\n", yes(deleted), yes(next.ok()), x.c_str(), y.c_str());
+        const std::string x = host_text(root / "d" / "x"), y = host_text(root / "d" / "y"), z = host_text(root / "d" / "z");
+        std::printf("    the deletion had run: %s; the save opens: %s, x '%s', y '%s', z '%s'\n", yes(begun), yes(next.ok()), x.c_str(), y.c_str(), z.c_str());
         CHECK(next.ok());
-        CHECK_EQ(x, std::string(deleted ? "<missing>" : "old"));
-        CHECK_EQ(y, std::string(deleted ? "new" : "<missing>"));
+        CHECK_EQ(x + " " + y + " " + z, std::string(begun ? "old new <missing>" : "old <missing> old"));
     }
 }
 
@@ -1602,6 +1608,8 @@ NXTEST(save2_commit_without_the_drive_is_not_a_success) {
     stdfs::rename(t.p / "gone", drive, ec);
     std::printf("    commit 0x%x, commit without the drive 0x%x, on disk '%s'\n", first, second, host_text(root / "slot").c_str());
     CHECK(second != 0);
+    CHECK_EQ(v.commit(), 0u);                        // the drive is back
+    CHECK_EQ(host_text(root / "slot"), std::string("two"));
 }
 
 // A scanner looks at the marker the moment it appears, for a fifth of a second.
@@ -2175,4 +2183,744 @@ NXTEST(save2_folder_made_again_is_complete_while_the_commit_waits) {
     backup.close();
     CHECK_EQ(v.commit(), 0u);
     CHECK_EQ(host_text(root / "z"), std::string("new"));
+}
+
+// ---- from the third independent review of the save code -------------------------------------------------------------------------------
+
+// The folder was deleted and made again by the marker, then the staged file is taken: "untouched" is decided by the folder that M made.
+NXTEST(save3_lost_file_after_a_folder_was_made_again) {
+    TempDir t("r3a");
+    const stdfs::path root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.create_dir("/d") == 0);
+        REQUIRE(put(v, "/d/a", "old a"));
+        REQUIRE(put(v, "/d/b", "old b"));
+        REQUIRE(put(v, "/z", "old z"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(v.delete_dir_recursive("/d") == 0);
+        REQUIRE(v.create_dir("/d") == 0);
+        REQUIRE(put(v, "/d/a", "new a"));
+        REQUIRE(put(v, "/z", "new z", false));
+        {
+            OtherProgram scanner(own_work(root) / "d" / "a", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(scanner.ok());
+            CHECK(v.commit() != 0);
+        }
+        stdfs::remove(own_work(root) / "d" / "a");
+        CHECK(v.commit() != 0);
+    }
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    const std::string a = host_text(root / "d" / "a"), b = host_text(root / "d" / "b"), z = host_text(root / "z");
+    std::printf("  a=%s b=%s z=%s\n", a.c_str(), b.c_str(), z.c_str());
+    const bool old_state = a == "old a" && b == "old b" && z == "old z";
+    const bool rest_applied = b == "<missing>" && z == "new z";
+    CHECK(old_state || rest_applied);
+}
+
+// The deletion of a folder stopped half way (one of its files is held), then the staged file is taken.
+NXTEST(save3_lost_file_after_half_a_folder_was_deleted) {
+    TempDir t("r3a2");
+    const stdfs::path root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.create_dir("/d") == 0);
+        REQUIRE(put(v, "/d/p", "old p"));
+        REQUIRE(put(v, "/d/q", "old q"));
+        REQUIRE(put(v, "/z", "old z"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(v.delete_dir_recursive("/d") == 0);
+        REQUIRE(put(v, "/y", "new y"));
+        REQUIRE(put(v, "/z", "new z", false));
+        {
+            OtherProgram backup(root / "d" / "q", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(backup.ok());
+            CHECK(v.commit() != 0);
+        }
+        stdfs::remove(own_work(root) / "y");
+        CHECK(v.commit() != 0);
+    }
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    const std::string p = host_text(root / "d" / "p"), q = host_text(root / "d" / "q"), z = host_text(root / "z");
+    std::printf("  p=%s q=%s z=%s\n", p.c_str(), q.c_str(), z.c_str());
+    const bool old_state = p == "old p" && q == "old q" && z == "old z";
+    const bool rest_applied = p == "<missing>" && q == "<missing>" && z == "new z";
+    CHECK(old_state || rest_applied);
+}
+
+// A commit that waited is finished, but the work folder holds a file of another program: the old deletions run again over the new files.
+NXTEST(save3_foreign_file_in_the_work_folder) {
+    for (int how = 0; how < 2; ++how) {          // 0: the game commits again, 1: the game writes something else first
+        TempDir t(how ? "r3b1" : "r3b0");
+        const stdfs::path root = t.p / "save";
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(put(v, "/slot", "old"));
+        REQUIRE(put(v, "/z", "old z"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(put(v, "/temp", "new"));           // write a new file, delete the old one, rename
+        REQUIRE(v.delete_file("/slot") == 0);
+        REQUIRE(v.rename_file("/temp", "/slot") == 0);
+        REQUIRE(put(v, "/z", "new z", false));
+        {
+            OtherProgram scanner(own_work(root) / "z", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(scanner.ok());
+            CHECK(v.commit() != 0);
+        }
+        std::ofstream(own_work(root) / "desktop.ini") << "x";
+        if (how) CHECK(put(v, "/other", "o"));
+        std::printf("  how=%d: before the second commit the game sees slot=%s\n", how, read_all(v, "/slot").c_str());
+        const uint32_t r = v.commit();
+        std::printf("  how=%d: commit=0x%x slot=%s z=%s\n", how, r, host_text(root / "slot").c_str(), host_text(root / "z").c_str());
+        CHECK_EQ(host_text(root / "slot"), std::string("new"));
+        CHECK_EQ(host_text(root / "z"), std::string("new z"));
+    }
+}
+
+// The marker is deleted by another program after a part was applied, and the commit had a deletion.
+NXTEST(save3_marker_deleted_after_a_part_with_a_deletion) {
+    TempDir t("r3b2");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "old"));
+    REQUIRE(put(v, "/z", "old z"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/temp", "new"));
+    REQUIRE(v.delete_file("/slot") == 0);
+    REQUIRE(v.rename_file("/temp", "/slot") == 0);
+    REQUIRE(put(v, "/z", "new z", false));
+    {
+        OtherProgram scanner(own_work(root) / "z", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(scanner.ok());
+        CHECK(v.commit() != 0);
+    }
+    REQUIRE(stdfs::remove(stdfs::path(root.string() + ".commit")));
+    const uint32_t r = v.commit();
+    std::printf("  commit=0x%x slot=%s z=%s\n", r, host_text(root / "slot").c_str(), host_text(root / "z").c_str());
+    CHECK_EQ(host_text(root / "slot"), std::string("new"));
+}
+
+// Write a new file, delete the old one, rename; the staged file is held, then taken.
+NXTEST(save3_replaced_by_rename_then_staged_file_taken) {
+    TempDir t("r3c");
+    const stdfs::path root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(put(v, "/slot", "old"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(put(v, "/temp", "new"));
+        REQUIRE(v.delete_file("/slot") == 0);
+        REQUIRE(v.rename_file("/temp", "/slot") == 0);
+        {
+            OtherProgram scanner(own_work(root) / "slot", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(scanner.ok());
+            CHECK(v.commit() != 0);
+        }
+        stdfs::remove(own_work(root) / "slot");
+        CHECK(v.commit() != 0);
+    }
+    std::printf("  slot=%s\n", host_text(root / "slot").c_str());
+    CHECK_EQ(host_text(root / "slot"), std::string("old"));
+}
+
+// The commit failed and dropped everything; the game asks again.
+NXTEST(save3_commit_asked_again_after_the_changes_were_dropped) {
+    TempDir t("r3d");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/a", "1"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/a", "2", false));
+    REQUIRE(put(v, "/b", "2"));
+    stdfs::remove(own_work(root) / "b");
+    CHECK(v.commit() != 0);
+    const uint32_t again = v.commit();
+    std::printf("  second commit=0x%x a=%s b=%s\n", again, host_text(root / "a").c_str(), host_text(root / "b").c_str());
+    CHECK(again != 0 || (host_text(root / "a") == "2" && host_text(root / "b") == "2"));
+    CHECK(v.commit() != 0);
+    CHECK_EQ(host_text(root / "a"), std::string("1"));         // the last complete state
+    REQUIRE(put(v, "/a", "3", false));                         // the game saves again: from here on it counts again
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(host_text(root / "a"), std::string("3"));
+}
+
+// The commit waits, the rest is lost, and the next change (not the next commit) finds out.
+NXTEST(save3_loss_found_by_a_change_is_told) {
+    TempDir t("r3e");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/a", "1"));
+    REQUIRE(put(v, "/b", "1"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/a", "2", false));
+    REQUIRE(put(v, "/b", "2", false));
+    {
+        OtherProgram scanner(own_work(root) / "b", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(scanner.ok());
+        CHECK(v.commit() != 0);
+    }
+    stdfs::remove(own_work(root) / "b");
+    CHECK(put(v, "/c", "3"));
+    const uint32_t r = v.commit();
+    std::printf("  commit=0x%x a=%s b=%s c=%s\n", r, host_text(root / "a").c_str(), host_text(root / "b").c_str(), host_text(root / "c").c_str());
+    CHECK(r != 0 || host_text(root / "b") == "2");
+}
+
+// A second mount (read only) refuses the marker; the writer then commits again.
+NXTEST(save3_reader_refuses_the_marker_and_the_writer_is_told) {
+    TempDir t("r3f");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "1"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/slot", "2", false));
+    {
+        OtherProgram scanner(own_work(root) / "slot", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(scanner.ok());
+        CHECK(v.commit() != 0);
+    }
+    stdfs::remove(own_work(root) / "slot");
+    {
+        Volume reader(root.string(), true, true, 0);
+        CHECK(reader.ok());
+    }
+    const uint32_t r = v.commit();
+    std::printf("  commit=0x%x slot=%s\n", r, host_text(root / "slot").c_str());
+    CHECK(r != 0 || host_text(root / "slot") == "2");
+}
+
+// Names that Windows shortens.
+NXTEST(save3_names_that_windows_trims) {
+    TempDir t("r3g");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    std::string dot, space;
+    uint32_t err = 0;
+    REQUIRE(normalize_path("/save.", 0x301, &dot, &err));       // the way the paths of the game come in
+    REQUIRE(normalize_path("/data ", 0x301, &space, &err));
+    REQUIRE(put(v, dot, "1"));
+    CHECK_EQ(v.commit(), 0u);
+    REQUIRE(put(v, space, "1"));
+    CHECK_EQ(v.commit(), 0u);
+    REQUIRE(v.delete_file(dot) == 0);
+    CHECK_EQ(v.commit(), 0u);
+    CHECK(names_are(v, "/", {"data"}));
+}
+
+// Another program locks the bytes of a staged file for a moment.
+NXTEST(save3_brief_byte_lock_on_the_staged_file) {
+    TempDir t("r3h");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/slot", "1"));
+    HANDLE h = CreateFileW((own_work(root) / "slot").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    REQUIRE(h != INVALID_HANDLE_VALUE);
+    OVERLAPPED ov{};
+    REQUIRE(LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, 0xFFFFFFFF, 0, &ov) != FALSE);
+    std::thread release([&] { Sleep(300); CloseHandle(h); });
+    CHECK_EQ(v.commit(), 0u);
+    release.join();
+}
+
+// The first staged file has the same contents as the committed one and is taken before anything was applied: the deletions are skipped.
+NXTEST(save3_unchanged_file_lost_before_the_deletions) {
+    TempDir t("r3j");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/a", "same"));
+    REQUIRE(put(v, "/gone", "old"));
+    REQUIRE(put(v, "/z", "old z"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/a", "same", false));        // the game writes all of its files, this one did not change
+    REQUIRE(v.delete_file("/gone") == 0);
+    REQUIRE(put(v, "/z", "new z", false));
+    {
+        OtherProgram backup(root / "gone", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(backup.ok());
+        CHECK(v.commit() != 0);                  // nothing is applied: the deletion comes first
+    }
+    stdfs::remove(own_work(root) / "a");
+    const uint32_t r = v.commit();
+    uint32_t type = 9;
+    std::printf("  commit=0x%x gone=%s z=%s visible=%x\n", r, host_text(root / "gone").c_str(), host_text(root / "z").c_str(), v.entry_type("/gone", &type));
+    CHECK(r != 0 || host_text(root / "gone") == "<missing>");
+    CHECK((host_text(root / "gone") == "old") == (host_text(root / "z") == "old z"));
+}
+
+// The program ends inside destroy(), after the marker was moved aside and before the folder is.
+NXTEST(save3_kill_inside_destroy_with_a_commit_that_waits) {
+    TempDir t("r3k");
+    const stdfs::path root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(put(v, "/a", "old a"));
+        REQUIRE(put(v, "/b", "old b"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(put(v, "/a", "new a", false));
+        Volume::set_crash_point_for_tests(1);
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+    }
+    stdfs::rename(stdfs::path(root.string() + ".commit"), stdfs::path(root.string() + ".deleted.4000000000.1"));      // the first step of destroy()
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    const std::string a = host_text(root / "a"), b = host_text(root / "b");
+    std::printf("  a=%s b=%s\n", a.c_str(), b.c_str());
+    CHECK_EQ(a, std::string("old a"));
+    CHECK_EQ(b, std::string("old b"));
+    CHECK(!stdfs::exists(stdfs::path(root.string() + ".deleted.4000000000.1")));
+}
+
+// The marker is held while the save is deleted, and the folder cannot go back.
+NXTEST(save3_destroy_that_cannot_go_back) {
+    TempDir t("r3l");
+    const stdfs::path root = t.p / "save", marker(root.string() + ".commit");
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(put(v, "/a", "old a"));
+        REQUIRE(put(v, "/b", "old b"));
+        REQUIRE(v.commit() == 0);
+        REQUIRE(put(v, "/a", "new a", false));
+        Volume::set_crash_point_for_tests(1);
+        CHECK(v.commit() != 0);
+        Volume::set_crash_point_for_tests(0);
+    }
+    OtherProgram scanner(marker, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    REQUIRE(scanner.ok());
+    // a scanner opens a file of the folder as soon as it was moved
+    std::atomic<bool> stop{false};
+    std::unique_ptr<OtherProgram> second;
+    std::thread other([&] {
+        while (!stop) {
+            for (const auto& e : stdfs::directory_iterator(t.p))
+                if (e.path().filename().string().find(".deleted.") != std::string::npos) {
+                    second = std::make_unique<OtherProgram>(e.path() / "a", FILE_SHARE_READ | FILE_SHARE_WRITE);
+                    if (second->ok()) return;
+                }
+            Sleep(5);
+        }
+    });
+    const uint32_t r = Volume::destroy(root.string());
+    stop = true;
+    other.join();
+    std::printf("  destroy=0x%x, the save folder is %s\n", r, stdfs::exists(root) ? "there" : "not there");
+    CHECK(r == 0 || stdfs::exists(root));
+}
+
+// The save folder itself is a junction (moved to another drive by the player).
+NXTEST(save3_save_folder_is_a_junction) {
+    TempDir t("r3m");
+    const stdfs::path real = t.p / "elsewhere", root = t.p / "save";
+    stdfs::create_directories(real);
+    REQUIRE(make_junction(root, real));
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    REQUIRE(put(v, "/a", "1"));
+    CHECK_EQ(v.commit(), 0u);
+    CHECK_EQ(host_text(real / "a"), std::string("1"));
+}
+
+// Two entries that differ only in the spelling: deleted under one, made again under the other.
+NXTEST(save3_deleted_and_made_again_in_another_spelling) {
+    TempDir t("r3n");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/Slot", "1"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(v.delete_file("/slot") == 0);
+    uint32_t type = 9;
+    CHECK_EQ(v.entry_type("/Slot", &type), rc::kPathNotFound);
+}
+
+// A staged file is taken, the game writes it again and commits.
+NXTEST(save3_reset_leaves_the_game_with_the_old_state) {
+    TempDir t("r3o");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/a", "1"));
+    REQUIRE(put(v, "/b", "1"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/a", "2", false));
+    REQUIRE(put(v, "/b", "2", false));
+    stdfs::remove(own_work(root) / "b");
+    // The game notices nothing and rewrites b only.
+    CHECK(put(v, "/b", "2", false));
+    const uint32_t r = v.commit();
+    std::printf("  commit=0x%x a=%s b=%s\n", r, host_text(root / "a").c_str(), host_text(root / "b").c_str());
+    CHECK(r != 0 || (host_text(root / "a") == "2" && host_text(root / "b") == "2"));
+}
+
+// A staged file is taken, and the game opens it for writing a part of it before it commits: the old contents come back under its changes.
+NXTEST(save3_lost_staged_file_opened_again) {
+    TempDir t("r3p");
+    const stdfs::path root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(put(v, "/a", "1111"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/a", "2222", false));
+    stdfs::remove(own_work(root) / "a");
+    std::shared_ptr<VFile> f;
+    REQUIRE(v.open_file("/a", kModeWrite, &f) == 0);
+    REQUIRE(f->write(3, "3", 1) == 0);
+    f.reset();
+    const uint32_t r = v.commit();
+    std::printf("  commit=0x%x a=%s\n", r, host_text(root / "a").c_str());
+    CHECK(r != 0 || host_text(root / "a") == "2223");
+    CHECK(host_text(root / "a") != "1113");          // neither what was saved nor what the game wrote
+    CHECK(v.commit() != 0);
+    CHECK_EQ(game_save(v, "/a", "3333"), 0u);
+    CHECK_EQ(host_text(root / "a"), std::string("3333"));
+}
+
+// ---- the finished state ------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+using HostTree = std::map<std::string, std::string>;       // path -> contents; a folder is "<dir>"
+
+HostTree host_tree(const stdfs::path& root) {
+    HostTree out;
+    for (const auto& e : stdfs::recursive_directory_iterator(root))
+        out["/" + stdfs::relative(e.path(), root).generic_string()] = e.is_directory() ? "<dir>" : host_text(e.path());
+    return out;
+}
+
+// The same tree as the game sees it.
+void game_tree(Volume& v, const std::string& dir, HostTree* out) {
+    std::vector<DirItem> items;
+    if (v.list_dir(dir, &items)) (*out)[dir] = "<unlisted>";
+    for (const DirItem& it : items) {
+        const std::string p = (dir == "/" ? "" : dir) + "/" + it.name;
+        (*out)[p] = it.is_dir ? "<dir>" : read_all(v, p);
+        if (it.is_dir) game_tree(v, p, out);
+    }
+}
+
+HostTree game_tree(Volume& v) {
+    HostTree out;
+    game_tree(v, "/", &out);
+    return out;
+}
+
+// A game that makes, writes, deletes and renames files and folders without a plan: files take the place of folders, and the other way round.
+void change_at_random(Volume& v, std::mt19937& rng, int n) {
+    const auto pick = [&] {
+        static const char* names[] = {"a", "b", "c"};
+        std::string p;
+        for (int d = rng() % 3 ? 1 : 2; d; --d) p += std::string("/") + names[rng() % 3];
+        return p;
+    };
+    for (; n > 0; --n) {
+        const std::string p = pick(), q = pick(), data = std::to_string(rng() % 100000);
+        switch (rng() % 9) {
+        case 0: case 1: put(v, p, data); break;
+        case 2: case 3: put(v, p, data, false); break;
+        case 4: v.create_dir(p); break;
+        case 5: v.delete_file(p); break;
+        case 6: v.delete_dir_recursive(p); break;
+        case 7: v.rename_file(p, q); break;
+        default: v.rename_dir(p, q); break;
+        }
+    }
+}
+
+std::string text_of(const HostTree& tree) {
+    std::string s;
+    for (const auto& kv : tree) s += " " + kv.first + "=" + kv.second;
+    return s;
+}
+
+// The marker as 0.4.0 writes it: without checks and without the last line.
+std::string older_marker(const std::string& marker) {
+    std::istringstream in(marker);
+    std::string line, out;
+    while (std::getline(in, line)) {
+        if (line == "V 3") line = "V 2";
+        if (line[0] == 'E') continue;
+        if (line[0] == 'D' || line[0] == 'M' || line[0] == 'F') line.erase(2, 17);
+        out += line + "\n";
+    }
+    return out;
+}
+
+unsigned fuzz_seed() {                   // NXRT_SAVE_FUZZ_SEED: other histories
+    const char* s = std::getenv("NXRT_SAVE_FUZZ_SEED");
+    return s ? 100000u * static_cast<unsigned>(std::atoi(s)) : 0u;
+}
+
+struct Impatient {                       // busy files are tried once: the random cases get through many more histories
+    Impatient() { Volume::set_patience_for_tests(0); }
+    ~Impatient() { Volume::set_patience_for_tests(20); }
+};
+
+}  // namespace
+
+// A marker describes the finished state. Applied up to any step (a kill, also in the middle of a deletion), then as a whole, then once more: it always
+// gives the same save.
+NXTEST(save3_marker_can_run_again_from_any_step) {
+    const ULONGLONG until = GetTickCount64() + (stress() ? 60000 : 5000);
+    int histories = 0, runs = 0, wrong = 0;
+    while (GetTickCount64() < until && wrong < 3) {
+        std::mt19937 rng(7000u + fuzz_seed() + static_cast<unsigned>(++histories));
+        TempDir t("r3_again");
+        const stdfs::path first = t.p / "first" / "save";
+        auto v = std::make_unique<Volume>(first.string(), true, false, 0);
+        change_at_random(*v, rng, 14);
+        REQUIRE(v->commit() == 0);
+        change_at_random(*v, rng, 14);
+        const HostTree want = game_tree(*v);
+        killed_while_saving(std::move(v), 1);
+        std::string marker = host_text(first.string() + ".commit");
+        REQUIRE(marker != "<missing>");
+        const int steps = static_cast<int>(std::count(marker.begin(), marker.end(), '\n')) - 3;
+        if (histories % 2) marker = older_marker(marker);
+        for (int step = 0; step <= steps; ++step, ++runs) {
+            const stdfs::path at = t.p / std::to_string(step), save = at / "save";
+            stdfs::copy(t.p / "first", at, stdfs::copy_options::recursive);
+            const auto marker_again = [&] { std::ofstream(save.string() + ".commit", std::ios::binary | std::ios::trunc) << marker; };
+            marker_again();
+            if (step) {
+                Volume::set_crash_point_for_tests(step + 1);
+                Volume::recover(save.string());
+                Volume::set_crash_point_for_tests(0);
+            }
+            if (rng() % 2)
+                for (const auto& e : host_tree(save))
+                    if (!want.count(e.first) && e.second != "<dir>" && rng() % 3 == 0) stdfs::remove(save / e.first.substr(1));
+            bool ok = Volume::recover(save.string()) && host_tree(save) == want;
+            const HostTree once = host_tree(save);
+            marker_again();
+            ok = ok && Volume::recover(save.string()) && host_tree(save) == want;
+            if (!ok && ++wrong <= 3)
+                std::printf("    history %d, step %d of %d:\n%s      wanted%s\n      got%s\n      then%s\n", histories, step, steps, marker.c_str(),
+                            text_of(want).c_str(), text_of(once).c_str(), text_of(host_tree(save)).c_str());
+        }
+    }
+    std::printf("    %d histories, stopped and repeated %d times, %d wrong\n", histories, runs, wrong);
+    CHECK_EQ(wrong, 0);
+}
+
+// Random changes of a game while other programs hold its files, take staged ones, delete or damage the marker and drop files of their own, with kills and
+// restarts. What must hold:
+//   * a commit that reports success has everything on disk;
+//   * one that fails without a loss succeeds as soon as nothing is held;
+//   * after a loss commit() fails until the game changes something again. The save then holds the state before; only when a part of the commit had been
+//     applied it holds the new one, without the file that was taken;
+//   * the game sees what is on disk, the save opens again, and nothing is left beside it.
+NXTEST(save3_random_interference_never_mixes_a_save) {
+    Impatient quick;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 60000 : 6000);
+    int histories = 0, rounds = 0, held_commits = 0, takes = 0, losses = 0, forward = 0, restarts = 0, markers = 0, bad = 0;
+    while (GetTickCount64() < until && bad < 4) {
+        std::mt19937 rng(9000u + fuzz_seed() + static_cast<unsigned>(++histories));
+        TempDir t("r3_others");
+        const stdfs::path root = t.p / "save", work = own_work(root), marker = t.p / "save.commit";
+        auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+        change_at_random(*v, rng, 12);
+        REQUIRE(v->commit() == 0);
+        HostTree before = host_tree(root);
+        std::string trace, problem;
+        const auto staged_files = [&] {
+            std::vector<std::string> out;
+            if (stdfs::exists(work))
+                for (const auto& e : host_tree(work)) if (e.second != "<dir>") out.push_back(e.first);
+            return out;
+        };
+        for (int round = 0; round < 8 && problem.empty(); ++round, ++rounds) {
+            change_at_random(*v, rng, 1 + static_cast<int>(rng() % 8));
+            const HostTree want = game_tree(*v);
+            std::string taken;
+            const auto take = [&] {
+                const auto files = staged_files();
+                if (files.empty()) return;
+                taken = files[rng() % files.size()];
+                stdfs::remove(work / taken.substr(1));
+                ++takes;
+                trace += " take" + taken;
+            };
+            trace += " |";
+            if (rng() % 5 == 0) take();
+            const bool early = !taken.empty();
+            std::unique_ptr<OtherProgram> hold;
+            if (rng() % 3) {
+                std::vector<stdfs::path> all;
+                for (const auto& e : stdfs::recursive_directory_iterator(rng() % 2 ? root : t.p)) all.push_back(e.path());
+                static const DWORD share[] = {0, FILE_SHARE_READ, FILE_SHARE_READ | FILE_SHARE_WRITE};
+                if (!all.empty()) {
+                    const stdfs::path& path = all[rng() % all.size()];
+                    hold = std::make_unique<OtherProgram>(path, share[rng() % 3]);
+                    trace += " hold " + stdfs::relative(path, t.p).generic_string();
+                }
+            }
+            uint32_t r = v->commit();
+            if (hold) hold->close();
+            bool decided = false;
+            if (r) {
+                ++held_commits;
+                decided = stdfs::exists(marker);
+                const int what = static_cast<int>(rng() % 7);
+                if (decided && what == 0) take();
+                if (decided && what == 1 && !staged_files().empty()) { stdfs::remove(marker); ++markers; trace += " no-marker"; }
+                if (decided && what == 2 && !staged_files().empty()) { std::ofstream(marker, std::ios::trunc) << (rng() % 2 ? "" : "V 3\nP 1\nD "); ++markers; trace += " bad-marker"; }
+                if (decided && what == 3) { std::ofstream(work / "desktop.ini") << "x"; trace += " stray"; }
+                if (what == 4) {
+                    trace += decided ? " kill" : " kill(undecided)";
+                    ++restarts;
+                    if (rng() % 2) v.reset(); else v.release();
+                    v = std::make_unique<Volume>(root.string(), true, false, 0);
+                    if (!v->ok()) { problem = "does not open after a restart"; break; }
+                    const HostTree disk = host_tree(root);
+                    if (disk != (decided && !early ? want : before)) problem = "after a restart: shows" + text_of(disk) + " | before" + text_of(before) + " | wanted" + text_of(want);
+                    before = disk;
+                    continue;
+                }
+                r = v->commit();
+            }
+            HostTree disk = host_tree(root), rest = want;
+            if (!r) {
+                if (disk != want) problem = "success, but on disk" + text_of(disk) + " | wanted" + text_of(want);
+            } else if (taken.empty()) {
+                problem = "fails although nothing is held and nothing was taken";
+            } else {
+                ++losses;
+                if (v->commit() == 0) problem = "a repeated commit reports success after a loss";
+                if (disk != before) {
+                    ++forward;
+                    // what was taken is missing or still the older file
+                    HostTree now = disk;
+                    now.erase(taken);
+                    rest.erase(taken);
+                    if (!decided || early || now != rest || (disk.count(taken) && (!before.count(taken) || disk[taken] != before[taken])))
+                        problem = "after a loss: on disk" + text_of(disk) + " | before" + text_of(before) + " | wanted" + text_of(want);
+                }
+            }
+            if (problem.empty() && game_tree(*v) != disk) problem = "the game sees" + text_of(game_tree(*v)) + " | on disk" + text_of(disk);
+            for (const auto& e : stdfs::directory_iterator(t.p))
+                if (e.path() != root && e.path() != work && e.path() != stdfs::path(marker.string() + ".invalid")) problem = "left beside the save: " + e.path().filename().string();
+            before = disk;
+        }
+        if (problem.empty()) {
+            v.reset();
+            Volume again(root.string(), true, false, 0);
+            if (!again.ok() || game_tree(again) != before) problem = "the next start shows something else";
+        }
+        if (!problem.empty()) {
+            ++bad;
+            std::printf("    history %d: %s\n      after%s\n", histories, problem.c_str(), trace.size() > 500 ? trace.substr(trace.size() - 500).c_str() : trace.c_str());
+        }
+    }
+    std::printf("    %d histories, %d commits, %d of them held up, %d markers deleted or damaged, %d restarts; %d staged files taken: %d losses, %d of them after a part was applied; %d wrong\n",
+                histories, rounds, held_commits, markers, restarts, takes, losses, forward, bad);
+    CHECK_EQ(bad, 0);
+}
+
+// The marker is damaged while the commit waits: the mount still knows what it decided.
+NXTEST(save3_damaged_marker_is_written_again) {
+    Impatient quick;
+    int n = 0;
+    for (const char* text : {"", "garbage", "V 3\nP 1\n", "V 3\nP 4000000000\nD 0000000000000001 b\nE 2\n"}) {
+        TempDir t(("r3_damaged" + std::to_string(n++)).c_str());
+        const auto root = t.p / "save";
+        Volume v(root.string(), true, false, 0);
+        for (const char* p : {"/a", "/b", "/c"}) REQUIRE(put(v, p, "old"));
+        REQUIRE(v.commit() == 0);
+        for (const char* p : {"/a", "/b"}) REQUIRE(put(v, p, "new", false));
+        REQUIRE(v.delete_file("/c") == 0);
+        {
+            OtherProgram backup(root / "b", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(backup.ok());
+            CHECK(v.commit() != 0);
+        }
+        std::ofstream(t.p / "save.commit", std::ios::binary | std::ios::trunc) << text;
+        CHECK_EQ(v.commit(), 0u);
+        CHECK_EQ(host_text(root / "a") + host_text(root / "b") + host_text(root / "c"), std::string("newnew<missing>"));
+    }
+}
+
+// A commit that only deletes, and its marker is deleted before the file goes: nobody can tell any more whether it was finished, so it is not a success.
+NXTEST(save3_deletion_that_did_not_happen_is_told) {
+    TempDir t("r3_deletion");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(game_save(v, "/a", "1") == 0);
+    REQUIRE(v.delete_file("/a") == 0);
+    {
+        OtherProgram backup(root / "a", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(backup.ok());
+        CHECK(v.commit() != 0);
+    }
+    REQUIRE(stdfs::remove(t.p / "save.commit"));
+    const uint32_t r = v.commit();
+    std::printf("    commit 0x%x, on disk '%s'\n", r, host_text(root / "a").c_str());
+    CHECK(r != 0 || host_text(root / "a") == "<missing>");
+    CHECK_EQ(read_all(v, "/a"), host_text(root / "a"));
+}
+
+// Two mounts of one process use the same work folder. The older one is late: what the newer one has staged is not its business.
+NXTEST(save3_older_mount_leaves_the_newer_one_alone) {
+    TempDir t("r3_two");
+    const auto root = t.p / "save";
+    Volume late(root.string(), true, false, 0);
+    for (const char* p : {"/a", "/b"}) REQUIRE(put(late, p, "1"));
+    REQUIRE(late.commit() == 0);
+    for (const char* p : {"/a", "/b"}) REQUIRE(put(late, p, "2", false));
+    {
+        OtherProgram backup(root / "b", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(backup.ok());
+        CHECK(late.commit() != 0);
+    }
+    {
+        Volume v(root.string(), true, false, 0);           // finishes that commit
+        REQUIRE(v.ok());
+        CHECK_EQ(host_text(root / "a") + host_text(root / "b"), std::string("22"));
+        REQUIRE(put(v, "/a", "3", false));
+        REQUIRE(put(v, "/c", "3"));
+        late.commit();
+        CHECK(late.create_file("/x", 0) != 0);
+        CHECK(late.delete_file("/b") != 0);
+        CHECK_EQ(host_text(root / "a") + host_text(root / "c"), std::string("2<missing>"));       // not decided yet
+        CHECK_EQ(host_text(own_work(root) / "a") + host_text(own_work(root) / "c"), std::string("33"));
+        CHECK_EQ(v.commit(), 0u);
+        CHECK_EQ(host_text(root / "a") + host_text(root / "b") + host_text(root / "c"), std::string("323"));
+    }
+}
+
+// The save folder is a link to another drive (NXRT_OTHER_DRIVE names a folder there): a move between drives is a copy.
+NXTEST(save3_save_folder_on_another_drive) {
+    const char* other = std::getenv("NXRT_OTHER_DRIVE");
+    if (!other) {
+        nxtest::skip("NXRT_OTHER_DRIVE not set (a folder on another drive)");
+        return;
+    }
+    TempDir t("r3_drive");
+    const stdfs::path root = t.p / "save", real = stdfs::path(other) / ("nxrt_fsv_drive_" + std::to_string(GetCurrentProcessId()));
+    stdfs::create_directories(real);
+    REQUIRE(make_junction(root, real));
+    {
+        auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+        REQUIRE(v->ok());
+        for (const char* p : {"/a", "/b", "/c"}) REQUIRE(put(*v, p, "1"));
+        CHECK_EQ(v->commit(), 0u);
+        CHECK_EQ(host_text(real / "a") + host_text(real / "b"), std::string("11"));
+        for (const char* p : {"/a", "/b"}) REQUIRE(put(*v, p, "2", false));
+        REQUIRE(v->delete_file("/c") == 0);
+        {
+            OtherProgram backup(real / "b", FILE_SHARE_READ | FILE_SHARE_WRITE);
+            REQUIRE(backup.ok());
+            CHECK(v->commit() != 0);
+        }
+        CHECK_EQ(v->commit(), 0u);
+        CHECK_EQ(host_text(real / "a") + host_text(real / "b") + host_text(real / "c"), std::string("22<missing>"));
+        for (const char* p : {"/a", "/b"}) REQUIRE(put(*v, p, "3", false));
+        killed_while_saving(std::move(v), 2);
+    }
+    {
+        Volume next(root.string(), true, false, 0);
+        CHECK(next.ok());
+        CHECK_EQ(host_text(real / "a") + host_text(real / "b"), std::string("33"));
+    }
+    std::error_code ec;
+    stdfs::remove_all(real, ec);
 }
