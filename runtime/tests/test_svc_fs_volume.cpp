@@ -2834,6 +2834,94 @@ NXTEST(save3_random_interference_never_mixes_a_save) {
     CHECK_EQ(bad, 0);
 }
 
+// The way Fortune's Weave saves: it mounts the save anew for every save, writes two files, commits and unmounts. When it cannot write a file it leaves out
+// the rest of that save; it does not look at what commit() returns. Beside it a program holds any file or folder that has to do with the save, for a
+// moment or for longer than a commit waits. What must hold:
+//   * the two files on disk always belong together, unless a decided commit waits;
+//   * a save that was reported is on disk, or a newer one;
+//   * once nothing is held, the next mount has the last save that was decided.
+NXTEST(save3_a_mount_for_every_save_beside_a_holding_program) {
+    TempDir t("r3_mounts");
+    const stdfs::path root = t.p / "save", marker = t.p / "save.commit";
+    std::atomic<bool> stop{false};
+    std::atomic<int> holds{0};
+    std::vector<std::thread> others;
+    for (unsigned k = 0; k < 2; ++k)
+        others.emplace_back([&, k] {
+            std::mt19937 rng(77u + fuzz_seed() + k);
+            static const DWORD share[] = {0, FILE_SHARE_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE};
+            while (!stop) {
+                std::vector<stdfs::path> all;
+                std::error_code ec;
+                for (stdfs::recursive_directory_iterator it(t.p, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+                if (all.empty()) continue;
+                OtherProgram o(all[rng() % all.size()], share[rng() % 4]);
+                if (!o.ok()) continue;
+                holds++;
+                Sleep(rng() % 8 ? rng() % 120 : 1200 + rng() % 400);
+            }
+        });
+    int saves = 0, reported = 0, no_mount = 0, refused = 0, waited = 0, last = 0, wrong = 0;
+    const auto pair = [&](std::string* a, std::string* b) {
+        // read past the program that holds them; the marker is looked at before and after
+        const bool pending = stdfs::exists(marker);
+        for (int i = 0; i < 100; ++i) {
+            *a = host_text(root / "000" / "Auto");
+            *b = host_text(root / "000" / "Global");
+            if (*a != "<missing>" && *b != "<missing>") break;
+            Sleep(20);
+        }
+        return !pending;
+    };
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.create_dir("/000") == 0);
+        for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, "0"));
+        while (v.commit()) Sleep(20);
+    }
+    const ULONGLONG until = GetTickCount64() + (stress() ? 60000 : 6000);
+    while (GetTickCount64() < until) {
+        const std::string data = std::to_string(++saves);
+        {
+            Volume v(root.string(), true, false, 0);
+            if (!v.ok()) {
+                no_mount++;
+                continue;
+            }
+            if (!put(v, "/000/Auto", data, false) || !put(v, "/000/Global", data, false)) {
+                refused++;
+            } else if (v.commit() == 0) {
+                reported++;
+                last = saves;
+            } else if (stdfs::exists(marker)) {
+                waited++;
+            }
+        }
+        std::string a, b;
+        if (pair(&a, &b) && a != b && a != "<missing>" && b != "<missing>") {
+            ++wrong;
+            std::printf("    after save %d: Auto %s, Global %s\n", saves, a.c_str(), b.c_str());
+        }
+        if (a != "<missing>" && std::atoi(a.c_str()) < last) {
+            ++wrong;
+            std::printf("    save %d was reported, on disk %s\n", last, a.c_str());
+        }
+    }
+    stop = true;
+    for (auto& o : others) o.join();
+    const std::string decided = stdfs::exists(marker) ? host_text(own_work(root) / "000" / "Auto") : "<missing>";
+    Volume v(root.string(), true, false, 0);
+    const std::string a = host_text(root / "000" / "Auto"), b = host_text(root / "000" / "Global");
+    std::printf("    %d saves, %d reported, %d waited for the next mount, %d times a file or the save did not open; %d holds; at the end %s and %s (last reported %d); %d wrong\n",
+                saves, reported, waited, no_mount + refused, holds.load(), a.c_str(), b.c_str(), last, wrong);
+    CHECK(v.ok());
+    CHECK_EQ(a, b);
+    CHECK(std::atoi(a.c_str()) >= last);
+    if (decided != "<missing>") CHECK_EQ(a, decided);
+    CHECK_EQ(wrong, 0);
+    CHECK(reported > 0);
+}
+
 // The marker is damaged while the commit waits: the mount still knows what it decided.
 NXTEST(save3_damaged_marker_is_written_again) {
     Impatient quick;
