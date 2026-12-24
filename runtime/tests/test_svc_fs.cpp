@@ -518,11 +518,27 @@ NXTEST(save_open_repairs_missing_meta_and_finishes_an_interrupted_commit) {
     Fixture::write(marker, "V 2\nP 4000000000\nM 000\nF 000/Global\nF 000/Slot1\n");
     REQUIRE(stdfs::remove(meta));
 
-    // While another program holds the old file, the save does not open: the game would play on from the older state and save over the newer one.
+    const auto size_of = [&](Session& fsys, const char* path) -> int64_t {
+        Reply o = fs_call_path(fsys, 8, path, Args().u32(1));
+        if (!o.ok()) return -1;
+        Session file = fsys.sub(o);
+        return file.call(4).get<int64_t>(0);
+    };
+    // While another program holds the old file, the game already sees the newer state, and cannot change it yet: so it does not play on from the older one
+    // and save over the newer. (A save that does not open at all makes the game quit.)
     HANDLE busy = CreateFileW((root / "000" / "Global").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     REQUIRE(busy != INVALID_HANDLE_VALUE);
-    CHECK(!open_save(s, a).ok());
+    {
+        Reply early = open_save(s, a);
+        REQUIRE(early.ok());
+        Session fsys = s.sub(early);
+        REQUIRE(fsys.valid());
+        CHECK_EQ(size_of(fsys, "/000/Global"), 12);
+        CHECK_EQ(size_of(fsys, "/000/Slot1"), 11);
+        CHECK_EQ(size_of(fsys, "/000/Untouched"), 4);
+        CHECK(!fs_call_path(fsys, 8, "/000/Global", Args().u32(6)).ok());        // open for writing
+    }
     CHECK(stdfs::exists(marker));
     CHECK(stdfs::exists(work / "000" / "Global"));
     CloseHandle(busy);
@@ -533,15 +549,9 @@ NXTEST(save_open_repairs_missing_meta_and_finishes_an_interrupted_commit) {
     REQUIRE(fsys.valid());
     CHECK(stdfs::exists(meta));
     CHECK(!stdfs::exists(marker));
-    const auto size_of = [&](const char* path) -> int64_t {
-        Reply o = fs_call_path(fsys, 8, path, Args().u32(1));
-        if (!o.ok()) return -1;
-        Session file = fsys.sub(o);
-        return file.call(4).get<int64_t>(0);
-    };
-    CHECK_EQ(size_of("/000/Global"), 12);
-    CHECK_EQ(size_of("/000/Slot1"), 11);
-    CHECK_EQ(size_of("/000/Untouched"), 4);
+    CHECK_EQ(size_of(fsys, "/000/Global"), 12);
+    CHECK_EQ(size_of(fsys, "/000/Slot1"), 11);
+    CHECK_EQ(size_of(fsys, "/000/Untouched"), 4);
 }
 
 NXTEST(save_info_reader_lists_saves) {
@@ -856,4 +866,134 @@ NXTEST(save2_failed_delete_keeps_the_mount) {
     std::printf("    delete 0x%x, open again 0x%x, the first mount commits 0x%x, on disk '%s'\n", deleted, again.result, committed, host_text(root / "slot").c_str());
     if (again.ok()) Session done = s.sub(again);
     if (deleted && !committed) CHECK_EQ(host_text(root / "slot"), std::string("two"));
+}
+
+// ---- from the third review (2026-12-24) ----------------------------------------------------------------------------------------------------
+
+namespace {
+
+// ipc_save() without the commit.
+uint32_t ipc_write(Session& fsys, const char* path, const std::string& data) {
+    Reply r = fs_call_path(fsys, 8, path, Args().u32(6));
+    if (!r.ok()) return r.result;
+    Session file = fsys.sub(r);
+    r = file.call(3, Args().i64(static_cast<int64_t>(data.size())));
+    if (!r.ok()) return r.result;
+    return file.call(1, Args().u32(1).pad(4).i64(0).i64(static_cast<int64_t>(data.size())).buf_a(data.data(), data.size())).result;
+}
+
+}  // namespace
+
+// A save stops half way (the second file does not open) and is unmounted without a commit, while something else still has the save mounted. What it
+// had written must not get into the next save.
+NXTEST(save4_dropped_changes_beside_another_mount) {
+    for (int other = 0; other < 2; ++other) {
+        Fixture f;
+        Session s = open_fsp();
+        const auto a = attr(1, 0x1111, 0x2222);
+        REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+        const stdfs::path root = f.save / "account" / "11110000000000002222000000000000";
+        {
+            Session m = s.sub(open_save(s, a));
+            for (const char* p : {"/Auto", "/Global", "/Chapter_1"}) REQUIRE(ipc_save(m, p, "1") == 0);
+        }
+        Session loader;
+        if (other) loader = s.sub(open_save(s, a));
+        {
+            Session m = s.sub(open_save(s, a));
+            REQUIRE(ipc_write(m, "/Auto", "2") == 0);
+            m.close();
+        }
+        uint32_t r;
+        {
+            Session m = s.sub(open_save(s, a));
+            r = ipc_save(m, "/Chapter_1", "3");
+        }
+        std::printf("    %s: save 0x%x, Auto '%s', Global '%s', Chapter_1 '%s'\n", other ? "beside another mount" : "alone", r, host_text(root / "Auto").c_str(), host_text(root / "Global").c_str(),
+                    host_text(root / "Chapter_1").c_str());
+        CHECK_EQ(host_text(root / "Auto"), std::string("1"));
+        CHECK_EQ(host_text(root / "Chapter_1"), std::string("3"));
+    }
+}
+
+// The drive of the saves is not there now. That is not the same as a player without a save.
+NXTEST(save4_missing_drive_is_not_a_missing_save) {
+    Fixture f;
+    char letter = 0;
+    for (char c = 'Z'; c > 'D' && !letter; --c)
+        if (!(GetLogicalDrives() & (1u << (c - 'A')))) letter = c;
+    REQUIRE(letter != 0);
+    nxrt::config_set("fs", "save_dir", (std::string(1, letter) + ":\\FagriShot\\save").c_str());
+    nxrt::services::reset_all();
+    Session s = open_fsp();
+    const auto& p = nxrt::services::profile();
+    const uint32_t r = open_save(s, attr(1, p.user_uid_hi, p.user_uid_lo)).result;
+    std::printf("    open 0x%x\n", r);
+    CHECK(r != 0);
+    CHECK(r != kTargetNotFound);
+}
+
+// A program holds a folder of the save while the game asks which saves there are.
+NXTEST(save4_list_of_saves_beside_a_held_folder) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 0xAA, 0xBB);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    const stdfs::path folder = f.save / "account" / "aa00000000000000bb00000000000000" / "000";
+    stdfs::create_directories(folder);
+    int64_t n[2] = {-1, -1};
+    for (int held = 1; held >= 0; --held) {
+        HANDLE h = held ? CreateFileW(folder.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr) : nullptr;
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        Reply r = s.call(61, Args().u8(1));
+        if (r.ok()) {
+            Session rd = s.sub(r);
+            std::vector<uint8_t> infos(0x60 * 4, 0);
+            r = rd.call(0, Args().buf_b(infos.data(), infos.size()));
+            if (r.ok()) n[held] = r.get<int64_t>(0);
+        }
+        if (h) CloseHandle(h);
+    }
+    std::printf("    %lld saves listed, %lld while the folder is held\n", static_cast<long long>(n[0]), static_cast<long long>(n[1]));
+    CHECK_EQ(n[0], 1);
+    CHECK(n[1] != 0);
+}
+
+// A save is given up half way (Global cannot be opened: the game writes nothing more and does not commit). Its unmount is late, on another thread, so the next
+// mount gets the same Volume, and with it the half of the save that the unmount should have dropped. The next commit writes it.
+NXTEST(save4_late_unmount_keeps_an_abandoned_save) {
+    Fixture f;
+    Session s = open_fsp();
+    const auto a = attr(1, 0x1111, 0x2222);
+    REQUIRE(create_save(s, a, 4 << 20, 1 << 20).ok());
+    const stdfs::path dir = f.save / "account" / "11110000000000002222000000000000" / "000";
+    Fixture::write([&] { stdfs::create_directories(dir); return dir / "Auto"; }(), "1");
+    Fixture::write(dir / "Global", "1");
+    const auto write_only = [&](Session& fsys, const char* path, const std::string& data) {
+        Reply r = fs_call_path(fsys, 7, path);
+        if (r.result == kPathNotFound) r = fs_call_path(fsys, 0, path, Args().u32(0).pad(4).i64(0));
+        r = fs_call_path(fsys, 8, path, Args().u32(6));
+        if (!r.ok()) return r.result;
+        Session file = fsys.sub(r);
+        file.call(3, Args().i64(static_cast<int64_t>(data.size())));
+        return file.call(1, Args().u32(1).pad(4).i64(0).i64(static_cast<int64_t>(data.size())).buf_a(data.data(), data.size())).result;
+    };
+    Session old_mount = s.sub(open_save(s, a));
+    REQUIRE(old_mount.valid());
+    CHECK_EQ(write_only(old_mount, "/000/Auto", "2"), 0u);
+    uint32_t refused;
+    {
+        HANDLE h = CreateFileW((dir / "Global").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE);
+        refused = write_only(old_mount, "/000/Global", "2");
+        CloseHandle(h);
+    }
+    Session next = s.sub(open_save(s, a));          // before the old mount is closed
+    old_mount.close();
+    REQUIRE(next.valid());
+    CHECK_EQ(write_only(next, "/000/Chapter_1", "c"), 0u);
+    const uint32_t r = next.call(10).result;
+    std::printf("    Global refused 0x%x, the next save 0x%x; on disk Auto '%s', Global '%s'\n", refused, r, host_text(dir / "Auto").c_str(), host_text(dir / "Global").c_str());
+    CHECK(refused != 0);
+    CHECK_EQ(host_text(dir / "Auto"), host_text(dir / "Global"));
 }

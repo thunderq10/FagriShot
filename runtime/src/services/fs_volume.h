@@ -4,18 +4,23 @@
 //   * journalled (save data): the folder holds the COMMITTED state and is never written outside commit(). Writes land in a work folder
 //     (copy on write: a file is copied there the first time it is opened for writing), deletions are recorded as tombstones, and every
 //     read, existence test and listing sees the work folder over the committed one minus the tombstones. commit() is two-phase: (1) the
-//     changed files are flushed and the list of changes is written to <root>.journal.<pid>, flushed and renamed to <root>.commit -- from
+//     changed files are flushed and the list of changes is written to <root>.journal.<pid>.<n>, flushed and renamed to <root>.commit -- from
 //     the rename on the commit is decided; (2) the changes are applied (deletions, folders, files moved over the committed ones) and the
 //     marker is removed. A process killed in phase 1 leaves the committed state untouched; one killed in phase 2 leaves the marker and
 //     the next open of the save finishes the apply (roll forward). Work folders and journals of dead processes are discarded.
-//     The marker (version three): "V 3", "P <pid>", then the records "D <check> <path>" (delete), "M <check> <path>" (folder) and
+//     Every mount, and every round between two commits, has a work folder of its own (<root>.work.<pid>.<n>): mounts do not get in each other's
+//     way, and nothing that another program still holds gets into the next commit. A decided commit that cannot be applied, because a program
+//     holds one of its files, does not keep the save from opening: the next mount takes it over, shows the decided state and finishes it before
+//     the first change.
+//     The marker (version three): "V 3", "P <pid>.<n>", then the records "D <check> <path>" (delete), "M <check> <path>" (folder) and
 //     "F <check> <path>" (file), and "E <number of records>". The check of a file is a number for its new contents; that of a deletion or a
 //     folder is how many entries the save has there before the commit, which tells whether a part of it was applied.
 //     A marker describes the finished state: a deletion never touches what the same marker lists as a folder or a file. So all of it can run
 //     again after it stopped anywhere, and nobody has to know how far it had come. Version-two markers, of releases up to 0.4.0, have neither
 //     checks nor the last line and are finished in the same way.
-//     commit() reports success only when the save folder holds everything that the game changed. Changes that were lost (another program
-//     deleted a staged file) are reported by every commit() until the game changes something again.
+//     commit() reports success only when the save folder holds everything that the game changed. When a part of it is missing (another program
+//     deleted a staged file, or the game could not write one) nothing of that round is committed. Every commit() reports such a loss until the
+//     game changes something again.
 // The idea (committed folder + copy-on-write work folder + tombstones + a decided-by-rename two-phase commit) is from smo-recomp
 // runtime/fs/nnfs.c (GPL-3.0); the code is new.
 #pragma once
@@ -66,7 +71,7 @@ public:
     // `capacity`: bytes reported by GetTotalSpaceSize and enforced on growth for journalled volumes (0 = unlimited).
     Volume(const std::string& root, bool journal, bool read_only, uint64_t capacity);
     ~Volume();
-    bool ok() const;                                    // the root exists (or was created) and recovery finished
+    bool ok() const;                                    // the root exists (or was created), and a commit that waited is finished or taken over
 
     uint32_t create_file(const std::string& path, int64_t size);
     uint32_t delete_file(const std::string& path);
@@ -99,6 +104,8 @@ public:
 
 private:
     struct Impl;
+    uint32_t make_file(const std::string& path, int64_t size);
+    uint32_t open_host_file(const std::string& path, uint32_t mode, std::shared_ptr<VFile>* out);
     std::unique_ptr<Impl> p_;
     uint64_t capacity_;
     bool journal_, read_only_;
