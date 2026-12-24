@@ -2,55 +2,74 @@
 
 **English** · [العربية](README.ar.md)
 
-Play *Fire Emblem: Fortune’s Weave* on Windows using files extracted from your own legally owned copy of the game. FagriShot supports the tested Nintendo Switch 2 update **131072** and its matching merged RomFS.
+**Play Fire Emblem: Fortune's Weave in Arabic on your Windows PC.**<br>
+A project by [thunderq10](https://github.com/thunderq10)
 
-**[Download FagriShot 0.5.0 for Windows x64](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)**
+FagriShot runs the game from the files of your own copy and puts all of its text into Arabic: the story, battles, menus and support conversations, down to the title logo and the tutorial pictures. If you'd rather have the original text, it's one switch in the launcher.
 
-## Start playing
+The launcher speaks Arabic and English. It also has a mods page, and settings for 4K, 60 and 120 FPS.
 
-1. Extract the entire ZIP to a folder you can write to. Open **`FagriShotLauncher.exe`**.
-2. Use **Browse** to select your **ExeFS** and **RomFS** folders on any accessible drive. Alternatively, place folders named `exefs` and `romfs` beside the launcher before opening it to have them selected automatically. ExeFS contains `main` and `main.npdm`. RomFS contains the game content merged with update 131072.
-3. Click **Build game code** and wait for it to finish. The launcher checks your files, builds the game on your PC and prepares the shaders.
-4. Click **Play**. On later visits, open the same launcher and click **Play** again. At the first Autosave notice, press **Enter** or **Space**.
+**[Download FagriShot 0.5.0 for Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [What's new](https://github.com/thunderq10/FagriShot/releases/latest)
 
-**Updating from an earlier version:** version 0.5.0 has a new engine. After you extract it, open its launcher and click **Build game code** once more. Your saves, settings and mods stay as they are.
+![The FagriShot launcher in English, ready to play](https://raw.githubusercontent.com/thunderq10/FagriShot/master/docs/images/launcher-en.png)
 
-### What the laptop needs
+## Getting started
 
-- **Windows x64.** The tested configuration is Windows 11 x64. The ZIP includes Python, the Zig compiler and the shader tools. Extract the entire ZIP before opening the launcher, keeping its `tools` folder beside the executable.
-- **Microsoft Edge WebView2 Runtime** displays the launcher. If Windows reports it missing, install Microsoft's Evergreen Runtime, then reopen FagriShot. [Microsoft WebView2 download](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download)
-- **A Vulkan 1.3-capable GPU and graphics driver** are required to play. If Vulkan is missing, install the current graphics driver from your laptop or GPU manufacturer. **Local files** shows the Windows Vulkan loader check and available space for the build and caches.
+1. Extract the whole ZIP and open **FagriShotLauncher.exe**.
+2. Select your **ExeFS** and **RomFS** folders. Both have to come from update **131072**: ExeFS with `main` and `main.npdm`, RomFS with the update merged in.
+3. Click **Build game code**. The launcher checks your files, builds the game on your PC and prepares the shaders. It took about 15 minutes on mine.
+4. Turn on **Arabic text preview** and click **Play**.
 
-The first build verifies the complete game and prepares its shaders. Later launches reuse the completed build and shader cache under your Windows account. Keep your original game folders accessible. Changed inputs or a filesystem that cannot reliably identify unchanged files may need a full check again.
+After that, you just open the launcher and click **Play**. Leave the two game folders where they are, because the game reads from them every time you play. On the first start the game shows a notice about autosaving. Press **Enter** to continue.
 
-If setup stops, the launcher shows which step needs attention. For a folder mismatch, check that both folders come from the supported update. **Local files** shows your logs, saves and backup options. [Input details](docs/inputs.md) · [Save recovery](docs/storage.md)
+You can play with a controller or the keyboard. The keys are listed under **Game setup**. The launcher follows the language of Windows, and you can switch it in the side bar.
 
-## Arabic text
+**Updating from an older version?** Extract the new one into its own folder and open its launcher. Your saves, settings and mods are kept. Version 0.5.0 has a new engine, so click **Build game code** once more.
 
-In **Game setup**, select **Arabic text preview** before clicking **Play**. On the first Arabic launch, FagriShot generates the translated resources from your verified RomFS. Clear the checkbox before launching to return to your usual text language. Voices use the audio language you selected.
+### What you need
 
-The Arabic text for 0.5.0 covers all **64,503 visible message entries** in update 131072. **4,510 entries are in the edited catalog**. The other **59,993 were retranslated from English**: 10,110 interface entries (names, menus, tutorials, items and skills), and 49,883 entries of story, battle, support and quest text, which were then read against the English a second time. All of this text is machine-produced, the second reading included. None of it has been checked by a human reviewer. Dialogue appears from right to left and starts at the right edge of its window. The release also translates the title logo, lettering in all 316 US-English tutorial illustrations, and place names in five map films. Small lettering inside some tutorial screenshots can still appear in English.
+- Your own copy of the game for Nintendo Switch 2. FagriShot doesn't include any game files.
+- Windows x64. I test on Windows 11.
+- A graphics card and driver with Vulkan 1.3. I use an RTX 4090 laptop and haven't tried other cards yet.
+- The [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download). It is part of Windows 11.
 
-The launcher itself is available in English and Arabic. It follows the language of Windows, and you can switch it in the side bar. The in-game settings menu (**F1**) is in Arabic while **Arabic text preview** is on.
+If something goes wrong, the launcher shows which step needs attention. **Local files** opens your logs, saves and backups. [Supported game files](docs/inputs.md) · [Saves and backups](docs/storage.md)
+
+## The Arabic version
+
+All of the game's text is translated, 64,503 entries in total. Dialogue runs from right to left, the way it should, and the place names on the story maps are in Arabic too. The voices stay in the language you choose. While the Arabic text is on, the settings menu inside the game (**F1**) is in Arabic as well.
+
+The translation is machine-made and nobody has proofread it yet, so you may run into mistakes. Some small lettering in the tutorial pictures is still in English. The prologue and Cai's path up to the capital have been played through in Arabic. The later chapters and the other three paths are translated, but haven't been played in Arabic yet.
 
 ## Mods
 
-Open **Mods** and drop a `.zip`, `.7z` or `.rar` file on the window, or choose **Add mod**. The launcher shows what is inside before it adds anything. You can switch each mod on or off and sort the list: if two mods change the same file, the game uses the one further down. The Arabic text always comes last, so it stays complete. Only a text that a mod adds or changes keeps the mod's words. Your own RomFS is never changed.
+Drop a `.zip`, `.7z` or `.rar` file on the **Mods** page, or use **Find mods** to see what others share on GameBanana. The launcher shows you what's inside before it adds anything. You can switch mods on and off and change their order. If two of them change the same file, the lower one wins.
 
-**Find mods** lists what players share on GameBanana and says for each file, before you download it, whether FagriShot can use it. Mods that replace game files work. Mods that depend on program code (`exefs`, DLL files) do not work yet. [Mods in detail](docs/player-mods.md)
+Mods work together with the Arabic text, and your own game files are never changed. Mods with new shaders can leave parts of a scene missing, and mods with program code (`exefs`, DLL files) aren't supported yet. [More about mods](docs/player-mods.md)
 
-## Graphics settings
+## Graphics
 
-Open **Graphics settings** beside **Play** to choose a window or full screen, output resolution, 3D render scale, gameplay frame-rate target and upscaler. For native 4K, select **3840 × 2160 (4K)** and **100% (native)**. Click **Save graphics settings**, then start the game. In-game, **F1 → Debug → Live render state** shows the actual render and output sizes. The 60 and 120 FPS settings are targets. Performance varies by scene and hardware.
+**Graphics settings**, next to **Play**, has the window mode, resolution, render scale, frame rate and upscaler. For native 4K, choose **3840 × 2160 (4K)** and **100% (native)**. 60 and 120 FPS are targets: what you reach depends on your PC and the scene.
 
-**Experimental ray-traced reflections** is off by default. It requires a Vulkan GPU with hardware ray-query support and traces surfaces visible to the current camera. **Screen-space reflections** controls the game's original reflection effect separately.
+Ray-traced reflections are experimental and off by default. They need a graphics card with hardware ray tracing.
 
-For **NVIDIA DLSS**, download the official Streamline 2.14.16 SDK. From its `bin/x64` folder, copy `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` into `upscalers/streamline` next to `FagriShotLauncher.exe`. Reopen **Graphics settings**, choose **NVIDIA DLSS** and save. A compatible RTX GPU and driver are required. [NVIDIA Streamline 2.14.16 SDK download](https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip)
+<details>
+<summary><b>Setting up NVIDIA DLSS</b></summary>
+
+You need an RTX card and four files from NVIDIA. DLSS was tested with an earlier version, but not yet with 0.5.0.
+
+1. Download the [Streamline 2.14.16 SDK](https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip).
+2. From its `bin/x64` folder, copy `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` into `upscalers/streamline` next to `FagriShotLauncher.exe`.
+3. Open **Graphics settings** again, choose **NVIDIA DLSS** and save.
+
+</details>
 
 ## What goes online
 
-FagriShot plays offline. The game itself never goes online. The launcher uses the internet only when you ask it to: **Check for updates** asks GitHub for the newest version, and **Find mods** asks GameBanana. Neither sends anything about you or your game.
+The game itself never goes online. The launcher only does when you click **Check for updates** (GitHub) or **Find mods** (GameBanana), and it sends nothing about you or your game.
 
-## About the project
+## About
 
-FagriShot is maintained by **thunderq10** and builds on Goldoire and contributors’ Fortune’s Weave port (release 0.6.1) and drakolordx7’s nxrecomp. The prologue and Cai’s path as far as the capital were played through in Arabic, with battles, saving and loading. The later chapters and the other three paths have not been played in this edition. [Test results](docs/status.md) · [Build from source](docs/BUILDING.md) · [Upstream and credits](docs/foundation.md) · [License](LICENSE) · [Legal](LEGAL.md)
+I'm **thunderq10**, and I develop and maintain FagriShot. It's free software under the [GPL-3.0](LICENSE) and builds on the PC port of Fortune's Weave by Goldoire, its fork maintainers and contributors, and on nxrecomp by drakolordx7. [Credits](docs/foundation.md) · [Build it yourself](docs/BUILDING.md) · [Test results](docs/status.md)
+
+This is an unofficial fan project and not affiliated with Nintendo or Intelligent Systems. [Legal](LEGAL.md)
