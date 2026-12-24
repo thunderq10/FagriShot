@@ -47,11 +47,19 @@ bool busy_error(DWORD e) {
     return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED || e == ERROR_USER_MAPPED_FILE;
 }
 
+// What is tried again later anyway does not wait: the game mounts its save for every operation, and would stand still each time.
+thread_local bool t_hurry = false;
+struct Hurry {
+    explicit Hurry(bool on = true) : before(t_hurry) { t_hurry = before || on; }
+    ~Hurry() { t_hurry = before; }
+    const bool before;
+};
+
 template <class F>
 DWORD while_busy(F&& attempt) {
     for (int i = 0;; ++i) {
         const DWORD e = attempt();
-        if (!e || !busy_error(e) || i >= g_patience) return e;
+        if (!e || !busy_error(e) || t_hurry || i >= g_patience) return e;
         Sleep(50);
     }
 }
@@ -289,6 +297,7 @@ struct MarkerOp {
     std::string name;
     stdfs::path relative;
     uint64_t check = 0;         // version three: content_check() of the staged file (F), entries_at() the path in the save before (D, M)
+    uint64_t old = 0;           // version three, F records: committed_check() of the file that it replaces
     bool staged = false;        // F records: the file waits in the work folder for its move
 };
 
@@ -379,6 +388,18 @@ bool legacy_work(const std::string& raw, const stdfs::path& root, stdfs::path* w
     return candidate == *work;
 }
 
+// Takes "0123456789abcdef " off the front of a record.
+bool take_check(std::string* record, uint64_t* check) {
+    if (record->size() < 18 || (*record)[16] != ' ') return false;
+    for (int k = 0; k < 16; ++k) {
+        const char c = (*record)[k];
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
+        *check = *check * 16 + static_cast<uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+    }
+    record->erase(0, 17);
+    return true;
+}
+
 bool parse_marker(const std::string& text, const stdfs::path& root, MarkerPlan* plan) {
     std::istringstream in(text);
     std::vector<std::string> lines;
@@ -421,15 +442,7 @@ bool parse_marker(const std::string& text, const stdfs::path& root, MarkerPlan* 
         MarkerOp op;
         op.kind = lines[i][0];
         op.name = lines[i].substr(2);
-        if (plan->checked) {
-            if (op.name.size() < 18 || op.name[16] != ' ') return false;
-            for (int k = 0; k < 16; ++k) {
-                const char c = op.name[k];
-                if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
-                op.check = op.check * 16 + static_cast<uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
-            }
-            op.name.erase(0, 17);
-        }
+        if (plan->checked && ((op.kind == 'F' && !take_check(&op.name, &op.old)) || !take_check(&op.name, &op.check))) return false;
         if ((op.kind != 'D' && op.kind != 'M' && op.kind != 'F') || !marker_relative(op.name, &op.relative)) return false;
         plan->ops.push_back(std::move(op));
     }
@@ -512,17 +525,33 @@ uint64_t entries_at(const stdfs::path& path) {
     return n;
 }
 
+// content_check() of a file of the save, 0 when there is none. False: it cannot be read now.
+bool committed_check(const stdfs::path& file, uint64_t* check) {
+    std::error_code ec;
+    *check = 0;
+    if (!stdfs::is_regular_file(file, ec)) return !ec || ec == std::errc::no_such_file_or_directory;
+    const DWORD e = content_check(file, check);
+    if (e) NXLOG_E("fs", "commit: reading %s failed: error %lu", to_u8(file).c_str(), e);
+    return !e;
+}
+
 // Whether the save folder holds the new version of a file of the marker: 1 yes, 0 no, -1 it cannot be read now. Markers of older versions do not
 // describe the contents: there a file that exists counts.
 int in_place(const stdfs::path& root, const MarkerPlan& plan, const MarkerOp& op) {
+    uint64_t now = 0;
+    if (plan.checked) return committed_check(root / op.relative, &now) ? now == op.check : -1;
     std::error_code ec;
-    if (!stdfs::is_regular_file(root / op.relative, ec)) return ec && ec != std::errc::no_such_file_or_directory ? -1 : 0;
-    uint64_t check = op.check;
-    if (const DWORD e = plan.checked ? content_check(root / op.relative, &check) : 0) {
-        NXLOG_E("fs", "commit: reading %s failed: error %lu", op.name.c_str(), e);
-        return -1;
-    }
-    return check == op.check;
+    return stdfs::is_regular_file(root / op.relative, ec) ? 1 : ec && ec != std::errc::no_such_file_or_directory ? -1 : 0;
+}
+
+// The save has gone on without this commit: one of its files is neither what the commit replaces nor what it brings. (Through a link to another drive a
+// move is a copy, and one that stopped half way looks the same: there it is not asked.)
+bool gone_on(const stdfs::path& root, const MarkerPlan& plan) {
+    if (!plan.checked || host_path_state(root) == HostPathState::kReparse) return false;
+    return std::any_of(plan.ops.begin(), plan.ops.end(), [&](const MarkerOp& op) {
+        uint64_t now = 0;
+        return op.kind == 'F' && committed_check(root / op.relative, &now) && now && now != op.old && now != op.check;
+    });
 }
 
 // Applies a decided commit. A marker holds a process id plus root-relative records: D deletions, M folders, F files; version three adds a check to
@@ -569,26 +598,30 @@ int apply_marker(const stdfs::path& marker, const stdfs::path& root) {
             // Without a check the order tells: the files move one after the other, so one behind a file that waits has not moved.
             const int there = op.staged || (waiting && !plan.checked) ? 0 : ec ? -1 : in_place(root, plan, op);
             if (there < 0) return -1;
-            if (there) touched = true;
+            if (there) touched = touched || !plan.checked || op.old != op.check;
             else if (!op.staged) lost = op.name;
         }
     }
     if (refused) NXLOG_E("fs", "commit: a link inside %s is in the way", to_u8(root).c_str());
     if (!lost.empty()) NXLOG_E("fs", "commit: the staged file %s is gone", lost.c_str());
     if (refused && touched) return -1;
-    if (refused || (!lost.empty() && !touched)) {
+    const bool newer = !touched && gone_on(root, plan);
+    if (newer) NXLOG_E("fs", "commit: %s has gone on without this commit", to_u8(root).c_str());
+    if (refused || newer || (!lost.empty() && !touched)) {
         for (auto op = plan.ops.rbegin(); op != plan.ops.rend(); ++op)       // folders that it has made already go again, while they are empty
             if (op->kind == 'M' && plan.checked && !op->check && !links(*op)) RemoveDirectoryW((root / op->relative).c_str());
         return kInvalidMarker;
     }
 
     const Listed listed = listed_in(plan);
+    // The files come last. When one is lost and no other waits, the save stays as it is: a deletion would only take more away. Without checks a lost file
+    // cannot be told from one that has arrived.
     const bool no_files = std::none_of(plan.ops.begin(), plan.ops.end(), [](const MarkerOp& op) { return op.kind == 'F'; });
+    const bool only_files = !waiting && (plan.checked ? !lost.empty() : !no_files);
     int deletions = 0, folders = 0, files = 0;
     const auto steps = [&] { return deletions + folders + files; };
     for (const MarkerOp& op : plan.ops) {
-        // The files come last. When none of them waits any more, the rest was done before, or they are lost, and a deletion would only take more away.
-        if (op.kind == 'F' ? !op.staged : !waiting && !no_files) continue;
+        if (op.kind == 'F' ? !op.staged : only_files) continue;
         const stdfs::path target = root / op.relative;
         if (const int error = links(op)) return steps() || touched ? -1 : error;
         if (op.kind == 'D') {
@@ -634,6 +667,7 @@ bool quarantine_marker(const stdfs::path& marker) {
 enum class Pending {
     kNone,       // no marker waits: there was none, or it was refused and is set aside, or it could be applied in part only
     kFinished,   // it was applied
+    kRefused,    // it must not be applied, and could not be set aside yet: the save folder is right, and nothing can be committed until then
     kStuck       // it cannot be finished now (a file is held, the drive fails): the marker stays for the next attempt
 };
 
@@ -643,9 +677,34 @@ Pending finish_pending_commit(const stdfs::path& root, const stdfs::path& marker
     if (n == kInvalidMarker) {
         const bool quarantined = quarantine_marker(marker);
         NXLOG_E("fs", "rejected an invalid commit marker for %s%s", to_u8(root).c_str(), quarantined ? "" : " (quarantine failed)");
-        return quarantined ? Pending::kNone : Pending::kStuck;
+        return quarantined ? Pending::kNone : Pending::kRefused;
     }
     return n == kFinishedInPart ? Pending::kNone : n < 0 ? Pending::kStuck : Pending::kFinished;
+}
+
+// The same for a save that is opened, and removes what processes that no longer run have left beside it.
+Pending recover_save(const stdfs::path& root, const stdfs::path& marker) {
+    const Pending p = finish_pending_commit(root, marker);
+    if (p >= Pending::kRefused) NXLOG_E("fs", "could not finish an interrupted commit of %s", to_u8(root).c_str());
+    if (p == Pending::kFinished) NXLOG_W("fs", "finished an interrupted commit of %s", to_u8(root).c_str());
+    if (p >= Pending::kRefused) return p;
+    const std::string stem = root.filename().string();
+    std::error_code ec;
+    for (stdfs::directory_iterator it(root.parent_path(), ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.compare(0, stem.size(), stem) != 0) continue;
+        const std::string tail = name.substr(stem.size());
+        const bool is_work = tail.rfind(".work.", 0) == 0, is_journal = tail.rfind(".journal.", 0) == 0;
+        const bool is_deleted = tail.rfind(".deleted.", 0) == 0;
+        if (!is_work && !is_journal && !is_deleted) continue;
+        const DWORD pid = static_cast<DWORD>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));
+        if (!pid || pid == GetCurrentProcessId() || pid_alive(pid)) continue;
+        std::error_code e2;
+        stdfs::remove_all(it->path(), e2);
+        NXLOG_I("fs", "%s of process %lu discarded (%s)", is_work ? "uncommitted work folder" : is_journal ? "uncommitted journal" : "deleted save",
+                static_cast<unsigned long>(pid), name.c_str());
+    }
+    return p;
 }
 
 // The tag of a new round: no other mount uses it, and nothing has its name that another program may still hold.
@@ -742,6 +801,7 @@ struct Volume::Impl {
     std::string marker_text;      // the decided commit, until it is finished
     bool staged = false;          // the game changed something
     bool lost = false;            // some of its changes are lost: commit() fails, until the game has heard it and changes something again
+    bool patient = true;          // the decided commit was not waited for yet
     bool journal = false, ro = false, ok = false;
 
     bool direct() const { return !journal; }
@@ -755,6 +815,7 @@ struct Volume::Impl {
         changed.clear();
         marker_text.clear();
         staged = false;
+        patient = true;
         writes->decided = false;
         writes->round++;
     }
@@ -769,8 +830,11 @@ struct Volume::Impl {
     // commit is finished before the first change. (A save that does not open is worse: Fortune's Weave quits.)
     bool adopt() {
         MarkerPlan plan;
-        if (read_file(marker, &marker_text)) return false;
-        if (!parse_marker(marker_text, root, &plan)) return true;        // it says nothing, and only could not be set aside yet
+        DWORD e = 0;
+        for (int i = 0; i < 3 && (e = read_file(marker, &marker_text)) != 0; ++i)
+            if (!busy_error(e)) return e == ERROR_FILE_NOT_FOUND;        // another process has finished it
+        if (e) return false;                                             // half of it may be applied, and nobody can tell which
+        if (!parse_marker(marker_text, root, &plan)) return true;        // it says nothing, and will be set aside
         work = plan.work;
         for (const MarkerOp& op : plan.ops)
             if (op.kind != 'M') (op.kind == 'D' ? tomb : changed)[folded("/" + op.name)] = "/" + op.name;
@@ -804,6 +868,8 @@ struct Volume::Impl {
     // Finishes the commit that this mount has decided. False: it has to wait, and nothing may change until then. True: it is over, and `lost` tells
     // when the save does not hold all of it.
     bool finish_decided() {
+        const Hurry hurry(!patient);       // the game stands still meanwhile: one wait is enough
+        patient = false;
         if (host_path_state(root) == HostPathState::kMissing) return false;      // the drive is gone
         MarkerPlan plan;
         parse_marker(marker_text, root, &plan);
@@ -812,14 +878,14 @@ struct Volume::Impl {
         const bool own = !read_file(marker, &text) && text == marker_text;       // not that of another process
         Pending p = finish_pending_commit(root, marker);
         if (p == Pending::kFinished && !own) p = Pending::kNone;
-        if (p == Pending::kNone && std::any_of(plan.ops.begin(), plan.ops.end(), [&](const MarkerOp& op) {
+        if (p == Pending::kNone && !gone_on(root, plan) && std::any_of(plan.ops.begin(), plan.ops.end(), [&](const MarkerOp& op) {
                 return op.kind == 'F' && stdfs::exists(work / op.relative, ec);
             })) {
-            // Something has removed or damaged the marker. The decision stands: it is written again.
+            // Something has removed or damaged the marker. The decision stands: it is written again, but never over something newer.
             if (write_marker()) return false;
             p = finish_pending_commit(root, marker);
         }
-        if (p == Pending::kStuck) return false;
+        if (p >= Pending::kRefused) return false;
         bool complete = true;
         if (p == Pending::kNone) {
             // Somebody else has finished it, or a part of it is gone: what the save folder holds decides.
@@ -872,7 +938,7 @@ struct Volume::Impl {
         std::error_code ec;
         const bool there = stdfs::exists(work, ec);
         if (ec) return failed("looking for the work folder", static_cast<DWORD>(ec.value()));
-        if (!there || !writes->unwritten.empty()) return drop(there ? "a file could not be written" : "the work folder is gone");
+        if (!there) return drop("the work folder is gone");
         std::vector<std::pair<std::string, bool>> entries;       // path, and whether it is a folder
         if (!fs_while_busy(ec, [&](std::error_code& e) {
                 entries.clear();
@@ -892,10 +958,11 @@ struct Volume::Impl {
                 folders += "M " + hex16(entries_at(root / u8(g))) + " " + g + "\n";
                 continue;
             }
-            uint64_t check = 0;
+            uint64_t check = 0, old = 0;
             if (const DWORD error = flush_path(work / u8(g))) return failed("flushing " + g, error);
             if (const DWORD error = content_check(work / u8(g), &check)) return failed("reading " + g, error);
-            files += "F " + hex16(check) + " " + g + "\n";
+            if (!committed_check(root / u8(g), &old)) return failed("reading the committed " + g);
+            files += "F " + hex16(old) + " " + hex16(check) + " " + g + "\n";
             missing.erase(folded("/" + g));
         }
         if (!missing.empty()) return drop(missing.begin()->second + " has disappeared");
@@ -1071,7 +1138,18 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
         s.marker = stdfs::path(s.root.string() + ".commit");
         s.writes = std::make_shared<JournalWrites>();
         s.begin_round();                 // every mount starts from the committed state
-        s.ok = recover(root) || s.adopt();
+        Pending p;
+        {
+            const Hurry hurry;           // what waits is taken over at once; the first change waits for it
+            p = recover_save(s.root, s.marker);
+        }
+        if (p == Pending::kStuck && !s.adopt()) return;
+        if (!read_only && !s.decision_pending() && !fs_while_busy(ec, [&](std::error_code& e) { stdfs::create_directories(s.work, e); })) {
+            // The game does not tell the player when it cannot save. A save that can only be read must not look like a good one.
+            NXLOG_E("fs", "nothing can be saved in %s: error %d", root.c_str(), ec.value());
+            return;
+        }
+        s.ok = true;
         if (read_only) s.journal = s.decision_pending();      // it sees the committed files, or the decided state that still waits
     } else {
         s.ok = stdfs::is_directory(s.root, ec);
@@ -1088,6 +1166,7 @@ Volume::~Volume() {
     std::lock_guard<std::mutex> hold(p_->writes->mu);
     // A decided commit is tried once more. One that still has to wait keeps its work folder for the next mount. Changes that were not committed are dropped,
     // as they are when a save is unmounted on the console without Commit.
+    const Hurry hurry;
     if (p_->decision_pending() && !p_->finish_decided()) return;
     std::error_code ec;
     stdfs::remove_all(p_->work, ec);
@@ -1098,57 +1177,27 @@ bool Volume::ok() const { return p_->ok; }
 void Volume::set_crash_point_for_tests(int point) { g_crash_point = point; }
 void Volume::set_patience_for_tests(int tries) { g_patience = tries; }
 
-bool Volume::recover(const std::string& root_s) {
-    const stdfs::path root = u8(root_s);
-    RootLock lock(root_s);
-    std::error_code ec;
-    const stdfs::path marker(root.string() + ".commit");
-    const Pending p = finish_pending_commit(root, marker);
-    if (p == Pending::kStuck) {
-        NXLOG_E("fs", "could not finish an interrupted commit of %s", root_s.c_str());
-        return false;
-    }
-    if (p == Pending::kFinished) NXLOG_W("fs", "finished an interrupted commit of %s", root_s.c_str());
-    // Work folders and journals of processes that no longer run.
-    const stdfs::path dir = root.parent_path();
-    const std::string stem = root.filename().string();
-    for (stdfs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = it->path().filename().string();
-        if (name.compare(0, stem.size(), stem) != 0) continue;
-        const std::string tail = name.substr(stem.size());
-        const bool is_work = tail.rfind(".work.", 0) == 0, is_journal = tail.rfind(".journal.", 0) == 0;
-        const bool is_deleted = tail.rfind(".deleted.", 0) == 0;
-        if (!is_work && !is_journal && !is_deleted) continue;
-        const DWORD pid = static_cast<DWORD>(std::strtoul(tail.c_str() + (is_work ? 6 : 9), nullptr, 10));
-        if (!pid || pid == GetCurrentProcessId() || pid_alive(pid)) continue;
-        std::error_code e2;
-        stdfs::remove_all(it->path(), e2);
-        NXLOG_I("fs", "%s of process %lu discarded (%s)", is_work ? "uncommitted work folder" : is_journal ? "uncommitted journal" : "deleted save",
-                static_cast<unsigned long>(pid), name.c_str());
-    }
-    return true;
+bool Volume::recover(const std::string& root) {
+    RootLock lock(root);
+    return recover_save(u8(root), stdfs::path(u8(root).string() + ".commit")) < Pending::kRefused;
 }
 
 uint32_t Volume::destroy(const std::string& root_s) {
     const stdfs::path root = u8(root_s), marker(root.string() + ".commit");
-    const std::wstring aside = root.wstring() + L".deleted." + std::to_wstring(GetCurrentProcessId()) + L".";
     RootLock lock(root_s);
-    finish_pending_commit(root, marker);         // a process that is killed below then leaves a whole save
-    // A commit that still waits goes first: the next save of the same name would take over its files.
-    const stdfs::path old_marker = free_name(aside);
-    const bool waits = host_path_state(marker) != HostPathState::kMissing;
-    DWORD e = waits ? move_aside(marker, old_marker) : 0;
-    const stdfs::path old_root = free_name(aside);
-    if (!e && host_path_state(root) != HostPathState::kMissing) {
-        e = move_aside(root, old_root);
-        if (e && waits) move_aside(old_marker, marker);
+    const stdfs::path old_root = free_name(root.wstring() + L".deleted." + std::to_wstring(GetCurrentProcessId()) + L".");
+    DWORD e = 0;
+    if (host_path_state(root) != HostPathState::kMissing) {
+        // A commit that waits is finished first, or nothing is deleted: a process that is killed here leaves a whole save.
+        if (finish_pending_commit(root, marker) >= Pending::kRefused) e = ERROR_SHARING_VIOLATION;
+        if (!e) e = move_aside(root, old_root);
     }
     if (e) {
         NXLOG_E("fs", "deleting the save %s failed (error %lu)", root_s.c_str(), e);
         return rc::kTargetLocked;
     }
     std::error_code ec;                   // what another program still holds goes at a later start (recover)
-    stdfs::remove(old_marker, ec);
+    stdfs::remove(marker, ec);            // that of a save folder that somebody has removed by hand: the next save of this name would take over its files
     stdfs::remove_all(old_root, ec);
     return 0;
 }
@@ -1319,7 +1368,9 @@ uint32_t Volume::entry_type(const std::string& path, uint32_t* type) {
 
 uint32_t Volume::open_file(const std::string& path, uint32_t mode, std::shared_ptr<VFile>* out) {
     std::lock_guard<std::mutex> lk(p_->mu);
-    const uint32_t r = open_host_file(path, mode, out);
+    uint32_t r = open_host_file(path, mode, out);
+    // The late unmount of another mount can move the file from the work folder to the save between the look and the opening: "not found" is asked twice.
+    if (r == rc::kPathNotFound) r = open_host_file(path, mode, out);
     return mode & (kModeWrite | kModeAppend) ? p_->noted(path, r) : r;
 }
 
@@ -1383,8 +1434,9 @@ uint32_t Volume::commit() {
     std::lock_guard<std::mutex> lk(s.mu);
     RootLock lock(to_u8(s.root));
     std::lock_guard<std::mutex> hold_writes(s.writes->mu);
-    if (s.decision_pending() ? !s.finish_decided() : finish_pending_commit(s.root, s.marker) == Pending::kStuck)
+    if (s.decision_pending() ? !s.finish_decided() : finish_pending_commit(s.root, s.marker) >= Pending::kRefused)
         return s.failed("finishing the commit before");
+    if (!s.writes->unwritten.empty()) return s.drop("a file could not be written");
     // Until a commit is decided, giving up means that the save is lost with this mount: a program that holds a file gets three times as long.
     uint32_t r = 0;
     for (int i = 0; i < 3 && s.staged && !s.decision_pending(); ++i) r = s.save();
