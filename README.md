@@ -2,12 +2,12 @@
 
 **English** · [العربية](README.ar.md)
 
-**Play Fire Emblem: Fortune's Weave in Arabic on your Windows PC.**<br>
+**Play Fire Emblem: Fortune's Weave in Arabic on Windows.**<br>
 A project by [thunderq10](https://github.com/thunderq10)
 
 FagriShot runs the game from the files of your own copy and puts all of its text into Arabic: the story, battles, menus and support conversations, down to the title logo and the tutorial pictures. If you'd rather have the original text, it's one switch in the launcher.
 
-The launcher speaks Arabic and English. It also has a mods page, and settings for 4K, 60 and 120 FPS.
+The launcher is available in Arabic and English, with a mods page and settings for 4K, 60 and 120 FPS.
 
 **[Download FagriShot 0.5.0 for Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [What's new](https://github.com/thunderq10/FagriShot/releases/latest)
 
@@ -17,7 +17,7 @@ The launcher speaks Arabic and English. It also has a mods page, and settings fo
 
 1. Extract the whole ZIP and open **FagriShotLauncher.exe**.
 2. Select your **ExeFS** and **RomFS** folders. Both have to come from update **131072**: ExeFS with `main` and `main.npdm`, RomFS with the update merged in.
-3. Click **Build game code**. The launcher checks your files, builds the game on your PC and prepares the shaders. It took about 15 minutes on mine.
+3. Click **Build game code**. The launcher checks your files, builds the game and prepares the shaders. Depending on your hardware, this can take 15 minutes or more.
 4. Turn on **Arabic text preview** and click **Play**.
 
 After that, you just open the launcher and click **Play**. Leave the two game folders where they are, because the game reads from them every time you play. On the first start the game shows a notice about autosaving. Press **Enter** to continue.
@@ -29,27 +29,27 @@ You can play with a controller or the keyboard. The keys are listed under **Game
 ### What you need
 
 - Your own copy of the game for Nintendo Switch 2. FagriShot doesn't include any game files.
-- Windows x64. I test on Windows 11.
-- A graphics card and driver with Vulkan 1.3. I use an RTX 4090 laptop and haven't tried other cards yet.
+- Windows x64, tested on Windows 11.
+- A graphics card and driver with Vulkan 1.3. So far, only an RTX 4090 laptop has been tested.
 - The [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download). It is part of Windows 11.
 
 If something goes wrong, the launcher shows which step needs attention. **Local files** opens your logs, saves and backups. [Supported game files](docs/inputs.md) · [Saves and backups](docs/storage.md)
 
 ## The Arabic version
 
-All of the game's text is translated, 64,503 entries in total. Dialogue runs from right to left, the way it should, and the place names on the story maps are in Arabic too. The voices stay in the language you choose. While the Arabic text is on, the settings menu inside the game (**F1**) is in Arabic as well.
+All of the game's text is translated, 64,503 entries in total. Dialogue runs from right to left, and the place names on the story maps are in Arabic too. The voices stay in the language you choose. While the Arabic text is on, the settings menu inside the game (**F1**) is in Arabic as well.
 
-The translation is machine-made and nobody has proofread it yet, so you may run into mistakes. Some small lettering in the tutorial pictures is still in English. The prologue and Cai's path up to the capital have been played through in Arabic. The later chapters and the other three paths are translated, but haven't been played in Arabic yet.
+The translation is machine-made and nobody has proofread it yet, so it may contain mistakes. Some small lettering in the tutorial pictures is still in English. The prologue and Cai's path up to the capital have been played through in Arabic. The later chapters and the other three paths are translated, but haven't been played in Arabic yet.
 
 ## Mods
 
-Drop a `.zip`, `.7z` or `.rar` file on the **Mods** page, or use **Find mods** to see what others share on GameBanana. The launcher shows you what's inside before it adds anything. You can switch mods on and off and change their order. If two of them change the same file, the lower one wins.
+Drop a `.zip`, `.7z` or `.rar` file on the **Mods** page, or use **Find mods** to see what others share on GameBanana. The launcher shows you what's inside before it adds anything. You can switch mods on and off and change their order. If two of them change the same file, the game uses the lower one.
 
 Mods work together with the Arabic text, and your own game files are never changed. Mods with new shaders can leave parts of a scene missing, and mods with program code (`exefs`, DLL files) aren't supported yet. [More about mods](docs/player-mods.md)
 
 ## Graphics
 
-**Graphics settings**, next to **Play**, has the window mode, resolution, render scale, frame rate and upscaler. For native 4K, choose **3840 × 2160 (4K)** and **100% (native)**. 60 and 120 FPS are targets: what you reach depends on your PC and the scene.
+**Graphics settings**, next to **Play**, has the window mode, resolution, render scale, frame rate and upscaler. For native 4K, choose **3840 × 2160 (4K)** and **100% (native)**. 60 and 120 FPS are targets. The actual frame rate depends on the scene and your hardware.
 
 Ray-traced reflections are experimental and off by default. They need a graphics card with hardware ray tracing.
 
@@ -70,6 +70,6 @@ The game itself never goes online. The launcher only does when you click **Check
 
 ## About
 
-I'm **thunderq10**, and I develop and maintain FagriShot. It's free software under the [GPL-3.0](LICENSE) and builds on the PC port of Fortune's Weave by Goldoire, its fork maintainers and contributors, and on nxrecomp by drakolordx7. [Credits](docs/foundation.md) · [Build it yourself](docs/BUILDING.md) · [Test results](docs/status.md)
+FagriShot is developed and maintained by **thunderq10**. It's free software under the [GPL-3.0](LICENSE) and builds on the PC port of Fortune's Weave by Goldoire, its fork maintainers and contributors, and on nxrecomp by drakolordx7. [Credits](docs/foundation.md) · [Build it yourself](docs/BUILDING.md) · [Test results](docs/status.md)
 
 This is an unofficial fan project and not affiliated with Nintendo or Intelligent Systems. [Legal](LEGAL.md)
