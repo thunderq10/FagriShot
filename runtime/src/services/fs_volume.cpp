@@ -27,6 +27,7 @@ namespace nxrt::services::fs {
 namespace {
 
 std::atomic<int> g_crash_point{0};
+std::atomic<int> g_patience{20};
 
 stdfs::path u8(const std::string& s) { return stdfs::u8path(s); }
 std::string to_u8(const stdfs::path& p) {
@@ -152,7 +153,7 @@ template <class F>
 DWORD while_busy(F&& attempt) {
     for (int i = 0;; ++i) {
         const DWORD e = attempt();
-        if (!e || !busy_error(e) || i >= 20) return e;
+        if (!e || !busy_error(e) || i >= g_patience) return e;
         Sleep(50);
     }
 }
@@ -168,36 +169,32 @@ bool fs_while_busy(std::error_code& ec, F&& attempt) {
     return !ec;
 }
 
-// Hands the contents of a file to `take` piece by piece, after waiting for a program that holds it. 0, or the Windows error.
-template <class F>
-DWORD read_through(const stdfs::path& path, F&& take) {
-    HANDLE h = INVALID_HANDLE_VALUE;
-    if (const DWORD e = while_busy([&]() -> DWORD {
-            h = open_host(path, false, OPEN_EXISTING);
-            return h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-        }))
+// The contents of a file, after waiting for a program that holds it. 0, or the Windows error.
+DWORD read_file(const stdfs::path& path, std::string* out) {
+    return while_busy([&]() -> DWORD {
+        out->clear();
+        HANDLE h = open_host(path, false, OPEN_EXISTING);
+        if (h == INVALID_HANDLE_VALUE) return GetLastError();
+        char piece[0x1000];
+        DWORD n = 0, e = 0;
+        do {
+            if (!ReadFile(h, piece, sizeof piece, &n, nullptr)) {
+                e = GetLastError();
+                break;
+            }
+            out->append(piece, n);
+        } while (n);
+        CloseHandle(h);
         return e;
-    std::vector<char> piece(0x10000);
-    DWORD e = 0;
-    for (DWORD n = 0;;) {
-        if (!ReadFile(h, piece.data(), static_cast<DWORD>(piece.size()), &n, nullptr)) {
-            e = GetLastError();
-            break;
-        }
-        if (!n) break;
-        take(piece.data(), static_cast<size_t>(n));
-    }
-    CloseHandle(h);
-    return e;
+    });
 }
 
 // A number for the contents of a file (FNV-1a, 64 bits): tells a staged file that was moved into place from the older file it replaces.
 DWORD content_check(const stdfs::path& path, uint64_t* check) {
-    uint64_t h = 0xcbf29ce484222325ull;
-    const DWORD e = read_through(path, [&h](const char* p, size_t n) {
-        for (size_t i = 0; i < n; ++i) h = (h ^ static_cast<uint8_t>(p[i])) * 0x100000001b3ull;
-    });
-    *check = h;
+    std::string data;
+    const DWORD e = read_file(path, &data);
+    *check = 0xcbf29ce484222325ull;
+    for (const unsigned char c : data) *check = (*check ^ c) * 0x100000001b3ull;
     return e;
 }
 
@@ -271,7 +268,8 @@ struct MarkerOp {
     char kind = 0;
     std::string name;
     stdfs::path relative;
-    uint64_t check = 0;         // F records of version three: content_check() of the staged file
+    uint64_t check = 0;         // version three: content_check() of the staged file (F), entries_at() the path in the save before (D, M)
+    bool staged = false;        // F records: the file waits in the work folder for its move
 };
 
 struct MarkerPlan {
@@ -328,10 +326,12 @@ HostPathState host_path_state(const stdfs::path& path) {
 }
 
 // Check each existing component without following that component when it is opened. A missing tail is safe for create/idempotent
-// operations; an inaccessible path fails closed. Callers repeat this immediately before every filesystem mutation.
-int check_marker_path(const stdfs::path& base, const stdfs::path& relative, bool base_must_exist) {
+// operations; an inaccessible path fails closed. Callers repeat this immediately before every filesystem mutation. The save folder itself has to
+// be there and may be a link: then the player has moved it to another place.
+int check_marker_path(const stdfs::path& base, const stdfs::path& relative, bool save_folder) {
     HostPathState state = host_path_state(base);
-    if (base_must_exist && state == HostPathState::kMissing) return -1;
+    if (save_folder && state == HostPathState::kMissing) return -1;
+    if (save_folder && state == HostPathState::kReparse) state = HostPathState::kSafe;
     stdfs::path current = base;
     for (const stdfs::path& part : relative) {
         if (state != HostPathState::kSafe) break;
@@ -359,14 +359,15 @@ bool legacy_work(const std::string& raw, const stdfs::path& root, stdfs::path* w
     return candidate == *work;
 }
 
-bool parse_marker(std::istream& in, const stdfs::path& root, const stdfs::path* expected_work, MarkerPlan* plan) {
+bool parse_marker(const std::string& text, const stdfs::path& root, MarkerPlan* plan) {
+    std::istringstream in(text);
     std::vector<std::string> lines;
     std::string line;
     while (std::getline(in, line)) {
         while (!line.empty() && line.back() == '\r') line.pop_back();
         lines.push_back(line);
     }
-    if (in.bad() || lines.empty()) return false;
+    if (lines.empty()) return false;
 
     size_t first_op = 0;
     if (lines[0] == "V 3" || lines[0] == "V 2") {
@@ -395,14 +396,13 @@ bool parse_marker(std::istream& in, const stdfs::path& root, const stdfs::path* 
         if (marker_root != root || !legacy_work(lines[0].substr(2), root, &plan->work)) return false;
         first_op = 2;
     }
-    if (expected_work && plan->work != *expected_work) return false;
 
     for (size_t i = first_op; i < lines.size(); ++i) {
         if (lines[i].size() < 3 || lines[i][1] != ' ') return false;
         MarkerOp op;
         op.kind = lines[i][0];
         op.name = lines[i].substr(2);
-        if (plan->checked && op.kind == 'F') {
+        if (plan->checked) {
             if (op.name.size() < 18 || op.name[16] != ' ') return false;
             for (int k = 0; k < 16; ++k) {
                 const char c = op.name[k];
@@ -438,128 +438,166 @@ DWORD replace_file(const stdfs::path& from, const stdfs::path& to) {
             // An older Windows, or a drive that is not NTFS. Their errors differ, so the plain move is tried after every one.
             const DWORD attr = GetFileAttributesW(to.c_str());
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) SetFileAttributesW(to.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
-            e = MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING) ? 0 : GetLastError();
+            // The save folder can be a link to another drive: then this is a copy, and one that breaks off is made again from the staged file.
+            const DWORD how = MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH;
+            e = MoveFileExW(from.c_str(), to.c_str(), how) ? 0 : GetLastError();
         }
         return e;
     });
 }
 
-// Applies a decided commit. Markers contain a process id plus root-relative D/M/F records (deletions, folders, files; version three adds a
-// check of each file's contents and a last line with the number of records); the expected committed root is always supplied by the caller.
-// Every step can be repeated, so a commit interrupted here is finished by running it again. Returns the number of steps, -1 on an I/O error
-// and kInvalidMarker when untrusted marker state fails validation. A marker that was applied in part is never invalid: refusing it would
-// leave new and old files side by side, so it stays (-1) until the rest can follow. A staged file can be gone for good (an antivirus program
-// took it): before anything was applied the marker is refused, and the save keeps its last complete state; after that the rest is applied,
-// the marker removed and kFinishedInPart returned, because the save would never open again otherwise.
-int apply_marker(const stdfs::path& marker, const stdfs::path& root, const stdfs::path* expected_work = nullptr, int stop_after = 0) {
-    const HostPathState marker_state = host_path_state(marker);
-    if (marker_state == HostPathState::kReparse) return kInvalidMarker;
-    if (marker_state != HostPathState::kSafe) return -1;
+// The same file in another spelling: Windows does not tell upper case from lower case.
+std::wstring folded(const std::string& path) {
+    std::wstring s = u8(path).wstring();
+    CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    return s;
+}
+
+// What a marker puts in place, by folded() name: 'F' files and 'M' folders, with the folders above them.
+using Listed = std::map<std::wstring, char>;
+
+Listed listed_in(const MarkerPlan& plan) {
+    Listed out;
+    for (const MarkerOp& op : plan.ops) {
+        if (op.kind == 'D') continue;
+        const std::wstring name = folded(op.name);
+        for (size_t i = name.find(L'/'); i != std::wstring::npos; i = name.find(L'/', i + 1)) out.emplace(name.substr(0, i), 'M');
+        out[name] = op.kind;
+    }
+    return out;
+}
+
+// A deletion of a marker: `target` with everything below it goes, except what the same marker puts in place. A marker describes the finished state, so
+// its deletions can run again at any time, also when the new files have arrived. A link is removed, not followed. 0, or the Windows error.
+DWORD delete_unlisted(const stdfs::path& target, const std::wstring& name, const Listed& listed) {
+    std::error_code ec;
+    const auto it = listed.find(name);
+    const stdfs::file_type type = stdfs::symlink_status(target, ec).type();
+    if (type == stdfs::file_type::not_found) return 0;
+    if (ec || type == stdfs::file_type::unknown) return ec ? static_cast<DWORD>(ec.value()) : ERROR_SHARING_VIOLATION;     // never guess what may go
+    if (it != listed.end() && it->second == 'F' && type == stdfs::file_type::regular) return 0;       // its move replaces it in one step
+    if (it != listed.end() && it->second == 'M' && type == stdfs::file_type::directory) {
+        std::vector<stdfs::path> children;
+        fs_while_busy(ec, [&](std::error_code& e) {
+            children.clear();
+            for (stdfs::directory_iterator child(target, e), end; !e && child != end; child.increment(e)) children.push_back(child->path());
+        });
+        if (ec) return static_cast<DWORD>(ec.value());
+        for (const stdfs::path& child : children)
+            if (const DWORD e = delete_unlisted(child, name + L"/" + folded(to_u8(child.filename())), listed)) return e;
+        return 0;
+    }
+    return fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove_all(target, e); }) ? 0 : static_cast<DWORD>(ec.value());
+}
+
+// The number of files and folders at a path and below it, links not followed: a deletion that stopped half way leaves fewer.
+uint64_t entries_at(const stdfs::path& path) {
+    std::error_code ec;
+    const stdfs::file_status status = stdfs::symlink_status(path, ec);
+    uint64_t n = stdfs::exists(status) ? 1 : 0;
+    if (stdfs::is_directory(status))
+        for (stdfs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) n++;
+    return n;
+}
+
+// Whether the save folder holds the new version of a file of the marker: 1 yes, 0 no, -1 it cannot be read now. Markers of older versions do not
+// describe the contents: there a file that exists counts.
+int in_place(const stdfs::path& root, const MarkerPlan& plan, const MarkerOp& op) {
+    std::error_code ec;
+    if (!stdfs::is_regular_file(root / op.relative, ec)) return ec && ec != std::errc::no_such_file_or_directory ? -1 : 0;
+    uint64_t check = op.check;
+    if (const DWORD e = plan.checked ? content_check(root / op.relative, &check) : 0) {
+        NXLOG_E("fs", "commit: reading %s failed: error %lu", op.name.c_str(), e);
+        return -1;
+    }
+    return check == op.check;
+}
+
+// Applies a decided commit. A marker holds a process id plus root-relative records: D deletions, M folders, F files; version three adds a check to
+// each of them, and a last line with their number. The expected committed root is always supplied by the caller. Every step can run
+// again at any time, so a commit that stopped anywhere is finished by running all of it. Returns the number of steps, -1 when it has to wait (a file
+// is held, the drive fails), kInvalidMarker for a marker that must not be applied, and kFinishedInPart. A staged file can be gone for good (an
+// antivirus program took it): while nothing was applied the marker is invalid, and the save keeps its last complete state; after that the rest is
+// applied, because the save would never open again otherwise.
+int apply_marker(const stdfs::path& marker, const stdfs::path& root) {
+    if (host_path_state(marker) == HostPathState::kReparse) return kInvalidMarker;
     std::string text;
-    if (const DWORD e = read_through(marker, [&text](const char* p, size_t n) { text.append(p, n); })) {
+    if (const DWORD e = read_file(marker, &text)) {
         NXLOG_E("fs", "commit: reading the marker failed: error %lu", e);
         return -1;
     }
-    std::istringstream in(text);
     MarkerPlan plan;
-    if (!parse_marker(in, root, expected_work, &plan)) return kInvalidMarker;
+    if (!parse_marker(text, root, &plan)) return kInvalidMarker;
+    if (const int error = check_marker_path(root, {}, true)) return error;
 
-    // Validate the complete plan before changing anything, then repeat the relevant check at each mutation boundary.
-    if (int error = check_marker_path(root, {}, true)) return error;
+    // Look at the complete plan before changing anything, then repeat the check for links at each mutation boundary.
+    const auto links = [&](const MarkerOp& op) {
+        const int error = check_marker_path(root, op.relative, true);
+        return error || op.kind != 'F' ? error : check_marker_path(plan.work, op.relative, false);
+    };
     std::error_code ec;
-    if (!plan.checked && std::any_of(plan.ops.begin(), plan.ops.end(), [](const MarkerOp& op) { return op.kind == 'F'; }) &&
-        host_path_state(plan.work) == HostPathState::kMissing) {
-        NXLOG_E("fs", "commit: the staged files of %s are gone", to_u8(root).c_str());
-        return kInvalidMarker;   // they cannot come back: the save keeps what its folder holds
-    }
-    int refused = 0;
-    size_t first_file = plan.ops.size();            // the deletions and the folders come before the files
-    std::vector<char> staged(plan.ops.size(), 0);   // files that wait for their move
-    bool waiting = false;                           // there is one
-    bool begun = false;                             // a file was moved: what comes before the files is done, and must not run again
-    std::vector<std::string> lost;
-    for (size_t i = 0; i < plan.ops.size(); ++i) {
-        const MarkerOp& op = plan.ops[i];
-        if (int error = check_marker_path(root, op.relative, true)) {
+    bool refused = false, waiting = false, touched = false;       // touched: some of it may have been applied before
+    std::string lost;
+    for (MarkerOp& op : plan.ops) {
+        if (const int error = links(op)) {
             if (error != kInvalidMarker) return error;
-            refused = error;
-        }
-        if (op.kind == 'F') {
-            if (int error = check_marker_path(plan.work, op.relative, false)) {
-                if (error != kInvalidMarker) return error;
-                refused = error;
-            }
-            first_file = std::min(first_file, i);
-            if (stdfs::exists(plan.work / op.relative, ec)) {
-                staged[i] = 1;
-                waiting = true;
-                continue;
-            }
-            if (ec) return -1;
-            // The move consumes a staged file, and the files move in their order: the new one is in the committed folder, or it is lost.
-            bool in_place = stdfs::is_regular_file(root / op.relative, ec);
-            if (!in_place && ec && ec != std::errc::no_such_file_or_directory) return -1;
-            if (in_place && plan.checked) {
-                uint64_t check = 0;
-                if (const DWORD e = content_check(root / op.relative, &check)) {
-                    NXLOG_E("fs", "commit: reading %s failed: error %lu", op.name.c_str(), e);
-                    return -1;
-                }
-                in_place = check == op.check;
-            } else if (waiting) {
-                in_place = false;                   // an older marker does not describe the contents; the order says that it has not moved
-            }
-            if (!in_place) lost.push_back(op.name);
-            else if (!waiting) begun = true;
+            refused = true;
+        } else if (op.kind == 'D') {
+            // Without a check: gone already, or a folder that may have lost some of its files.
+            touched = touched || (plan.checked ? entries_at(root / op.relative) != op.check : !stdfs::is_regular_file(root / op.relative, ec));
+        } else if (op.kind == 'F') {
+            op.staged = stdfs::exists(plan.work / op.relative, ec);
+            waiting = waiting || op.staged;
+            // Without a check the order tells: the files move one after the other, so one behind a file that waits has not moved.
+            const int there = op.staged || (waiting && !plan.checked) ? 0 : ec ? -1 : in_place(root, plan, op);
+            if (there < 0) return -1;
+            if (there) touched = true;
+            else if (!op.staged) lost = op.name;
         }
     }
-
-    if (refused) return begun ? -1 : refused;
-    if (!lost.empty()) {
-        NXLOG_E("fs", "commit: %zu staged files of %s are gone, the first is %s", lost.size(), to_u8(root).c_str(), lost[0].c_str());
-        const bool untouched = !begun && std::all_of(plan.ops.begin(), plan.ops.end(), [&](const MarkerOp& op) {
-            return op.kind != 'D' || stdfs::exists(root / op.relative, ec);
-        });
-        if (untouched) return kInvalidMarker;
+    if (refused) NXLOG_E("fs", "commit: a link inside %s is in the way", to_u8(root).c_str());
+    if (!lost.empty()) NXLOG_E("fs", "commit: the staged file %s is gone", lost.c_str());
+    if (refused && touched) return -1;
+    if (refused || (!lost.empty() && !touched)) {
+        for (auto op = plan.ops.rbegin(); op != plan.ops.rend(); ++op)       // folders that it has made already go again, while they are empty
+            if (op->kind == 'M' && plan.checked && !op->check && !links(*op)) RemoveDirectoryW((root / op->relative).c_str());
+        return kInvalidMarker;
     }
 
-    int n = begun ? static_cast<int>(first_file) : 0;
-    const auto link_error = [&n](int error) { return n ? -1 : error; };
-    for (size_t i = begun ? first_file : 0; i < plan.ops.size(); ++i) {
-        const MarkerOp& op = plan.ops[i];
-        if (op.kind == 'F' && !staged[i]) {         // in place, or lost
-            n++;
-            continue;
-        }
+    const Listed listed = listed_in(plan);
+    int deletions = 0, folders = 0, files = 0;
+    const auto steps = [&] { return deletions + folders + files; };
+    for (const MarkerOp& op : plan.ops) {
+        if (op.kind == 'F' && !op.staged) continue;
         const stdfs::path target = root / op.relative;
-        if (int error = check_marker_path(root, op.relative, true)) return link_error(error);
+        if (const int error = links(op)) return steps() || touched ? -1 : error;
         if (op.kind == 'D') {
-            if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove_all(target, e); })) {
-                NXLOG_E("fs", "commit: deleting %s failed: error %d", op.name.c_str(), ec.value());
+            if (const DWORD e = delete_unlisted(target, folded(op.name), listed)) {
+                NXLOG_E("fs", "commit: deleting %s failed: error %lu", op.name.c_str(), e);
                 return -1;
             }
+            deletions++;
         } else if (op.kind == 'M') {
             stdfs::create_directories(target, ec);
             if (ec) return -1;
+            folders++;
         } else {
-            const stdfs::path source = plan.work / op.relative;
             stdfs::create_directories(target.parent_path(), ec);
-            if (ec) return -1;
-            if (int error = check_marker_path(plan.work, op.relative, true)) return link_error(error);
-            if (int error = check_marker_path(root, op.relative, true)) return link_error(error);
-            if (const DWORD e = replace_file(source, target)) {
+            if (ec || links(op)) return -1;
+            if (const DWORD e = replace_file(plan.work / op.relative, target)) {
                 NXLOG_E("fs", "commit: moving %s failed: error %lu", op.name.c_str(), e);
                 return -1;
             }
+            files++;
         }
-        n++;
-        if (stop_after > 0 && n >= stop_after) return n;
+        if (g_crash_point > 1 && steps() >= g_crash_point - 1) return steps();
     }
     if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove(marker, e); })) {
         NXLOG_E("fs", "commit: removing the marker failed: error %d", ec.value());
         return -1;
     }
-    return lost.empty() ? n : kFinishedInPart;
+    NXLOG_I("fs", "save commit %s: %d deletions, %d folders, %d files", to_u8(root).c_str(), deletions, folders, files);
+    return lost.empty() ? steps() : kFinishedInPart;
 }
 
 bool quarantine_marker(const stdfs::path& marker) {
@@ -569,9 +607,8 @@ bool quarantine_marker(const stdfs::path& marker) {
 
 // The caller holds RootLock. Every staged file stays in place until a pending decision can finish.
 enum class Pending {
-    kNone,       // finished now, finished before, or there was none
-    kInPart,     // finished as far as possible: a staged file was gone
-    kRefused,    // the marker was not acceptable and is set aside; nothing of it was applied
+    kNone,       // no marker waits: there was none, or it was refused and is set aside, or it could be applied in part only
+    kFinished,   // it was applied
     kStuck       // it cannot be finished now (a file is held, the drive fails): the marker stays for the next attempt
 };
 
@@ -581,15 +618,9 @@ Pending finish_pending_commit(const stdfs::path& root, const stdfs::path& marker
     if (n == kInvalidMarker) {
         const bool quarantined = quarantine_marker(marker);
         NXLOG_E("fs", "rejected an invalid commit marker for %s%s", to_u8(root).c_str(), quarantined ? "" : " (quarantine failed)");
-        return quarantined ? Pending::kRefused : Pending::kStuck;
+        return quarantined ? Pending::kNone : Pending::kStuck;
     }
-    if (n == kFinishedInPart) return Pending::kInPart;
-    if (n < 0) {
-        NXLOG_E("fs", "could not finish an interrupted commit of %s", to_u8(root).c_str());
-        return Pending::kStuck;
-    }
-    NXLOG_W("fs", "finished an interrupted commit of %s (%d changes)", to_u8(root).c_str(), n);
-    return Pending::kNone;
+    return n == kFinishedInPart ? Pending::kNone : n < 0 ? Pending::kStuck : Pending::kFinished;
 }
 
 // The work folder carries the process id, so two mounts of one save share it when the old one closes on one thread while the new one opens on
@@ -629,16 +660,9 @@ stdfs::path free_name(const std::wstring& stem) {
     return p;
 }
 
-// Moves a folder. Windows moves it as a whole or, while another program holds a file in it, not at all. 0, or the Windows error.
-DWORD move_folder(const stdfs::path& from, const stdfs::path& to) {
+// Moves a file or a folder. Windows moves a folder as a whole or, while another program holds a file in it, not at all. 0, or the Windows error.
+DWORD move_aside(const stdfs::path& from, const stdfs::path& to) {
     return while_busy([&]() -> DWORD { return MoveFileExW(from.c_str(), to.c_str(), 0) ? 0 : GetLastError(); });
-}
-
-// The same file in another spelling: Windows does not tell upper case from lower case.
-std::wstring folded(const std::string& path) {
-    std::wstring s = u8(path).wstring();
-    CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
-    return s;
 }
 
 }  // namespace
@@ -674,7 +698,14 @@ bool normalize_path(const char* raw, size_t max_len, std::string* out, uint32_t*
                 *err = rc::kInvalidArgument;
                 return false;
             }
-            if (!cur.empty()) parts.push_back(cur);
+            // Windows leaves out dots and spaces at the end of a name, so "save." and "save" are one file. Here they are one name as well.
+            const bool named = !cur.empty();
+            while (!cur.empty() && (cur.back() == '.' || cur.back() == ' ')) cur.pop_back();
+            if (named && cur.empty()) {
+                *err = rc::kInvalidArgument;
+                return false;
+            }
+            if (named) parts.push_back(cur);
             cur.clear();
         } else if (c == '\\' || static_cast<unsigned char>(c) < 0x20 || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
             *err = rc::kInvalidArgument;
@@ -697,14 +728,18 @@ struct Volume::Impl {
     stdfs::path root, work, marker, journal_file;
     std::mutex mu;
     std::shared_ptr<JournalWrites> writes;
-    std::set<std::string> tomb;   // committed paths deleted since the last commit (journalled volumes)
-    std::set<std::wstring> changed;   // the files of the work folder, folded(): all of them have to be there when the game commits
-    std::set<std::string> moving;     // the files of the decided commit
+    // Journalled volumes, since the last commit. The names are folded(), with the game's spelling behind them.
+    std::map<std::wstring, std::string> tomb;      // committed paths that the game deleted
+    std::map<std::wstring, std::string> changed;   // files of the work folder: all of them have to be there when the game commits
+    std::string marker_text;      // the decided commit, until it is finished
+    bool staged = false;          // the game changed something
+    bool lost = false;            // some of its changes are lost: commit() fails, until the game has heard it and changes something again
     bool journal = false, ro = false, ok = false;
-    bool staged = false;          // something was changed since the last commit (journalled volumes)
 
     bool direct() const { return !journal; }
     bool decision_pending() const { return writes && writes->decided; }   // protected by mu on the volume methods
+    // False: a later mount of this process has started from the committed state, and the work folder is its own.
+    bool owner() const { return WorkOwners::is(work, this); }
     bool reset_work() {
         std::error_code ec;
         if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove_all(work, e); })) return false;
@@ -716,7 +751,7 @@ struct Volume::Impl {
     void forget_changes() {
         tomb.clear();
         changed.clear();
-        moving.clear();
+        marker_text.clear();
         staged = false;
         writes->decided = false;
         writes->round++;
@@ -729,57 +764,138 @@ struct Volume::Impl {
         stdfs::create_directories(work, ec);
         forget_changes();
     }
-    enum class Left { kNone, kSome, kUnknown };
-    Left staged_files_left() const {
-        const HostPathState folder = host_path_state(work);
-        // Whoever finished the commit may have removed the work folder. Without the save folder as well, the drive is gone.
-        if (folder == HostPathState::kMissing && host_path_state(root) == HostPathState::kSafe) return Left::kNone;
-        if (folder != HostPathState::kSafe) return Left::kUnknown;
-        std::error_code ec;
-        for (stdfs::recursive_directory_iterator it(work, ec), end; !ec && it != end; it.increment(ec)) {
-            std::error_code e2;
-            if (!it->is_directory(e2)) return Left::kSome;
+    // Every failure names its step in the log: a save that was not written must not pass unnoticed.
+    uint32_t failed(const std::string& step, DWORD error = 0) const {
+        const std::string code = error ? " (error " + std::to_string(error) + ")" : std::string();
+        NXLOG_E("fs", "save commit %s: %s failed%s", to_u8(root).c_str(), step.c_str(), code.c_str());
+        return rc::kGenericFailure;
+    }
+    // One rename makes marker_text the decided marker.
+    uint32_t write_marker() const {
+        {
+            std::ofstream j(journal_file, std::ios::binary | std::ios::trunc);
+            j << marker_text;
+            j.close();
+            if (!j) return failed("writing the journal", GetLastError());
         }
-        return ec ? Left::kUnknown : Left::kNone;
+        if (const DWORD error = flush_path(journal_file)) return failed("flushing the journal", error);
+        if (const DWORD error = while_busy([&]() -> DWORD {
+                return MoveFileExW(journal_file.c_str(), marker.c_str(), MOVEFILE_WRITE_THROUGH) ? 0 : GetLastError();
+            }))
+            return failed("making the decided marker", error);
+        return 0;
+    }
+    // Finishes the commit that this mount has decided. False: it has to wait, and nothing may change until then. True: it is over, and `lost` tells
+    // when the save does not hold all of it.
+    bool finish_decided() {
+        if (host_path_state(root) == HostPathState::kMissing) return false;      // the drive is gone
+        MarkerPlan plan;
+        parse_marker(marker_text, root, &plan);
+        std::error_code ec;
+        Pending p = finish_pending_commit(root, marker);
+        if (p == Pending::kNone && std::any_of(plan.ops.begin(), plan.ops.end(), [&](const MarkerOp& op) {
+                return op.kind == 'F' && stdfs::exists(work / op.relative, ec);
+            })) {
+            // Something has removed or damaged the marker. The decision stands: it is written again.
+            if (write_marker()) return false;
+            p = finish_pending_commit(root, marker);
+        }
+        if (p == Pending::kStuck) return false;
+        bool complete = true;
+        if (p == Pending::kNone) {
+            // Another mount of the save has finished it, or a part of it is gone: what the save folder holds decides.
+            const Listed listed = listed_in(plan);
+            for (const MarkerOp& op : plan.ops) {
+                if (op.kind == 'M' || (op.kind == 'D' && listed.count(folded(op.name)))) continue;
+                const int there = op.kind == 'F' ? in_place(root, plan, op) : !stdfs::exists(root / op.relative, ec);
+                if (there < 0 || (op.kind == 'D' && ec)) return false;
+                complete = complete && there;
+            }
+        }
+        if (complete) after_commit();
+        else if (!reset_work()) return false;        // what is left of it must not get into the next commit
+        lost = lost || !complete;
+        return true;
     }
     // Called with mu held before every change. A commit that was decided but could not be applied is finished first, so a file that another
     // program held for a moment does not end saving for the session. False: it still cannot be finished, and nothing may change.
     bool settle() {
         if (!journal) return true;
-        staged = true;
-        if (!decision_pending()) return true;
-        RootLock lock(to_u8(root));
-        std::lock_guard<std::mutex> hold(writes->mu);
-        const Pending p = finish_pending_commit(root, marker);
-        if (p == Pending::kStuck) return false;
-        const Left left = staged_files_left();
-        if (left == Left::kUnknown) return false;
-        if (p == Pending::kRefused || left == Left::kSome) {
-            writes->decided = false;      // the changes are still staged, and the next commit decides again
-            if (p != Pending::kRefused) changed.clear();      // the marker is gone, and some of them may have moved already
-            return true;
+        if (!owner()) return false;
+        if (!staged) lost = false;       // the last commit has told it, and the game goes on
+        if (decision_pending()) {
+            RootLock lock(to_u8(root));
+            std::lock_guard<std::mutex> hold(writes->mu);
+            if (!finish_decided()) return false;
         }
-        after_commit();
         staged = true;
         return true;
+    }
+    // Decides and applies a commit of everything that is staged (the caller holds the locks).
+    uint32_t save() {
+        // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
+        std::error_code ec;
+        std::string folders, files;
+        int records = static_cast<int>(tomb.size());
+        std::map<std::wstring, std::string> missing = changed;
+        const bool there = stdfs::exists(work, ec);
+        if (ec) return failed("looking for the work folder", static_cast<DWORD>(ec.value()));
+        stdfs::recursive_directory_iterator it, end;
+        if (there) it = stdfs::recursive_directory_iterator(work, ec);
+        for (; !ec && it != end; it.increment(ec)) {
+            std::string g = to_u8(stdfs::relative(it->path(), work, ec));
+            if (ec) break;
+            std::replace(g.begin(), g.end(), '\\', '/');
+            const bool directory = it->is_directory(ec);
+            if (ec) break;
+            if (directory) {
+                folders += "M " + hex16(entries_at(root / u8(g))) + " " + g + "\n";
+            } else {
+                uint64_t check = 0;
+                if (const DWORD error = flush_path(it->path())) return failed("flushing " + g, error);
+                if (const DWORD error = content_check(it->path(), &check)) return failed("reading " + g, error);
+                files += "F " + hex16(check) + " " + g + "\n";
+                missing.erase(folded("/" + g));
+            }
+            records++;
+        }
+        if (ec) return failed("listing the changed files", static_cast<DWORD>(ec.value()));   // a partial list must never be decided
+        if (!there || !missing.empty()) {
+            // Something took a file that the game changed. The others alone are not what the game saved: go back to the last complete state.
+            const std::string name = missing.empty() ? std::string("a folder") : missing.begin()->second;
+            lost = true;
+            reset_work();                // if a program holds one of the others, `changed` still names the missing one, and the next commit does this again
+            return failed(name + " has disappeared; saving the changes");
+        }
+        if (host_path_state(root) == HostPathState::kMissing) return failed("looking for the save folder");   // deleted, or the drive is gone
+        marker_text = "V 3\nP " + std::to_string(GetCurrentProcessId()) + "\n";
+        for (const auto& [name, path] : tomb) marker_text += "D " + hex16(entries_at(cpath(path))) + " " + rel_of(path) + "\n";
+        marker_text += folders + files + "E " + std::to_string(records) + "\n";
+        MarkerPlan plan;
+        if (!parse_marker(marker_text, root, &plan)) return failed("describing the changes");     // nobody could finish such a commit
+        if (const uint32_t r = write_marker()) return r;
+        writes->decided = true;
+
+        // Phase 2: apply. A crash in here is repaired by the next recover().
+        if (g_crash_point) {
+            if (g_crash_point > 1) apply_marker(marker, root);
+            return rc::kGenericFailure;
+        }
+        return finish_decided() ? 0 : failed("applying the decided marker");   // the marker and the staged files stay for the next attempt
     }
     stdfs::path cpath(const std::string& path) const { return root / u8(rel_of(path)); }
     stdfs::path wpath(const std::string& path) const { return (journal ? work : root) / u8(rel_of(path)); }
 
-    // While a decided commit waits for a busy file, some of its files are in the committed folder already: `path` is one, or holds one.
-    bool moved_already(const std::string& path) const {
-        if (!decision_pending()) return false;
-        if (moving.count(path)) return true;
-        const std::string below = path + "/";
-        const auto it = moving.lower_bound(below);
-        return it != moving.end() && it->compare(0, below.size(), below) == 0;
-    }
-    // `path` or one of its parents was deleted since the last commit.
+    // `path` or one of its parents was deleted since the last commit. While a decided commit waits for a busy file, some of its files are in the
+    // committed folder already: they, and the folders that hold them, are not hidden.
     bool hidden(const std::string& path) const {
-        for (size_t i = 1; i <= path.size(); ++i)
-            if (i == path.size() || path[i] == '/')
-                if (tomb.count(path.substr(0, i))) return !moved_already(path);
-        return false;
+        const std::wstring name = folded(path);
+        bool deleted = false;
+        for (size_t i = 1; i <= name.size() && !deleted; ++i)
+            if (i == name.size() || name[i] == L'/') deleted = tomb.count(name.substr(0, i)) != 0;
+        if (!deleted || !decision_pending()) return deleted;
+        const auto below = changed.lower_bound(name + L"/");
+        return !changed.count(name) && (below == changed.end() || below->first.compare(0, name.size() + 1, name + L"/") != 0);
     }
     // The committed layer shows `path` unless it was deleted since the last commit.
     bool committed_visible(const std::string& path) const {
@@ -838,7 +954,9 @@ struct Volume::Impl {
             return rc::kGenericFailure;
         }
         SetFileAttributesW(wpath(path).c_str(), FILE_ATTRIBUTE_NORMAL);   // the committed file may be read-only, its staged copy may not
-        changed.insert(folded(path));
+        // Something took the version that the game had staged, and what it writes now goes on top of the committed one: such a mixture is not
+        // committed. (No file has this name, so save() misses it.)
+        if (!changed.emplace(folded(path), path).second) changed.emplace(L"?", path);
         return 0;
     }
 
@@ -925,7 +1043,7 @@ Volume::Volume(const std::string& root, bool journal, bool read_only, uint64_t c
         s.journal_file = stdfs::path(s.root.string() + ".journal." + std::to_string(GetCurrentProcessId()));
         RootLock lock(root);
         s.ok = s.reset_work();       // a second mount in this process starts from the committed state
-        if (s.ok) WorkOwners::take(s.work, this);
+        if (s.ok) WorkOwners::take(s.work, &s);
     } else {
         s.ok = stdfs::is_directory(s.root, ec);
         if (!s.ok && !read_only) {
@@ -941,19 +1059,25 @@ Volume::~Volume() {
     std::error_code ec;
     // A decided commit that was not finished keeps its work folder: the next open rolls it forward. Otherwise the uncommitted
     // changes are dropped, as they are when a save is unmounted on the console without Commit.
-    if (WorkOwners::give_back(p_->work, this) && host_path_state(p_->marker) == HostPathState::kMissing) stdfs::remove_all(p_->work, ec);
+    if (WorkOwners::give_back(p_->work, p_.get()) && host_path_state(p_->marker) == HostPathState::kMissing) stdfs::remove_all(p_->work, ec);
 }
 
 bool Volume::ok() const { return p_->ok; }
 
 void Volume::set_crash_point_for_tests(int point) { g_crash_point = point; }
+void Volume::set_patience_for_tests(int tries) { g_patience = tries; }
 
 bool Volume::recover(const std::string& root_s) {
     const stdfs::path root = u8(root_s);
     RootLock lock(root_s);
     std::error_code ec;
     const stdfs::path marker(root.string() + ".commit");
-    if (finish_pending_commit(root, marker) == Pending::kStuck) return false;
+    const Pending p = finish_pending_commit(root, marker);
+    if (p == Pending::kStuck) {
+        NXLOG_E("fs", "could not finish an interrupted commit of %s", root_s.c_str());
+        return false;
+    }
+    if (p == Pending::kFinished) NXLOG_W("fs", "finished an interrupted commit of %s", root_s.c_str());
     // Work folders and journals of processes that no longer run.
     const stdfs::path dir = root.parent_path();
     const std::string stem = root.filename().string();
@@ -976,22 +1100,24 @@ bool Volume::recover(const std::string& root_s) {
 
 uint32_t Volume::destroy(const std::string& root_s) {
     const stdfs::path root = u8(root_s), marker(root.string() + ".commit");
+    const std::wstring aside = root.wstring() + L".deleted." + std::to_wstring(GetCurrentProcessId()) + L".";
     RootLock lock(root_s);
-    const stdfs::path aside = free_name(root.wstring() + L".deleted." + std::to_wstring(GetCurrentProcessId()) + L".");
-    if (host_path_state(root) != HostPathState::kMissing) {
-        if (const DWORD e = move_folder(root, aside)) {
-            NXLOG_E("fs", "deleting the save %s failed (error %lu)", root_s.c_str(), e);
-            return rc::kTargetLocked;
-        }
+    // A commit that waits goes first: the next save of the same name would take over its files, and a process killed in between leaves the save.
+    const stdfs::path old_marker = free_name(aside);
+    const bool waits = host_path_state(marker) != HostPathState::kMissing;
+    DWORD e = waits ? move_aside(marker, old_marker) : 0;
+    const stdfs::path old_root = free_name(aside);
+    if (!e && host_path_state(root) != HostPathState::kMissing) {
+        e = move_aside(root, old_root);
+        if (e && waits) move_aside(old_marker, marker);
     }
-    // A commit that was decided but not finished goes with it: the next save of the same name would take over its files.
-    std::error_code ec;
-    if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove(marker, e); })) {
-        const DWORD back = move_folder(aside, root);
-        NXLOG_E("fs", "deleting the marker of the save %s failed (error %d; the save is %s)", root_s.c_str(), ec.value(), back ? "set aside" : "back");
+    if (e) {
+        NXLOG_E("fs", "deleting the save %s failed (error %lu)", root_s.c_str(), e);
         return rc::kTargetLocked;
     }
-    stdfs::remove_all(aside, ec);         // what another program still holds goes at a later start (recover)
+    std::error_code ec;                   // what another program still holds goes at a later start (recover)
+    stdfs::remove(old_marker, ec);
+    stdfs::remove_all(old_root, ec);
     return 0;
 }
 
@@ -1020,10 +1146,8 @@ uint32_t Volume::create_file(const std::string& path, int64_t size) {
         DeleteFileW(p_->wpath(path).c_str());
         return r;
     }
-    if (p_->journal) p_->changed.insert(folded(path));
-    std::error_code tomb_ec;
-    if (!stdfs::is_directory(p_->cpath(path), tomb_ec)) p_->tomb.erase(path);   // a folder has to go before a file can take its place
-    return r;
+    if (p_->journal) p_->changed[folded(path)] = path;
+    return 0;
 }
 
 uint32_t Volume::delete_file(const std::string& path) {
@@ -1035,7 +1159,7 @@ uint32_t Volume::delete_file(const std::string& path) {
     std::error_code ec;
     if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove(p_->wpath(path), e); })) return rc::kTargetLocked;
     p_->changed.erase(folded(path));
-    if (p_->committed_visible(path)) p_->tomb.insert(path);
+    if (p_->committed_visible(path)) p_->tomb[folded(path)] = path;
     return 0;
 }
 
@@ -1061,7 +1185,7 @@ uint32_t Volume::delete_dir(const std::string& path) {
     if (!items.empty()) return rc::kDirectoryNotEmpty;
     std::error_code ec;
     if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::remove(p_->wpath(path), e); })) return rc::kTargetLocked;
-    if (p_->committed_visible(path)) p_->tomb.insert(path);
+    if (p_->committed_visible(path)) p_->tomb[folded(path)] = path;
     return 0;
 }
 
@@ -1080,18 +1204,15 @@ uint32_t Volume::delete_dir_recursive(const std::string& path) {
     const stdfs::path staged = p_->wpath(path);
     if (host_path_state(staged) != HostPathState::kMissing) {
         const stdfs::path aside = free_name(p_->work.wstring() + L".old");
-        if (const DWORD e = move_folder(staged, aside)) {
+        if (const DWORD e = move_aside(staged, aside)) {
             NXLOG_E("fs", "deleting the folder %s failed (error %lu)", path.c_str(), e);
             return rc::kTargetLocked;
         }
         stdfs::remove_all(aside, ec);     // what another program still holds goes at a later start (recover)
     }
     const std::wstring below = folded(path + "/");
-    for (auto it = p_->changed.lower_bound(below); it != p_->changed.end() && it->compare(0, below.size(), below) == 0;) it = p_->changed.erase(it);
-    if (p_->committed_visible(path)) p_->tomb.insert(path);
-    // work-layer tombstones below a re-created directory no longer apply
-    for (auto it = p_->tomb.begin(); it != p_->tomb.end();)
-        it = (it->size() > path.size() && it->compare(0, path.size(), path) == 0 && (*it)[path.size()] == '/') ? p_->tomb.erase(it) : std::next(it);
+    std::erase_if(p_->changed, [&](const auto& file) { return file.first.compare(0, below.size(), below) == 0; });
+    if (p_->committed_visible(path)) p_->tomb[folded(path)] = path;
     return 0;
 }
 
@@ -1123,8 +1244,8 @@ uint32_t Volume::rename_file(const std::string& from, const std::string& to) {
     if (const uint32_t r = p_->materialize_file(from)) return r;
     std::error_code ec;
     if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::rename(p_->wpath(from), p_->wpath(to), e); })) return rc::kGenericFailure;
-    if (p_->changed.erase(folded(from))) p_->changed.insert(folded(to));
-    if (p_->committed_visible(from)) p_->tomb.insert(from);
+    if (p_->changed.erase(folded(from))) p_->changed[folded(to)] = to;
+    if (p_->committed_visible(from)) p_->tomb[folded(from)] = from;
     return 0;
 }
 
@@ -1141,14 +1262,14 @@ uint32_t Volume::rename_dir(const std::string& from, const std::string& to) {
     if (const uint32_t r = p_->materialize_tree(from)) return r;
     std::error_code ec;
     if (!fs_while_busy(ec, [&](std::error_code& e) { stdfs::rename(p_->wpath(from), p_->wpath(to), e); })) return rc::kGenericFailure;
-    const std::wstring below = folded(from + "/"), above = folded(to + "/");
-    std::vector<std::wstring> moved;
-    for (auto it = p_->changed.lower_bound(below); it != p_->changed.end() && it->compare(0, below.size(), below) == 0;) {
-        moved.push_back(above + it->substr(below.size()));
-        it = p_->changed.erase(it);
+    const std::wstring below = folded(from + "/");
+    const std::map<std::wstring, std::string> before = std::move(p_->changed);
+    p_->changed.clear();
+    for (const auto& [name, path] : before) {
+        const std::string now = name.compare(0, below.size(), below) == 0 ? to + path.substr(from.size()) : path;
+        p_->changed.emplace(name.compare(0, below.size(), below) == 0 ? folded(now) : name, now);
     }
-    p_->changed.insert(moved.begin(), moved.end());
-    if (p_->committed_visible(from)) p_->tomb.insert(from);
+    if (p_->committed_visible(from)) p_->tomb[folded(from)] = from;
     return 0;
 }
 
@@ -1216,105 +1337,17 @@ uint64_t Volume::used_bytes() {
 
 uint32_t Volume::commit() {
     if (!p_->journal) return 0;
-    if (read_only_) return 0;
     if (!ok()) return rc::kGenericFailure;
     Impl& s = *p_;
     std::lock_guard<std::mutex> lk(s.mu);
     RootLock lock(to_u8(s.root));
-    std::error_code ec;
-    // Every failure names its step in the log: a save that was not written must not pass unnoticed. (finish_pending_commit logs its own.)
-    const auto failed = [&s](const std::string& step, DWORD error) -> uint32_t {
-        const std::string code = error ? " (error " + std::to_string(error) + ")" : std::string();
-        NXLOG_E("fs", "save commit %s: %s failed%s", to_u8(s.root).c_str(), step.c_str(), code.c_str());
-        return rc::kGenericFailure;
-    };
     std::lock_guard<std::mutex> hold_writes(s.writes->mu);
-    const Pending pending = finish_pending_commit(s.root, s.marker);
-    if (pending == Pending::kStuck) return rc::kGenericFailure;
-    if (s.writes->decided) {
-        // This mount tries its own decision again.
-        const Impl::Left left = s.staged_files_left();
-        if (left == Impl::Left::kUnknown) return failed("looking for the staged files", 0);
-        s.writes->decided = false;
-        if (pending == Pending::kInPart) {
-            s.after_commit();
-            return failed("a staged file was gone; saving it", 0);
-        }
-        if (pending == Pending::kRefused) return failed("applying a marker that was refused", 0);   // the changes are still staged
-        // Recovery, here or in another process, has finished it when no staged file is left. Otherwise it is decided again below.
-        if (left == Impl::Left::kNone) {
-            s.after_commit();
-            return 0;
-        }
-        s.changed.clear();       // some of them may have moved already
-    }
-    if (!stdfs::exists(s.work, ec)) {
-        if (ec) return failed("looking for the work folder", static_cast<DWORD>(ec.value()));
-        const bool lost = s.staged;
-        const bool clear = s.reset_work();       // go on from the committed state
-        if (lost) return failed("the staged files are gone; saving them", 0);
-        return clear ? 0u : failed("making the work folder", 0);
-    }
-
-    // Phase 1: flush the changed files, write the change list, make it the decided marker with one rename.
-    std::string body = "V 3\nP " + std::to_string(GetCurrentProcessId()) + "\n";
-    for (const std::string& t : s.tomb) body += "D " + rel_of(t) + "\n";
-    int changes = static_cast<int>(s.tomb.size());
-    std::vector<std::string> files, dirs;
-    for (stdfs::recursive_directory_iterator it(s.work, ec), end; !ec && it != end; it.increment(ec)) {
-        std::string g = to_u8(stdfs::relative(it->path(), s.work, ec));
-        if (ec) break;
-        std::replace(g.begin(), g.end(), '\\', '/');
-        const bool directory = it->is_directory(ec);
-        if (ec) break;
-        if (directory) {
-            dirs.push_back(g);
-        } else {
-            if (const DWORD error = flush_path(it->path())) return failed("flushing " + g, error);
-            files.push_back(g);
-        }
-    }
-    if (ec) return failed("listing the changed files", static_cast<DWORD>(ec.value()));   // a partial list must never be decided
-    std::set<std::wstring> found;
-    for (const std::string& f : files) found.insert(folded("/" + f));
-    if (!std::includes(found.begin(), found.end(), s.changed.begin(), s.changed.end())) {
-        // Something took a file that the game changed. The others alone are not what the game saved: go on from the committed state.
-        if (WorkOwners::is(s.work, this)) s.reset_work();
-        else s.forget_changes();         // the folder belongs to a later mount
-        return failed("a staged file is gone; saving the others", 0);
-    }
-    if (host_path_state(s.root) != HostPathState::kSafe) return failed("looking for the save folder", 0);   // deleted, or the drive is gone
-    for (const std::string& d : dirs) body += "M " + d + "\n";
-    for (const std::string& f : files) {
-        uint64_t check = 0;
-        if (const DWORD error = content_check(s.work / u8(f), &check)) return failed("reading " + f, error);
-        body += "F " + hex16(check) + " " + f + "\n";
-    }
-    changes += static_cast<int>(dirs.size() + files.size());
-    body += "E " + std::to_string(changes) + "\n";
-    {
-        std::ofstream j(s.journal_file, std::ios::binary | std::ios::trunc);
-        j << body;
-        j.close();
-        if (!j) return failed("writing the journal", GetLastError());
-    }
-    if (const DWORD error = flush_path(s.journal_file)) return failed("flushing the journal", error);
-    if (const DWORD error = while_busy([&]() -> DWORD {
-            return MoveFileExW(s.journal_file.c_str(), s.marker.c_str(), MOVEFILE_WRITE_THROUGH) ? 0 : GetLastError();
-        }))
-        return failed("making the decided marker", error);
-    for (const std::string& f : files) s.moving.insert("/" + f);
-    s.writes->decided = true;
-    if (g_crash_point == 1) return rc::kGenericFailure;   // decided, nothing applied
-
-    // Phase 2: apply. A crash in here is repaired by the next recover().
-    const int applied = apply_marker(s.marker, s.root, &s.work, g_crash_point == 2 ? 1 : 0);
-    if (g_crash_point == 2) return rc::kGenericFailure;
-    if (applied == kFinishedInPart) s.after_commit();
-    if (applied < 0) return failed("applying the decided marker", 0);   // the marker and the staged files stay for the next attempt
-    s.after_commit();
-    NXLOG_I("fs", "save commit %s: %d changes applied", to_u8(s.root).c_str(), changes);
-    return 0;
+    if (!s.owner()) return s.staged ? s.failed("a later mount has dropped the changes; saving them") : 0;
+    if (s.decision_pending() ? !s.finish_decided() : finish_pending_commit(s.root, s.marker) == Pending::kStuck)
+        return s.failed("finishing the commit before");
+    if (s.staged)
+        if (const uint32_t r = s.save()) return r;
+    return s.lost ? s.failed("some changes are lost; saving all of them") : 0;
 }
 
 }  // namespace nxrt::services::fs
