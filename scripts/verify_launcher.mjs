@@ -64,6 +64,8 @@ async function session(binary,args,profile,data,check) {
     const click=selector=>evaluate('document.querySelector('+JSON.stringify(selector)+').click()');
     const input=(id,value)=>evaluate('var field=document.getElementById('+JSON.stringify(id)+');field.value='+
       JSON.stringify(value)+';field.dispatchEvent(new Event("input"))');
+    // The first start out of a new folder is slow: the address is known before the page is there.
+    await wait("location.hostname==='tauri.localhost' && document.readyState==='complete'",'the page');
     await check({evaluate,wait,click,input,cdp,pid:app.pid});
   } finally {
     ws?.close();
