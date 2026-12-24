@@ -1,6 +1,6 @@
 # Verification and handoff
 
-The verification host ran Windows 11 x64 with a GeForce RTX 4090 Laptop GPU. FagriShot builds on upstream `ba87770fece1066f736e11e81e36b714ec56df0d`. The results below summarize the local playtests. Screenshots, player files and logs stay in the tester's private workspace.
+The verification host ran Windows 11 x64 with a GeForce RTX 4090 Laptop GPU. FagriShot started from upstream `ba87770fece1066f736e11e81e36b714ec56df0d` and has contained the original project's release 0.6.1 (`3086483`) since version 0.5.0. The results below summarize the local playtests. Screenshots, player files and logs stay in the tester's private workspace.
 
 | Milestone | Evidence or dependency |
 | --- | --- |
@@ -8,7 +8,7 @@ The verification host ran Windows 11 x64 with a GeForce RTX 4090 Laptop GPU. Fag
 | **M1 — Actual game recompilation** | The six modules and descriptor matched the pinned update 131072 hashes. The local build linked a Windows x64 executable after translating 149,641 functions and 9,798,033 instructions, with zero instructions reported untranslated. |
 | **M2 — Game boot and responsive menu** | The windowed game accepted Return at the Autosave prompt, played the opening movie and rendered the Casual/Classic menu and character creation. The project owner also reported a successful local playtest. |
 | M3 — Gameplay | December 2026: the prologue and Cai's path as far as the capital were played through in Arabic, with tactical battles, enemy turns, chapter progression and the base. The later chapters and the other three paths have not been played. |
-| M4 — Saves and stability | Campaign saves written by the game were loaded again in later sessions. Sustained play of a whole path still needs verification. File-level backup tests use synthetic data. |
+| M4 — Saves and stability | Campaign saves written by the game were loaded again in later sessions, and saves of 0.4.0 in 0.5.0. A save that another program had blocked was finished by the next save, by the next start, and by the first start after the update from 0.4.0. Sustained play of a whole path still needs verification. File-level backup tests use synthetic data. |
 | M5 — Player features tested in game | The local 0.3.0 preview rendered Arabic in the Autosave notice and Fortuna’s opening dialogue. NVIDIA DLSS Super Resolution evaluated real scene frames on the test GPU. |
 | M6 — Game release candidate | Further campaign, compatibility and recovery evidence is needed. The downloadable Windows player builds the game locally from the tested input pairing. |
 
@@ -34,7 +34,21 @@ In the local 0.3.0 preview, the opening 3D scene averaged 60 FPS in three consec
 | Upstream save import, DLC, multiple compatible profiles | Blocked by format and version evidence | Need matching local files and a verified round-trip. |
 | Linux and Steam Deck | Unsupported in the current package | The integrated game target links for Windows. Wine/Proton compatibility and a native Linux build have separate verification requirements. |
 
-No game benchmark or frame-rate claim is available. Record the revision, input hash, save/scene, machine and driver, resolution, settings and cache state when the first timed game scene runs.
+Apart from the comparison of 0.5.0 with 0.4.0 below, no game benchmark or frame-rate claim is available. Record the revision, input hash, save/scene, machine and driver, resolution, settings and cache state when the first timed game scene runs.
+
+## Session record, December 24, 2026: the engine of version 0.5.0
+
+The engine was built from commit `e93f4b4` with SDL 3.4.20, link-time optimization and the original's optimization profile (`fefw_rt.dll`, SHA-256 `5ee2f5e38796565e51e629504422fa838c265b1d049d90599d0833b9e49f4035`). Everything ran on the test PC named above.
+
+| Run | Result |
+| --- | --- |
+| Native tests | All 165 groups passed with the programs of the final engine build: 1,165 and 703 cases, none failed. Three groups that depend on time (`crash`, `kernel_threads`, `tt_live`) failed first while other tests kept the PC busy, and passed when repeated alone. 30 and 111 cases were skipped: most need the shaders of another game (Metroid Prime Remastered), the rest an integrated GPU or a second drive. The eight cases of the shader preparation passed in a separate run with this game's shaders. |
+| Save code | All 166 cases passed but one, which needs a second drive and was skipped. The long versions compare what the game was told with what is on disk while other programs hold, lock, change or delete files and the process is killed: 411 kills while saving, 5,432 commits in 679 random histories, 1,900 remounts, two processes at once, and more than 1,000 saves in the way this game saves beside programs that hold its files. No save was mixed, and none was lost without a reported error. Three AI reviewers read the code in three rounds each and added their own tests. A real power cut and FAT or exFAT drives were not tried. |
+| Another program holds the save file | Tried in the game with a 0.4.0 save. The game says "Saved" each time. A save that has to wait is finished by the next access to the save, the next save or the next start. A save made while the one before it still waits is not kept; the one after that has everything again. 0.4.0 quits in that case, this version plays on. A program that locks the file completely for more than a second also costs that one save. |
+| Update from 0.4.0 | A package of an earlier commit (`3e281df`) updated an untouched 0.4.0 installation: it asked for **Build game code**, finished after 19 minutes and was ready to play. All 8 save files and 12 settings files stayed the same, byte for byte. The released package repeats this test; its time is in the release notes. |
+| Play | Off screen with the final engine: a new game up to the first conversation in Arabic, a 0.4.0 battle save loaded, saved, closed and loaded again, and two later 0.4.0 saves (the cave, Kai's battle). No errors in the log. An automated play test of 67 minutes with the engine of `0864ff0`, before the last repair of the save code, went through 95 battle rounds and 4 saves without an error. |
+| Speed | At the main base in 1080p with a 120 FPS target, off screen, 0.4.0 averaged 82.5 FPS and the new engine 85.5; the slowest 1% were 70.1 and 68.9 FPS. Two runs each in turn, with an earlier build of the same graphics code (`27da9e7`), while the PC was also used for other work. |
+| Project tests | 205 Python tests, 1 skipped, none failed. The launcher's window test passed. |
 
 ## Session record, November 22, 2026
 
