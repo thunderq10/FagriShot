@@ -192,7 +192,7 @@ if(NXRT_BUILD_TESTS)
         set_tests_properties(${g} PROPERTIES TIMEOUT 120)
     endforeach()
     if(TEST svc_fs_volume)
-        set_tests_properties(svc_fs_volume PROPERTIES TIMEOUT 300)   # it waits for the drive (every save is flushed) and for held files: 60-90 s
+        set_tests_properties(svc_fs_volume PROPERTIES TIMEOUT 600)   # it waits for the drive (every save is flushed) and for held files: 3-4 min
     endif()
     if(TEST write_watch)
         set_tests_properties(write_watch PROPERTIES TIMEOUT 300)   # 3000 region rebuilds under four faulting writers: 90-110 s on 4 cores
