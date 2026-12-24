@@ -4131,6 +4131,26 @@ NXTEST(save4_simulated_kill_in_a_repeated_commit) {
     CHECK_EQ(read_all(v, "/a"), read_all(v, "/b"));
 }
 
+// Another program takes a file of the save for itself after the game has written the new version, and before the commit: nobody can read what the commit
+// replaces. It is decided all the same, and waits.
+NXTEST(save5_committed_file_locked_before_the_commit) {
+    Impatient quick;
+    TempDir t("r5_locked");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        first_pair(v, "old");
+        for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, "new", false));
+        OtherProgram other(root / "000" / "Global", 0);
+        REQUIRE(other.ok());
+        CHECK(v.commit() != 0);
+        CHECK(stdfs::exists(t.p / "save.commit"));
+    }
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    CHECK_EQ(host_text(root / "000" / "Auto") + host_text(root / "000" / "Global"), std::string("newnew"));
+}
+
 // ---- from the fourth review (2026-12-24) ---------------------------------------------------------------------------------------------------
 
 // ---- second look at everything around the game: every mount has a work folder of its own (2026-12-24) --------------------------------------

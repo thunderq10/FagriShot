@@ -291,6 +291,7 @@ private:
 };
 
 constexpr int kInvalidMarker = -2, kFinishedInPart = -3;
+constexpr uint64_t kNotRead = ~uint64_t{0};      // MarkerOp::old of a file that could not be read when the commit was decided
 
 struct MarkerOp {
     char kind = 0;
@@ -550,7 +551,7 @@ bool gone_on(const stdfs::path& root, const MarkerPlan& plan) {
     if (!plan.checked || host_path_state(root) == HostPathState::kReparse) return false;
     return std::any_of(plan.ops.begin(), plan.ops.end(), [&](const MarkerOp& op) {
         uint64_t now = 0;
-        return op.kind == 'F' && committed_check(root / op.relative, &now) && now && now != op.old && now != op.check;
+        return op.kind == 'F' && op.old != kNotRead && committed_check(root / op.relative, &now) && now && now != op.old && now != op.check;
     });
 }
 
@@ -961,7 +962,7 @@ struct Volume::Impl {
             uint64_t check = 0, old = 0;
             if (const DWORD error = flush_path(work / u8(g))) return failed("flushing " + g, error);
             if (const DWORD error = content_check(work / u8(g), &check)) return failed("reading " + g, error);
-            if (!committed_check(root / u8(g), &old)) return failed("reading the committed " + g);
+            if (!committed_check(root / u8(g), &old)) old = kNotRead;      // held by another program: the commit is decided, and waits for it
             files += "F " + hex16(old) + " " + hex16(check) + " " + g + "\n";
             missing.erase(folded("/" + g));
         }
