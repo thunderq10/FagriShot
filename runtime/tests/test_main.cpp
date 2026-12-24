@@ -55,12 +55,23 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "no child mode %s\n", argv[2]);
         return 90;
     }
-    const char* want = argc >= 2 ? argv[1] : "--all";
+    // "group:2/8" runs every eighth case of the group, starting with the second: CTest runs the parts of a long group side by side.
+    std::string group = argc >= 2 ? argv[1] : "--all";
+    int part = 1, parts = 1, matched = 0;
+    if (const size_t colon = group.find(':'); colon != std::string::npos) {
+        if (std::sscanf(group.c_str() + colon, ":%d/%d", &part, &parts) != 2 || part < 1 || part > parts) {
+            std::printf("bad part '%s'\n", group.c_str());
+            return 2;
+        }
+        group.resize(colon);
+    }
+    const char* want = group.c_str();
     bool all = !std::strcmp(want, "--all");
     int passed = 0, failed = 0, skipped = 0, ran = 0;
     for (auto& c : cases()) {
         std::string full = std::string(c.group) + "." + c.name;
         if (!all && full != want && std::strcmp(c.group, want) != 0) continue;
+        if (matched++ % parts != part - 1) continue;
         ran++;
         t_failures = 0;
         t_skipped = false;

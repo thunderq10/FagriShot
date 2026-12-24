@@ -74,7 +74,7 @@ try {
         }
         $groups = @(
             'loader','nxmodule','runtime_e2e','eh','eh_abi3','hipc','ipc','kernel_lightevent','kernel_sync','svc_memory',
-            'svc_acc','svc_fs','svc_fs_romfs','svc_fs_volume','svc_hid','svc_time','svc_audio_out','svc_audio_sink_opts',
+            'svc_acc','svc_fs','svc_fs_romfs','svc_hid','svc_time','svc_audio_out','svc_audio_sink_opts',
             'svc_audren_dec','svc_audren_mix','media_vdec','play_pad','texture_pool_readiness',
             'gfx_nvn_abi','gfx_nvn_format','gfx_nvn_astc_gpu','gfx_nvn_scene_clear','gfx_scene'
         )
@@ -87,6 +87,8 @@ try {
             $env:NXRT_GFX_UPDATE_REF = '0'
             & $ctest --test-dir $build --no-tests=error --output-on-failure -R $pattern
             if ($LASTEXITCODE -ne 0) { throw "Runtime fixture verification failed ($LASTEXITCODE)." }
+            & $ctest --test-dir $build --no-tests=error --output-on-failure -R '^svc_fs_volume_[0-9]+$' --parallel 8
+            if ($LASTEXITCODE -ne 0) { throw "The tests of the save folder failed ($LASTEXITCODE)." }
         } finally {
             $env:TEMP = $oldTemp
             $env:TMP = $oldTmp
