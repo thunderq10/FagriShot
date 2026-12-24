@@ -2055,8 +2055,11 @@ NXTEST(save2_cut_marker_does_not_delete_the_save) {
 NXTEST(save2_marker_checks_are_validated) {
     TempDir t("r2_check");
     int n = 0;
-    for (const char* record : {"F slot", "F 0123456789abcde slot", "F 0123456789ABCDEF slot", "F 0123456789abcdef", "F 0123456789abcdef ", "F 0123456789abcdefslot",
-                               "F 0123456789abcdef ../slot", "F 0123456789abcdef /slot"}) {
+#define OLD "F 0123456789abcdef "
+    for (const char* record : {"F slot", "F 0123456789abcde slot", "F 0123456789ABCDEF slot", "F 0123456789abcdef", OLD, "F 0123456789abcdefslot", OLD "slot",
+                               OLD "0123456789abcde slot", OLD "0123456789ABCDEF slot", OLD "0123456789abcdef", OLD "0123456789abcdef ", OLD "0123456789abcdefslot",
+                               OLD "0123456789abcdef ../slot", OLD "0123456789abcdef /slot"}) {
+#undef OLD
         const std::string name = "save" + std::to_string(n++);
         const auto root = t.p / name, work = t.p / (name + ".work.4000000000");
         stdfs::create_directories(root);
@@ -2680,7 +2683,7 @@ std::string older_marker(const std::string& marker) {
     while (std::getline(in, line)) {
         if (line == "V 3") line = "V 2";
         if (line[0] == 'E') continue;
-        if (line[0] == 'D' || line[0] == 'M' || line[0] == 'F') line.erase(2, 17);
+        if (line[0] == 'D' || line[0] == 'M' || line[0] == 'F') line.erase(2, line[0] == 'F' ? 34 : 17);
         out += line + "\n";
     }
     return out;
@@ -4122,4 +4125,968 @@ NXTEST(save4_simulated_kill_in_a_repeated_commit) {
     REQUIRE(v.ok());
     std::printf("    a '%s', b '%s'\n", read_all(v, "/a").c_str(), read_all(v, "/b").c_str());
     CHECK_EQ(read_all(v, "/a"), read_all(v, "/b"));
+}
+
+// ---- from the fourth review (2026-12-24) ---------------------------------------------------------------------------------------------------
+
+// ---- second look at everything around the game: every mount has a work folder of its own (2026-12-24) --------------------------------------
+// Each case states what must hold; one that fails shows a fault.
+
+namespace {
+
+// The newest file or folder beside the save whose name starts so (a work folder, a journal).
+stdfs::path newest_beside(const stdfs::path& root, const std::string& stem) {
+    stdfs::path best;
+    int number = -1;
+    for (const auto& e : stdfs::directory_iterator(root.parent_path())) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind(root.filename().string() + stem, 0) != 0) continue;
+        const int n = std::atoi(name.substr(name.rfind('.') + 1).c_str());
+        if (n > number) number = n, best = e.path();
+    }
+    return best;
+}
+
+// A commit of Auto and Global that is decided and waits: another program holds the staged Auto, so nothing is applied yet.
+std::unique_ptr<OtherProgram> wait_before_the_first_file(Volume& v, const stdfs::path& root, const std::string& data) {
+    for (const char* p : {"/000/Auto", "/000/Global"}) if (!put(v, p, data, false)) return nullptr;
+    auto scanner = std::make_unique<OtherProgram>(newest_beside(root, ".work.") / "000" / "Auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+    if (!scanner->ok() || v.commit() == 0 || !stdfs::exists(root.string() + ".commit")) return nullptr;
+    return scanner;
+}
+
+}  // namespace
+
+// A mount stays open with a decided commit that waits. The save cannot be deleted meanwhile. Somebody removes it by hand, a new one is made and saved. Then
+// the old mount closes.
+NXTEST(save5_old_commit_does_not_come_into_a_save_made_again) {
+    Impatient quick;
+    TempDir t("r5c_again");
+    const auto root = t.p / "save";
+    auto late = std::make_unique<Volume>(root.string(), true, false, 0);
+    first_pair(*late, "old");
+    auto scanner = wait_before_the_first_file(*late, root, "deleted");
+    REQUIRE(scanner != nullptr);
+    std::string a, b;
+    CHECK_EQ(Volume::destroy(root.string()), rc::kTargetLocked);
+    pair_in(root, &a, &b);
+    CHECK_EQ(a + b, std::string("oldold"));
+    stdfs::remove_all(root);
+    REQUIRE(stdfs::remove(t.p / "save.commit"));
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.ok());
+        first_pair(v, "new");
+    }
+    scanner->close();
+    late.reset();
+    pair_in(root, &a, &b);
+    std::printf("    the new save holds Auto '%s', Global '%s'\n", a.c_str(), b.c_str());
+    CHECK_EQ(a, std::string("new"));
+    CHECK_EQ(b, std::string("new"));
+}
+
+// The same when nobody deletes the save, but a cleaning tool deletes the marker: the game goes on from the state before, and saves. The old mount closes late.
+NXTEST(save5_old_commit_does_not_replace_a_newer_one) {
+    Impatient quick;
+    TempDir t("r5c_newer");
+    const auto root = t.p / "save";
+    auto late = std::make_unique<Volume>(root.string(), true, false, 0);
+    first_pair(*late, "1");
+    auto scanner = wait_before_the_first_file(*late, root, "2");
+    REQUIRE(scanner != nullptr);
+    REQUIRE(stdfs::remove(root.string() + ".commit"));
+    uint32_t r = 0;
+    for (const char* data : {"3", "4", "5"}) {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.ok());
+        for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, data, false));
+        r |= v.commit();
+    }
+    CHECK_EQ(r, 0u);
+    scanner->close();
+    late.reset();
+    std::string a, b;
+    pair_in(root, &a, &b);
+    std::printf("    reported save 5, on disk Auto '%s', Global '%s'\n", a.c_str(), b.c_str());
+    CHECK_EQ(a, std::string("5"));
+    CHECK_EQ(b, std::string("5"));
+}
+
+// The mount that waits for its commit closes late on another thread, while the next mount has taken the commit over and reads. The file moves from the work
+// folder to the save at the moment it is opened: it is never "not found".
+NXTEST(save5_reading_while_a_late_unmount_finishes_the_commit) {
+    TempDir t("r5c_moves");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        first_pair(v, "0");
+    }
+    int missing = 0, opened = 0, rounds = 0;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 60000 : 12000);
+    while (GetTickCount64() < until && !missing) {
+        const std::string data = std::to_string(++rounds);
+        auto late = std::make_unique<Volume>(root.string(), true, false, 0);
+        std::unique_ptr<OtherProgram> scanner;
+        {
+            Impatient quick;
+            scanner = wait_before_the_first_file(*late, root, data);
+        }
+        REQUIRE(scanner != nullptr);
+        std::unique_ptr<Volume> next;
+        {
+            Impatient quick;
+            next = std::make_unique<Volume>(root.string(), true, false, 0);
+        }
+        REQUIRE(next->ok());
+        const stdfs::path file = newest_beside(root, ".work.") / "000" / "Auto";
+        scanner->close();
+        scanner = std::make_unique<OtherProgram>(file, 0);            // the next program that looks at it shuts everybody out
+        REQUIRE(scanner->ok());
+        std::thread closer([&] { late.reset(); });
+        std::thread release([&] { Sleep(60 + rounds % 40); scanner->close(); });
+        std::shared_ptr<VFile> f;
+        const uint32_t r = next->open_file("/000/Auto", kModeRead, &f);
+        closer.join();
+        release.join();
+        if (r == rc::kPathNotFound) ++missing;
+        else if (!r) ++opened;
+    }
+    std::printf("    %d rounds, %d opened, %d times 'not found' for a file that is there\n", rounds, opened, missing);
+    CHECK_EQ(missing, 0);
+}
+
+// The save can be read, but nothing can be made beside it (the path is too long for Windows there; a folder without the right to write is the same). The
+// game does not look at what a save returns: a mount that can never save must not look like a good one.
+NXTEST(save5_save_that_can_never_be_written) {
+    Impatient quick;
+    TempDir t("r5c_never");
+    const size_t have = t.p.wstring().size() + 1;
+    REQUIRE(have < 200);
+    const auto root = t.p / std::string(240 - have, 's');           // the files below fit into 260 characters, a folder ".work.<pid>.<n>" beside it does not
+    stdfs::create_directories(root / "000");
+    for (const char* n : {"Auto", "Global"}) std::ofstream(root / "000" / n) << "old";
+    REQUIRE(host_text(root / "000" / "Global") == "old");
+    Volume v(root.string(), true, false, 0);
+    const uint32_t w = v.ok() ? write_file(v, "/000/Auto", "new") : 0;
+    std::printf("    mounted %s, reads '%s', writing 0x%x, commit 0x%x\n", yes(v.ok()), v.ok() ? read_all(v, "/000/Auto").c_str() : "", w, v.commit());
+    CHECK(!v.ok() || w == 0);
+}
+
+// Another program holds one place of the save, with one share mode, from one moment of a save on, and does not let go for several operations. The game goes on
+// in its way: a mount for each save and each look. What must hold:
+//   * a look shows files that belong together, never an older save than a look before, and never one that is older than what was reported;
+//   * once nothing is held the save opens, shows the same, and the next save works.
+NXTEST(save5_long_holds_at_every_stage) {
+    Impatient quick;
+    static const DWORD shares[] = {0, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE};
+    int n = 0, held = 0, wrong = 0, unopened = 0, unread = 0, reported = 0, given_up = 0;
+    struct Case { std::string place; DWORD share; int stage; bool locks; };
+    std::vector<Case> cases;
+    for (const std::string place : {"save/000/Auto", "save/000/Global", "save/000", "save", "", "work/000/Auto", "work/000/Global", "work/000", "work", "commit", "journal", "meta"})
+        for (const DWORD share : shares)
+            for (int stage = 0; stage < 5; ++stage)
+                for (const bool locks : {false, true})
+                    if (!locks || (share == 7 && (place.find('A') != std::string::npos || place.find('G') != std::string::npos || place == "commit"))) cases.push_back({place, share, stage, locks});
+    std::mt19937 order(5u + fuzz_seed());
+    std::shuffle(cases.begin(), cases.end(), order);
+    const ULONGLONG until = GetTickCount64() + (stress() ? 85000 : 12000);
+    for (const auto& [place, share, stage, locks] : cases) {
+                    if (GetTickCount64() > until) break;
+                    TempDir t(("r5c_long" + std::to_string(n++)).c_str());
+                    const auto root = t.p / "save";
+                    std::ofstream(root.string() + ".meta") << "x";
+                    {
+                        Volume v(root.string(), true, false, 0);
+                        first_pair(v, "0");
+                    }
+                    std::unique_ptr<OtherProgram> other;
+                    std::unique_ptr<ByteLock> lock;
+                    int number = 0, told = 0, seen = 0;
+                    std::string problem, trace;
+                    const auto hold = [&] {
+                        const stdfs::path work = newest_beside(root, ".work.");
+                        stdfs::path p = place == "commit" || place == "journal" || place == "meta" ? stdfs::path(root.string() + "." + place) : t.p / place;
+                        if (place == "journal") p = newest_beside(root, ".journal.");
+                        if (place.rfind("work", 0) == 0) p = work.empty() ? work : stdfs::path(work.string() + place.substr(4));
+                        if (p.empty()) return;
+                        if (locks) {
+                            lock = std::make_unique<ByteLock>(p);
+                            if (lock->locked) ++held; else lock.reset();
+                        } else {
+                            other = std::make_unique<OtherProgram>(p, share);
+                            if (other->ok()) ++held; else other.reset();
+                        }
+                    };
+                    const auto look = [&] {
+                        const bool free = !other && !lock;
+                        Volume v(root.string(), true, false, 0);
+                        if (!v.ok()) { ++unopened; trace += " unopened"; if (free) problem = "does not open"; return; }
+                        const std::string a = read_all(v, "/000/Auto"), b = read_all(v, "/000/Global");
+                        trace += " look:" + a + "," + b;
+                        if (a[0] == '<' || b[0] == '<' || a.empty() || b.empty()) { ++unread; if (free) problem = "cannot be read"; return; }
+                        if (a != b) problem = "mixed: " + a + " and " + b;
+                        const int now = std::atoi(a.c_str());
+                        if (now < seen || now < told) problem = "went back to " + a;
+                        seen = std::max(seen, now);
+                    };
+                    const auto save = [&](int at) {
+                        const std::string data = std::to_string(++number);
+                        if (at == 0) hold();
+                        {
+                            Volume v(root.string(), true, false, 0);
+                            if (!v.ok()) { ++unopened; trace += " save:unopened"; return; }
+                            if (at == 1) hold();
+                            const bool ok = !write_file(v, "/000/Auto", data) && !write_file(v, "/000/Global", data);
+                            if (at == 2) hold();
+                            const uint32_t r = ok ? v.commit() : 1;
+                            if (!r) told = number, ++reported; else ++given_up;
+                            trace += " save" + data + ":" + (r ? "no" : "yes");
+                            if (at == 3) hold();
+                        }
+                        if (at == 4) hold();
+                    };
+                    save(stage);
+                    look();
+                    save(9);
+                    look();
+                    save(9);
+                    look();
+                    other.reset();
+                    lock.reset();
+                    look();
+                    save(9);
+                    if (told != number && problem.empty()) problem = "does not save after the hold";
+                    look();
+                    if (!problem.empty() && ++wrong <= 12)
+                        std::printf("    %s share %lu%s from stage %d: %s |%s\n", place.c_str(), share, locks ? " bytes locked" : "", stage, problem.c_str(), trace.c_str()), std::fflush(stdout);
+    }
+    std::printf("    %d runs of %zu, %d with a hold; %d saves reported, %d given up, %d mounts did not open, %d looks could not read; %d wrong\n", n, cases.size(), held, reported, given_up, unopened, unread, wrong);
+    CHECK_EQ(wrong, 0);
+}
+
+// How long the game stands still while a program holds one committed file and does not let go.
+NXTEST(save5_time_of_the_game_while_a_file_is_held) {
+    TempDir t("r5c_time");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        first_pair(v, "old");
+        for (int i = 0; i < 5; ++i) REQUIRE(put(v, "/000/Chapter_" + std::to_string(i), "old"));
+        REQUIRE(v.commit() == 0);
+    }
+    ULONGLONG longest = 0;
+    std::string of;
+    const auto timed = [&](const std::string& what, auto&& f) {
+        const ULONGLONG t0 = GetTickCount64();
+        f();
+        const ULONGLONG ms = GetTickCount64() - t0;
+        if (ms > longest) longest = ms, of = what;
+        return ms;
+    };
+    const auto save = [&](const std::string& data) {
+        std::unique_ptr<Volume> v;
+        uint32_t w1 = 0, w2 = 0, r = 0;
+        const ULONGLONG m = timed("mount", [&] { v = std::make_unique<Volume>(root.string(), true, false, 0); });
+        const ULONGLONG a = timed("write Auto", [&] { w1 = write_file(*v, "/000/Auto", data); });
+        const ULONGLONG b = w1 ? 0 : timed("write Global", [&] { w2 = write_file(*v, "/000/Global", data); });
+        const ULONGLONG c = w1 || w2 ? 0 : timed("commit", [&] { r = v->commit(); });
+        const ULONGLONG u = timed("unmount", [&] { v.reset(); });
+        std::printf("    save %s: mount %llu, Auto %llu (0x%x), Global %llu (0x%x), commit %llu (0x%x), unmount %llu: %llu ms\n", data.c_str(), m, a, w1, b, w2, c, r, u, m + a + b + c + u);
+        return m + a + b + c + u;
+    };
+    const auto load = [&](const std::string& name) {
+        std::unique_ptr<Volume> v;
+        std::string s;
+        const ULONGLONG m = timed("mount", [&] { v = std::make_unique<Volume>(root.string(), true, false, 0); });
+        const ULONGLONG a = timed("read", [&] { s = v->ok() ? read_all(*v, name) : "<no mount>"; });
+        const ULONGLONG u = timed("unmount", [&] { v.reset(); });
+        std::printf("    load %s '%s': mount %llu, read %llu, unmount %llu: %llu ms\n", name.c_str(), s.c_str(), m, a, u, m + a + u);
+        return m + a + u;
+    };
+    ULONGLONG worst = 0, list = 0;
+    {
+        OtherProgram backup(root / "000" / "Global", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(backup.ok());
+        worst = std::max(worst, save("1"));
+        worst = std::max(worst, load("/000/Auto"));
+        worst = std::max(worst, save("2"));
+        for (int i = 0; i < 5; ++i) list += load("/000/Chapter_" + std::to_string(i));
+    }
+    save("3");
+    {
+        Volume v(root.string(), true, false, 0);
+        for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, "4", false));
+        OtherProgram scanner(newest_beside(root, ".work.") / "000" / "Auto", FILE_SHARE_READ);
+        REQUIRE(scanner.ok());
+        uint32_t r = 0;
+        const ULONGLONG c = timed("commit with a held staged file", [&] { r = v.commit(); });
+        std::printf("    commit while the staged Auto is held: %llu ms (0x%x)\n", c, r);
+    }
+    std::printf("    longest single call: %s, %llu ms; longest operation %llu ms; a list of five slots with a mount for each %llu ms\n", of.c_str(), longest, worst, list);
+    CHECK(longest <= 4500);
+    CHECK(worst <= 4500);
+    CHECK(list <= 4500);
+}
+
+// The game could not write its file (nothing could be made for it), and asks for the commit. That is not a success.
+NXTEST(save5_commit_after_a_refused_file_is_not_a_success) {
+    Impatient quick;
+    TempDir t("r5c_refused");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        first_pair(v, "old");
+        auto scanner = wait_before_the_first_file(v, root, "new");
+        REQUIRE(scanner != nullptr);
+        Volume next(root.string(), true, false, 0);              // takes the commit over
+        REQUIRE(next.ok());
+        const uint32_t w = write_file(next, "/000/Auto", "newer");
+        scanner->close();
+        const uint32_t r = next.commit();
+        std::printf("    writing Auto 0x%x, commit 0x%x, on disk '%s'\n", w, r, host_text(root / "000" / "Auto").c_str());
+        CHECK(w != 0);
+        CHECK(r != 0 || host_text(root / "000" / "Auto") == "newer");
+    }
+}
+
+// A program that copies folders between two computers has taken the marker and the work folder of a commit while it waited. The game finishes it and saves
+// again. Then that program puts back what it has.
+NXTEST(save5_sync_client_brings_an_old_commit_back) {
+    Impatient quick;
+    TempDir t("r5c_sync");
+    const auto root = t.p / "save", cloud = t.p / "cloud";
+    {
+        Volume v(root.string(), true, false, 0);
+        first_pair(v, "1");
+        auto scanner = wait_before_the_first_file(v, root, "2");
+        REQUIRE(scanner != nullptr);
+        const stdfs::path work = newest_beside(root, ".work.");
+        stdfs::create_directories(cloud);
+        stdfs::copy(root.string() + ".commit", cloud / "save.commit");
+        stdfs::copy(work, cloud / work.filename(), stdfs::copy_options::recursive);
+        scanner->close();
+    }
+    for (const char* data : {"3", "4", "5"}) {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.ok());
+        for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, data, false));
+        REQUIRE(v.commit() == 0);
+    }
+    for (const auto& e : stdfs::directory_iterator(cloud)) stdfs::copy(e.path(), t.p / e.path().filename(), stdfs::copy_options::recursive);
+    Volume v(root.string(), true, false, 0);
+    std::string a, b;
+    pair_in(root, &a, &b);
+    std::printf("    mounted %s, reported save 5, on disk Auto '%s', Global '%s'\n", yes(v.ok()), a.c_str(), b.c_str());
+    CHECK_EQ(a, std::string("5"));
+    CHECK_EQ(b, std::string("5"));
+}
+
+// Two processes save and look the way the game does, while other programs hold files and folders for up to three seconds. A look while nobody commits shows
+// files that belong together.
+NXTEST_CHILD(save5_game) {
+    if (argc < 3) return 90;
+    const stdfs::path root = argv[0];
+    const ULONGLONG until = GetTickCount64() + static_cast<ULONGLONG>(std::atoi(argv[2]));
+    wchar_t name[64];
+    std::swprintf(name, 64, L"nxrt_save_%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(root.string())));
+    HANDLE m = CreateMutexW(nullptr, FALSE, name);
+    int n = 0, mixed = 0, unopened = 0, looks = 0, ok = 0;
+    ULONGLONG slowest = 0;
+    std::string why;
+    while (GetTickCount64() < until && !mixed) {
+        const std::string data = std::string(argv[1]) + std::to_string(++n);
+        const ULONGLONG t0 = GetTickCount64();
+        {
+            Volume v(root.string(), true, false, 0);
+            if (!v.ok()) ++unopened;
+            else if (!write_file(v, "/000/Auto", data) && !write_file(v, "/000/Global", data) && !v.commit()) ++ok;
+        }
+        slowest = std::max(slowest, GetTickCount64() - t0);
+        WaitForSingleObject(m, INFINITE);
+        {
+            Volume v(root.string(), true, false, 0);
+            if (!v.ok()) ++unopened;
+            else {
+                const std::string a = read_all(v, "/000/Auto"), b = read_all(v, "/000/Global");
+                if (!a.empty() && !b.empty() && a[0] != '<' && b[0] != '<') {
+                    ++looks;
+                    if (a != b) ++mixed, why = a + " " + b;
+                }
+            }
+        }
+        ReleaseMutex(m);
+    }
+    std::ofstream(root.string() + ".log_" + argv[1]) << n << " saves, " << ok << " reported, " << looks << " looks, " << unopened << " times not opened, slowest save " << slowest << " ms, mixed "
+                                                   << mixed << " " << why;
+    return mixed ? 2 : unopened ? 3 : 0;
+}
+
+NXTEST(save5_two_games_beside_long_holds) {
+    TempDir t("r5c_two");
+    const stdfs::path root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        first_pair(v, "0");
+    }
+    const int ms = stress() ? 70000 : 12000;
+    HANDLE games[2];
+    for (int i = 0; i < 2; ++i) {
+        games[i] = start_child("save5_game \"" + root.string() + "\" " + (i ? "B" : "A") + " " + std::to_string(ms));
+        REQUIRE(games[i] != nullptr);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<int> holds{0};
+    std::vector<std::thread> others;
+    for (unsigned k = 0; k < 2; ++k)
+        others.emplace_back([&, k] {
+            std::mt19937 rng(277u + fuzz_seed() + k);
+            static const DWORD share[] = {0, FILE_SHARE_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 7};
+            while (!stop) {
+                std::vector<stdfs::path> all;
+                std::error_code ec;
+                for (stdfs::recursive_directory_iterator it(t.p, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+                if (all.empty()) continue;
+                const stdfs::path& p = all[rng() % all.size()];
+                const int wait = rng() % 3 ? static_cast<int>(rng() % 150) : static_cast<int>(500 + rng() % 2500);
+                if (rng() % 4 == 0) {
+                    ByteLock b(p);
+                    if (b.locked) { holds++; Sleep(wait); }
+                } else {
+                    OtherProgram o(p, share[rng() % 4]);
+                    if (o.ok()) { holds++; Sleep(wait); }
+                }
+                Sleep(rng() % 30);
+            }
+        });
+    WaitForMultipleObjects(2, games, TRUE, static_cast<DWORD>(ms + 40000));
+    stop = true;
+    for (auto& o : others) o.join();
+    DWORD code[2] = {99, 99};
+    for (int i = 0; i < 2; ++i) { GetExitCodeProcess(games[i], &code[i]); CloseHandle(games[i]); }
+    for (const char* g : {"A", "B"}) std::printf("    game %s: %s\n", g, host_text(root.string() + ".log_" + g).c_str());
+    Volume v(root.string(), true, false, 0);
+    std::string a, b;
+    pair_in(root, &a, &b);
+    std::printf("    %d holds; exit codes %lu %lu; at the end '%s' and '%s', mounted %s\n", holds.load(), code[0], code[1], a.c_str(), b.c_str(), yes(v.ok()));
+    CHECK_EQ(code[0], 0u);
+    CHECK_EQ(code[1], 0u);
+    CHECK(v.ok());
+    CHECK_EQ(a, b);
+    CHECK(!write_file(v, "/000/Auto", "end") && !v.commit());
+}
+
+// Threads that mount, save, look, close and delete the same save at the same time. Nobody waits for ever.
+NXTEST(save5_threads_that_mount_and_delete) {
+    TempDir t("r5c_threads");
+    const auto root = t.p / "save";
+    std::atomic<int> rounds{0}, deletes{0}, running{0};
+    const ULONGLONG until = GetTickCount64() + (stress() ? 40000 : 6000);
+    std::vector<std::thread> threads;
+    for (unsigned k = 0; k < 5; ++k) {
+        running++;
+        threads.emplace_back([&, k] {
+            std::mt19937 rng(31u + k + fuzz_seed());
+            std::shared_ptr<Volume> kept;
+            while (GetTickCount64() < until) {
+                rounds++;
+                auto v = kept && rng() % 3 == 0 ? kept : std::make_shared<Volume>(root.string(), true, rng() % 4 == 0, 0);
+                if (!v->ok()) continue;
+                if (rng() % 5 == 0) kept = v;
+                uint32_t type;
+                if (v->entry_type("/000", &type)) v->create_dir("/000");
+                for (const char* p : {"/000/Auto", "/000/Global"}) put(*v, p, std::to_string(k), v->entry_type(p, &type) != 0);
+                if (rng() % 2) v->commit();
+                std::vector<DirItem> items;
+                v->list_dir("/000", &items);
+                if (rng() % 40 == 0) { Volume::destroy(root.string()); deletes++; }
+                if (rng() % 30 == 0) { OtherProgram o(root / "000" / "Auto", rng() % 4); Sleep(rng() % 150); }
+            }
+            kept.reset();
+            running--;
+        });
+    }
+    for (int i = 0; i < 900 && (running || GetTickCount64() < until); ++i) Sleep(100);
+    std::printf("    %d rounds, %d deletes, %d threads still wait\n", rounds.load(), deletes.load(), running.load());
+    std::fflush(stdout);
+    if (running) TerminateProcess(GetCurrentProcess(), 7);
+    for (auto& th : threads) th.join();
+    CHECK_EQ(running.load(), 0);
+}
+
+// Several mounts of one save are open at a time, take over each other's waiting commit, save and close in any order, while programs hold files. The two files
+// belong together in every mount that has not written itself, no file is ever "not found", and the save ends with the last commit that was decided.
+NXTEST(save5_many_mounts_closed_in_any_order) {
+    Impatient quick;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 70000 : 6000);
+    int histories = 0, saves = 0, good = 0, waited = 0, dropped = 0, refused = 0, reads = 0, bad = 0;
+    while (GetTickCount64() < until && bad < 5) {
+        const unsigned seed = 61000u + fuzz_seed() + static_cast<unsigned>(++histories);
+        std::mt19937 rng(seed);
+        TempDir t("r5a_many");
+        const stdfs::path root = t.p / "save", marker = t.p / "save.commit";
+        {
+            Volume v(root.string(), true, false, 0);
+            REQUIRE(v.create_dir("/000") == 0);
+            for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, "0"));
+            REQUIRE(v.commit() == 0);
+        }
+        struct Mount { std::unique_ptr<Volume> v; bool wrote = false; int id = 0; bool open_before = false; };      // open_before: a commit that waits
+        std::vector<Mount> mounts;
+        std::vector<std::pair<std::unique_ptr<OtherProgram>, int>> held;
+        std::set<int> allowed{0};
+        int gen = 0, ids = 0;
+        std::string trace, problem;
+        const auto read = [&](Volume& v, const char* p) -> std::string {
+            std::shared_ptr<VFile> f;
+            const uint32_t r = v.open_file(p, kModeRead, &f);
+            if (r == rc::kPathNotFound) return "NOT FOUND";
+            if (r) return "";
+            f.reset();
+            const std::string s = read_all(v, p);
+            return s == "<open failed>" ? "" : s;
+        };
+        for (int step = 0; step < 50 && problem.empty(); ++step) {
+            for (auto it = held.begin(); it != held.end();) it = --it->second < 0 ? held.erase(it) : std::next(it);
+            if (rng() % 3 == 0 && held.size() < 2) {
+                std::vector<stdfs::path> all;
+                std::error_code ec;
+                for (stdfs::recursive_directory_iterator it(t.p, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+                static const DWORD share[] = {0, FILE_SHARE_READ, FILE_SHARE_READ | FILE_SHARE_WRITE};
+                const stdfs::path& path = all[rng() % all.size()];
+                auto o = std::make_unique<OtherProgram>(path, share[rng() % 3]);
+                if (o->ok()) { trace += " [hold " + stdfs::relative(path, t.p).generic_string() + "]"; held.emplace_back(std::move(o), static_cast<int>(rng() % 6)); }
+            }
+            const int op = static_cast<int>(rng() % 9);
+            if (op <= 1 || mounts.empty()) {
+                if (mounts.size() >= 4) continue;
+                auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+                if (!v->ok()) { ++refused; trace += " mount(!)"; if (held.empty()) problem = "a mount is refused although nothing is held"; continue; }
+                trace += " mount#" + std::to_string(++ids);
+                mounts.push_back({std::move(v), false, ids, false});
+                continue;
+            }
+            Mount& m = mounts[rng() % mounts.size()];
+            const std::string name = "#" + std::to_string(m.id);
+            if (op <= 5) {
+                const std::string data = std::to_string(++gen), before = host_text(marker);
+                ++saves;
+                m.wrote = true;
+                trace += " save" + name + "=" + data;
+                bool ok = true;
+                for (const char* p : {"/000/Auto", "/000/Global"}) ok = ok && put(*m.v, p, data, false);
+                if (!ok) { trace += "(stopped)"; if (rng() % 4) continue; }       // sometimes a game that ignores it
+                const uint32_t r = m.v->commit();
+                const std::string after = host_text(marker);
+                if (!r) {
+                    trace += "(ok)";
+                    ++good;
+                    m.wrote = false;
+                    if (!ok) { problem = "save " + data + " could not be written, and the commit reports success"; break; }
+                    allowed = {gen};
+                } else if (stdfs::exists(marker) && ok) {
+                    trace += "(waits)";
+                    ++waited;
+                    if (after == "<missing>" || before == "<missing>") allowed.insert(gen);        // it could not be read
+                    else if (after != before) allowed = {gen};
+                    if (before == "<missing>" && after != "<missing>") allowed = {gen};
+                    for (Mount& other : mounts) if (&other != &m) other.open_before = true;       // see save5_open_mount_beside_a_commit_that_waits
+                    m.open_before = m.wrote = false;
+                } else {
+                    // a mount whose earlier commit was finished and replaced by others reports a loss, although this save is on disk
+                    const bool there = host_text(root / "000" / "Auto") == data && host_text(root / "000" / "Global") == data;
+                    trace += there ? "(saved, reported as lost)" : "(dropped)";
+                    if (there) allowed = {gen};
+                    else allowed.insert(gen);
+                    ++dropped;
+                }
+            } else if (op == 6) {
+                trace += " close" + name;
+                mounts.erase(mounts.begin() + (&m - mounts.data()));
+            } else {
+                const std::string a = read(*m.v, "/000/Auto"), g = read(*m.v, "/000/Global");
+                ++reads;
+                trace += " read" + name + "=" + a + "," + g;
+                if (a == "NOT FOUND" || g == "NOT FOUND") problem = "mount " + name + " does not find a file that exists";
+                else if (!m.wrote && !(m.open_before && stdfs::exists(marker)) && !a.empty() && !g.empty() && a != g) problem = "mount " + name + " shows Auto " + a + " and Global " + g;
+            }
+        }
+        held.clear();
+        while (problem.empty() && !mounts.empty()) {
+            const size_t i = rng() % mounts.size();
+            trace += " close#" + std::to_string(mounts[i].id);
+            mounts.erase(mounts.begin() + static_cast<ptrdiff_t>(i));
+        }
+        if (problem.empty()) {
+            Volume v(root.string(), true, false, 0);
+            const std::string a = host_text(root / "000" / "Auto"), g = host_text(root / "000" / "Global");
+            if (!v.ok()) problem = "the last mount is refused";
+            else if (a != g) problem = "at the end Auto " + a + " and Global " + g;
+            else if (!allowed.count(std::atoi(a.c_str()))) problem = "at the end " + a + ", the last decided save is " + std::to_string(*allowed.rbegin());
+        }
+        if (!problem.empty()) {
+            ++bad;
+            std::printf("    seed %u: %s\n      after%s\n", seed, problem.c_str(), trace.size() > 1100 ? trace.substr(trace.size() - 1100).c_str() : trace.c_str());
+        }
+        mounts.clear();
+    }
+    std::printf("    %d histories, %d saves: %d good, %d waited, %d dropped; %d mounts refused, %d reads; %d wrong\n", histories, saves, good, waited, dropped, refused, reads, bad);
+    CHECK_EQ(bad, 0);
+}
+
+// Two mounts have the same waiting commit. One of them finishes it (its unmount on another thread) at the moment the other opens a staged file that a
+// scanner still holds: the file moves away under the waiting open. "Not found" means to the game that the player has no such save.
+NXTEST(save5_file_that_moves_while_it_is_opened_is_not_a_missing_one) {
+    int missing = 0, opened = 0, busy = 0;
+    const int rounds = stress() ? 60 : 14;
+    for (int i = 0; i < rounds; ++i) {
+        TempDir t("r5a_moves");
+        const auto root = t.p / "save";
+        std::unique_ptr<Volume> late, next;
+        std::unique_ptr<OtherProgram> scanner;
+        {
+            Impatient quick;
+            late = std::make_unique<Volume>(root.string(), true, false, 0);
+            REQUIRE(game_save(*late, "/Auto", "old") == 0);
+            REQUIRE(put(*late, "/Auto", "new", false));
+            {
+                OtherProgram backup(root / "Auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+                REQUIRE(late->commit() != 0);                    // decided, and waits
+            }
+            scanner = std::make_unique<OtherProgram>(own_work(root) / "Auto", 0);
+            REQUIRE(scanner->ok());
+            next = std::make_unique<Volume>(root.string(), true, false, 0);
+            REQUIRE(next->ok());
+        }
+        std::thread closer([&] { late.reset(); });
+        std::thread release([&] { Sleep(80 + (i * 13) % 50); scanner->close(); });
+        Sleep(static_cast<DWORD>(i * 11 % 50));                      // the two wait in steps of 50 ms: every order comes up
+        std::shared_ptr<VFile> f;
+        const uint32_t r = next->open_file("/Auto", kModeRead, &f);
+        closer.join();
+        release.join();
+        (r == rc::kPathNotFound ? missing : r ? busy : opened)++;
+        f.reset();
+        CHECK_EQ(read_all(*next, "/Auto"), std::string("new"));
+    }
+    std::printf("    %d rounds: opened %d, busy %d, \"not found\" %d\n", rounds, opened, busy, missing);
+    CHECK_EQ(missing, 0);
+}
+
+// A deletion waits for a held file, and the only staged file of the commit, written with the contents it had before, is taken. Nothing waits any more, so
+// the deletion is skipped, but it never happened.
+NXTEST(save5_skipped_deletion_is_not_a_success) {
+    Impatient quick;
+    TempDir t("r5a_skipped");
+    const auto root = t.p / "save";
+    Volume v(root.string(), true, false, 0);
+    for (const char* p : {"/Global", "/Route_2"}) REQUIRE(put(v, p, "same"));
+    REQUIRE(v.commit() == 0);
+    REQUIRE(put(v, "/Global", "same", false));
+    REQUIRE(v.delete_file("/Route_2") == 0);
+    {
+        OtherProgram backup(root / "Route_2", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(backup.ok());
+        CHECK(v.commit() != 0);
+    }
+    REQUIRE(stdfs::remove(own_work(root) / "Global"));
+    const uint32_t r = v.commit();
+    std::printf("    commit 0x%x, Route_2 on disk '%s'\n", r, host_text(root / "Route_2").c_str());
+    CHECK(r != 0 || host_text(root / "Route_2") == "<missing>");
+}
+
+// A marker that has to be refused (a staged file was taken before anything was applied) cannot be set aside, because a program holds it. The next mount must
+// not show its decided state: it will never be one.
+NXTEST(save5_refused_marker_that_is_held_is_not_taken_over) {
+    Impatient quick;
+    TempDir t("r5a_refused");
+    const auto root = t.p / "save";
+    {
+        auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+        for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(*v, p, "old"));
+        REQUIRE(v->commit() == 0);
+        for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(*v, p, "new", false));
+        killed_while_saving(std::move(v), 1);
+    }
+    REQUIRE(stdfs::remove(own_work(root) / "Auto"));
+    OtherProgram holder(t.p / "save.commit", FILE_SHARE_READ | FILE_SHARE_WRITE);
+    REQUIRE(holder.ok());
+    Volume v(root.string(), true, false, 0);
+    std::printf("    opens %s; the game sees Auto '%s', Global '%s'\n", yes(v.ok()), read_all(v, "/Auto").c_str(), read_all(v, "/Global").c_str());
+    CHECK(v.ok());
+    CHECK_EQ(read_all(v, "/Auto"), read_all(v, "/Global"));
+}
+
+// The save is deleted while one of its commits waits for a staged file, a new one is made, and the old mount closes late: it writes its marker again.
+NXTEST(save5_deleted_save_does_not_come_back_at_a_late_unmount) {
+    Impatient quick;
+    TempDir t("r5a_back");
+    const auto root = t.p / "save";
+    auto late = std::make_unique<Volume>(root.string(), true, false, 0);
+    REQUIRE(game_save(*late, "/Auto", "1") == 0);
+    REQUIRE(put(*late, "/Auto", "2", false));
+    {
+        OtherProgram backup(root / "Auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(late->commit() != 0);
+    }
+    uint32_t d;
+    {
+        OtherProgram scanner(own_work(root) / "Auto", 0);
+        REQUIRE(scanner.ok());
+        d = Volume::destroy(root.string());
+    }
+    stdfs::create_directories(root);           // the new save
+    late.reset();
+    std::printf("    delete 0x%x, the new save holds Auto '%s'\n", d, host_text(root / "Auto").c_str());
+    if (!d) CHECK_EQ(host_text(root / "Auto"), std::string("<missing>"));
+}
+
+// The next mount cannot write, because the commit before it waits. When that is over, its commit() has nothing of what the game wanted to save.
+NXTEST(save5_commit_after_a_refused_write_is_not_a_success) {
+    Impatient quick;
+    TempDir t("r5a_refusedwrite");
+    const auto root = t.p / "save";
+    std::unique_ptr<OtherProgram> backup;
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(game_save(v, "/Auto", "1") == 0);
+        REQUIRE(put(v, "/Auto", "2", false));
+        backup = std::make_unique<OtherProgram>(root / "Auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        CHECK(v.commit() != 0);
+    }
+    Volume next(root.string(), true, false, 0);
+    REQUIRE(next.ok());
+    const bool written = put(next, "/Auto", "3", false);
+    backup.reset();
+    const uint32_t r = next.commit();
+    std::printf("    written %s, commit 0x%x, on disk '%s'\n", yes(written), r, host_text(root / "Auto").c_str());
+    CHECK(written || r != 0);
+}
+
+// The game mounts the save for every operation (13 times before the first save). How long does it stand still while a commit waits for a held file?
+NXTEST(save5_time_of_a_mount_while_a_commit_waits) {
+    TempDir t("r5a_time");
+    const auto root = t.p / "save";
+    std::unique_ptr<OtherProgram> backup;
+    {
+        Volume v(root.string(), true, false, 0);
+        for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(v, p, "1"));
+        REQUIRE(v.commit() == 0);
+        for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(v, p, "2", false));
+        backup = std::make_unique<OtherProgram>(root / "Global", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        CHECK(v.commit() != 0);
+    }
+    ULONGLONG open = 0, close = 0;
+    for (int i = 0; i < 3; ++i) {
+        ULONGLONG t0 = GetTickCount64();
+        auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+        REQUIRE(v->ok());
+        CHECK_EQ(read_all(*v, "/Global"), std::string("2"));
+        open += GetTickCount64() - t0;
+        t0 = GetTickCount64();
+        v.reset();
+        close += GetTickCount64() - t0;
+    }
+    std::printf("    a mount that only reads: %llu ms to open and read, %llu ms to close; 13 of them %llu ms\n", open / 3, close / 3, (open + close) * 13 / 3);
+    CHECK((open + close) / 3 < 1500);
+}
+
+// RootLock falls back to a handle that may only wait. Does Windows let it release the mutex?
+NXTEST(save5_mutex_opened_to_wait_can_be_released) {
+    const wchar_t* name = L"nxrt_test_r5_mutex";
+    HANDLE made = CreateMutexW(nullptr, FALSE, name), h = OpenMutexW(SYNCHRONIZE, FALSE, name);
+    REQUIRE(made != nullptr && h != nullptr);
+    CHECK_EQ(WaitForSingleObject(h, 0), static_cast<DWORD>(WAIT_OBJECT_0));
+    CHECK(ReleaseMutex(h) != FALSE);
+    DWORD other = 99;
+    std::thread([&] { other = WaitForSingleObject(made, 200); if (other == WAIT_OBJECT_0) ReleaseMutex(made); }).join();
+    CHECK_EQ(other, static_cast<DWORD>(WAIT_OBJECT_0));
+    CloseHandle(h);
+    CloseHandle(made);
+}
+
+// The game's pattern with unmounts that come late, up to three at a time, each on a thread of its own, beside two programs that hold files and folders,
+// sometimes for longer than a step waits. A mount shows two files that belong together, never an older save than one that was shown or reported before.
+NXTEST(save5_late_unmounts_beside_a_holding_program) {
+    TempDir t("r5a_late");
+    const auto root = t.p / "save";
+    {
+        Volume v(root.string(), true, false, 0);
+        REQUIRE(v.create_dir("/000") == 0);
+        for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, "0"));
+        REQUIRE(v.commit() == 0);
+    }
+    Volume::set_patience_for_tests(5);
+    std::atomic<bool> stop{false};
+    std::atomic<int> scans{0};
+    std::vector<std::thread> others;
+    for (int k = 0; k < 2; ++k)
+        others.emplace_back([&, k] {
+            std::mt19937 rng(900 + k + fuzz_seed());
+            static const DWORD share[] = {0, FILE_SHARE_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 7};
+            while (!stop) {
+                std::vector<stdfs::path> all;
+                std::error_code ec;
+                for (stdfs::recursive_directory_iterator it(t.p, ec), end; !ec && it != end; it.increment(ec)) all.push_back(it->path());
+                if (all.empty()) continue;
+                OtherProgram o(all[rng() % all.size()], share[rng() % 4]);
+                if (!o.ok()) continue;
+                scans++;
+                Sleep(rng() % 6 ? rng() % 60 : 300 + rng() % 400);
+            }
+        });
+    std::mt19937 rng(17 + fuzz_seed());
+    std::vector<std::thread> closers;
+    int saves = 0, reported = 0, stopped = 0, failed = 0, no_mount = 0, reads = 0, shown = 0, bad = 0;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 70000 : 6000);
+    while (GetTickCount64() < until && bad < 5) {
+        auto v = std::make_shared<Volume>(root.string(), true, false, 0);
+        if (!v->ok()) { ++no_mount; continue; }
+        std::string both[2];
+        for (int i = 0; i < 2; ++i) {
+            std::shared_ptr<VFile> f;
+            const char* p = i ? "/000/Global" : "/000/Auto";
+            const uint32_t r = v->open_file(p, kModeRead, &f);
+            if (r == rc::kPathNotFound) { ++bad; std::printf("    %s is not found after save %d\n", p, saves); }
+            if (r) continue;
+            char buf[32] = {};
+            uint64_t got = 0;
+            if (f->read(0, buf, sizeof buf - 1, &got) == 0) both[i] = buf;
+        }
+        if (!both[0].empty() && !both[1].empty()) {
+            ++reads;
+            if (both[0] != both[1]) { ++bad; std::printf("    a mount shows Auto %s, Global %s after save %d\n", both[0].c_str(), both[1].c_str(), saves); }
+            const int g = std::atoi(both[0].c_str());
+            if (g < shown) { ++bad; std::printf("    a mount shows save %d, but %d was shown or reported before\n", g, shown); }
+            shown = std::max(shown, g);
+        }
+        if (rng() % 3) {
+            const std::string data = std::to_string(++saves);
+            bool ok = true;
+            for (const char* p : {"/000/Auto", "/000/Global"}) ok = ok && put(*v, p, data, false);
+            if (!ok) ++stopped;
+            else if (v->commit() == 0) { ++reported; shown = saves; }
+            else ++failed;
+        }
+        if (closers.size() >= 3) { closers.front().join(); closers.erase(closers.begin()); }
+        closers.emplace_back([m = std::move(v), ms = rng() % 120]() mutable { Sleep(ms); m.reset(); });
+    }
+    for (auto& c : closers) c.join();
+    stop = true;
+    for (auto& o : others) o.join();
+    Volume::set_patience_for_tests(20);
+    Volume v(root.string(), true, false, 0);
+    const std::string a = host_text(root / "000" / "Auto"), g = host_text(root / "000" / "Global");
+    std::printf("    %d saves: %d reported, %d stopped, %d failed; %d mounts refused, %d reads, %d scans; at the end %s and %s, shown before %d; %d wrong\n", saves, reported, stopped, failed,
+                no_mount, reads, scans.load(), a.c_str(), g.c_str(), shown, bad);
+    CHECK(v.ok());
+    CHECK_EQ(a, g);
+    CHECK(std::atoi(a.c_str()) >= shown);
+    CHECK_EQ(bad, 0);
+}
+
+// Another program deletes the marker of a commit that waits. The next mount saves again; then the old mount closes, late, and writes its marker once more:
+// the older save takes the place of the newer one, which was reported.
+NXTEST(save5_late_unmount_does_not_bring_an_older_save_back) {
+    Impatient quick;
+    TempDir t("r5a_older");
+    const auto root = t.p / "save";
+    auto late = std::make_unique<Volume>(root.string(), true, false, 0);
+    for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(*late, p, "1"));
+    REQUIRE(late->commit() == 0);
+    for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(*late, p, "2", false));
+    {
+        OtherProgram backup(root / "Auto", FILE_SHARE_READ | FILE_SHARE_WRITE);
+        REQUIRE(late->commit() != 0);
+    }
+    REQUIRE(stdfs::remove(t.p / "save.commit"));
+    uint32_t r;
+    {
+        Volume next(root.string(), true, false, 0);
+        REQUIRE(next.ok());
+        for (const char* p : {"/Auto", "/Global"}) REQUIRE(put(next, p, "3", false));
+        r = next.commit();
+    }
+    late.reset();
+    std::printf("    save 3 reported 0x%x, on disk Auto '%s', Global '%s'\n", r, host_text(root / "Auto").c_str(), host_text(root / "Global").c_str());
+    if (!r) CHECK_EQ(host_text(root / "Auto") + host_text(root / "Global"), std::string("33"));
+}
+
+// Random saves, decided and applied up to any step, half of them with a marker as 0.4.0 writes it. A program holds a file, so the next mount takes the commit
+// over: it has to show exactly the decided state, and the first change after that has to finish it.
+NXTEST(save5_a_waiting_commit_is_shown_as_decided) {
+    Impatient quick;
+    const ULONGLONG until = GetTickCount64() + (stress() ? 70000 : 6000);
+    int histories = 0, taken_over = 0, finished = 0, bad = 0;
+    while (GetTickCount64() < until && bad < 4) {
+        const unsigned seed = 83000u + fuzz_seed() + static_cast<unsigned>(++histories);
+        std::mt19937 rng(seed);
+        TempDir t("r5a_view");
+        const stdfs::path root = t.p / "save", marker = t.p / "save.commit";
+        auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+        change_at_random(*v, rng, 14);
+        REQUIRE(v->commit() == 0);
+        change_at_random(*v, rng, 14);
+        const HostTree want = game_tree(*v);
+        killed_while_saving(std::move(v), 1 + static_cast<int>(rng() % 6));
+        const std::string text = host_text(marker);
+        if (text == "<missing>") continue;
+        const bool older = rng() % 2;
+        if (older) std::ofstream(marker, std::ios::binary | std::ios::trunc) << older_marker(text);
+        std::vector<stdfs::path> all;
+        for (const auto& e : stdfs::recursive_directory_iterator(rng() % 5 ? root : t.p)) if (e.path() != marker && (e.is_regular_file() || rng() % 4 == 0)) all.push_back(e.path());
+        if (all.empty()) continue;
+        const stdfs::path held = all[rng() % all.size()];
+        OtherProgram backup(held, FILE_SHARE_READ | FILE_SHARE_WRITE);
+        std::string problem;
+        {
+            Volume next(root.string(), true, false, 0), ro(root.string(), true, true, 0);
+            const bool waits = stdfs::exists(marker);
+            (waits ? taken_over : finished)++;
+            if (!next.ok() || !ro.ok()) problem = "a mount is refused";
+            else if (const HostTree seen = game_tree(next); seen != want) problem = std::string(waits ? "taken over" : "finished") + ", shows" + text_of(seen) + " | wanted" + text_of(want);
+            else if (const HostTree also = game_tree(ro); also != want) problem = "a read-only mount shows" + text_of(also) + " | wanted" + text_of(want);
+            backup.close();
+            if (problem.empty()) {
+                HostTree then = want;
+                if (put(next, "/zz", "1")) then["/zz"] = "1";
+                const uint32_t r = next.commit();
+                if (r || host_tree(root) != then) problem = "after the next save (0x" + std::to_string(r) + ") on disk" + text_of(host_tree(root)) + " | wanted" + text_of(then);
+            }
+        }
+        for (const auto& e : stdfs::recursive_directory_iterator(t.p))        // an empty folder that was held stays until a later start
+            if (problem.empty() && e.is_regular_file() && stdfs::relative(e.path(), t.p).begin()->string() != "save") problem = "left beside the save: " + stdfs::relative(e.path(), t.p).generic_string();
+        if (!problem.empty()) {
+            ++bad;
+            std::printf("    seed %u%s, held %s: %s\n%s", seed, older ? " (0.4.0)" : "", stdfs::relative(held, t.p).generic_string().c_str(), problem.c_str(), older ? older_marker(text).c_str() : text.c_str());
+        }
+    }
+    std::printf("    %d histories, %d taken over, %d finished by the mount; %d wrong\n", histories, taken_over, finished, bad);
+    CHECK_EQ(bad, 0);
+}
+
+// Everything of a commit is applied, only its marker could not be removed, because a program has it for itself. Nobody can tell then whether half of it is
+// missing: the save does not open as long as that lasts (three times as long as for other things).
+NXTEST(save5_marker_that_cannot_be_read) {
+    Impatient quick;
+    TempDir t("r5a_unreadable");
+    const auto root = t.p / "save", marker = t.p / "save.commit";
+    std::string text;
+    {
+        auto v = std::make_unique<Volume>(root.string(), true, false, 0);
+        REQUIRE(put(*v, "/Auto", "new"));
+        killed_while_saving(std::move(v), 1);
+        text = host_text(marker);
+        REQUIRE(Volume::recover(root.string()));
+    }
+    std::ofstream(marker, std::ios::binary) << text;
+    {
+        OtherProgram scanner(marker, 0);
+        REQUIRE(scanner.ok());
+        CHECK(!Volume(root.string(), true, false, 0).ok());
+    }
+    Volume v(root.string(), true, false, 0);
+    REQUIRE(v.ok());
+    CHECK_EQ(read_all(v, "/Auto"), std::string("new"));
+    CHECK(!stdfs::exists(marker));
 }

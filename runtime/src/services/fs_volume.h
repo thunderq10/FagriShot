@@ -11,10 +11,11 @@
 //     Every mount, and every round between two commits, has a work folder of its own (<root>.work.<pid>.<n>): mounts do not get in each other's
 //     way, and nothing that another program still holds gets into the next commit. A decided commit that cannot be applied, because a program
 //     holds one of its files, does not keep the save from opening: the next mount takes it over, shows the decided state and finishes it before
-//     the first change.
+//     the first change. Only that change waits for the other program, once; opening, reading and closing do not.
 //     The marker (version three): "V 3", "P <pid>.<n>", then the records "D <check> <path>" (delete), "M <check> <path>" (folder) and
-//     "F <check> <path>" (file), and "E <number of records>". The check of a file is a number for its new contents; that of a deletion or a
-//     folder is how many entries the save has there before the commit, which tells whether a part of it was applied.
+//     "F <old check> <check> <path>" (file), and "E <number of records>". The checks of a file are numbers for the contents that it replaces (0: none)
+//     and for its new ones: a commit is not applied to a save that has gone on without it. The check of a deletion or a folder is how many entries
+//     the save has there before the commit, which tells whether a part of it was applied.
 //     A marker describes the finished state: a deletion never touches what the same marker lists as a folder or a file. So all of it can run
 //     again after it stopped anywhere, and nobody has to know how far it had come. Version-two markers, of releases up to 0.4.0, have neither
 //     checks nor the last line and are finished in the same way.
