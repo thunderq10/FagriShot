@@ -52,6 +52,12 @@ bool put(Volume& v, const std::string& path, const std::string& data, bool creat
     return f->write(0, data.data(), data.size()) == 0 && f->set_size(static_cast<int64_t>(data.size())) == 0;
 }
 
+// For cases in which a file stays held: it is tried once, without the second of waiting that a brief lock gets.
+struct Impatient {
+    Impatient() { Volume::set_patience_for_tests(0); }
+    ~Impatient() { Volume::set_patience_for_tests(20); }
+};
+
 bool names_are(Volume& v, const std::string& dir, std::initializer_list<const char*> want) {
     std::vector<DirItem> items;
     if (v.list_dir(dir, &items)) return false;
@@ -362,6 +368,7 @@ NXTEST(journal_valid_legacy_marker_rolls_forward) {
 }
 
 NXTEST(journal_locked_destination_preserves_pending_commit) {
+    Impatient quick;
     TempDir t("locked_commit");
     const auto root = t.p / "save";
     Volume writer(root.string(), true, false, 0);
@@ -397,6 +404,7 @@ NXTEST(journal_locked_destination_preserves_pending_commit) {
 }
 
 NXTEST(journal_retries_partially_applied_commit_of_exited_writer) {
+    Impatient quick;
     TempDir t("locked_replay");
     const auto root = t.p / "save", work = t.p / "save.work.4000000000", marker = t.p / "save.commit";
     Volume next_writer(root.string(), true, false, 0);
@@ -463,6 +471,7 @@ NXTEST(journal_space_accounting) {
 // Another program (a backup tool, a virus scanner) holds a staged file while the game commits. The commit must not decide on a list it could
 // not read completely: nothing changes on disk, the session goes on, and the next commit writes everything.
 NXTEST(journal_busy_staged_file_is_never_decided) {
+    Impatient quick;
     TempDir t("busy_stage");
     const auto root = t.p / "save", marker = t.p / "save.commit";
     const stdfs::path work(root.string() + ".work." + std::to_string(GetCurrentProcessId()));
@@ -585,6 +594,7 @@ NXTEST(save_refused_marker_is_not_a_successful_save) {
 
 // The same when a part of it was applied before: it stays, the save does not open half old and half new, and the rest follows later.
 NXTEST(save_refused_marker_after_a_partial_apply_does_not_mix) {
+    Impatient quick;
     TempDir t("rev_mix");
     const auto root = t.p / "save", elsewhere = t.p / "other_drive";
     stdfs::create_directories(elsewhere);
@@ -1480,6 +1490,7 @@ NXTEST(save2_delete_of_a_read_only_folder) {
 // "Safe save": write a new file, delete the old one, rename the new one into its place. The commit is decided, the first file is moved, the next one is
 // busy. Until the rest can follow the game must not be told that the moved file is missing.
 NXTEST(save2_moved_file_is_not_missing_while_the_commit_waits) {
+    Impatient quick;
     TempDir t("r2_tomb");
     const auto root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -1589,6 +1600,7 @@ NXTEST(save2_lost_staged_file_after_a_deletion_keeps_the_others) {
 // The drive or the share with the save goes away while a decided commit waits. (Here its folder is renamed: every path is "not found", as after pulling
 // out a USB drive.) Commit must not report success.
 NXTEST(save2_commit_without_the_drive_is_not_a_success) {
+    Impatient quick;
     TempDir t("r2_drive");
     const auto drive = t.p / "drive", root = drive / "save";
     stdfs::create_directories(drive);
@@ -1650,6 +1662,7 @@ NXTEST(save2_brief_lock_on_the_journal) {
 
 // Deleting a folder with staged files stops half way. What is left must not be old and new files side by side.
 NXTEST(save2_failed_recursive_delete_does_not_bring_old_files_back) {
+    Impatient quick;
     TempDir t("r2_rmtree");
     const auto root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2138,6 +2151,7 @@ NXTEST(save2_moved_and_deleted_staged_files_are_not_lost_ones) {
 
 // The marker of a half applied commit is gone (somebody cleaned up the folder): the files that have not moved yet still follow.
 NXTEST(save2_marker_removed_by_hand_does_not_drop_the_rest) {
+    Impatient quick;
     for (const bool changes_first : {false, true}) {
         TempDir t("r2_hand");
         const auto root = t.p / "save";
@@ -2161,6 +2175,7 @@ NXTEST(save2_marker_removed_by_hand_does_not_drop_the_rest) {
 // A decided commit waits for a busy file inside a folder that was deleted and made again: the game sees the files that have moved and the one that has
 // not, and not the deleted one.
 NXTEST(save2_folder_made_again_is_complete_while_the_commit_waits) {
+    Impatient quick;
     TempDir t("r2_again");
     const auto root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2189,6 +2204,7 @@ NXTEST(save2_folder_made_again_is_complete_while_the_commit_waits) {
 
 // The folder was deleted and made again by the marker, then the staged file is taken: "untouched" is decided by the folder that M made.
 NXTEST(save3_lost_file_after_a_folder_was_made_again) {
+    Impatient quick;
     TempDir t("r3a");
     const stdfs::path root = t.p / "save";
     {
@@ -2221,6 +2237,7 @@ NXTEST(save3_lost_file_after_a_folder_was_made_again) {
 
 // The deletion of a folder stopped half way (one of its files is held), then the staged file is taken.
 NXTEST(save3_lost_file_after_half_a_folder_was_deleted) {
+    Impatient quick;
     TempDir t("r3a2");
     const stdfs::path root = t.p / "save";
     {
@@ -2252,6 +2269,7 @@ NXTEST(save3_lost_file_after_half_a_folder_was_deleted) {
 
 // A commit that waited is finished, but the work folder holds a file of another program: the old deletions run again over the new files.
 NXTEST(save3_foreign_file_in_the_work_folder) {
+    Impatient quick;
     for (int how = 0; how < 2; ++how) {          // 0: the game commits again, 1: the game writes something else first
         TempDir t(how ? "r3b1" : "r3b0");
         const stdfs::path root = t.p / "save";
@@ -2280,6 +2298,7 @@ NXTEST(save3_foreign_file_in_the_work_folder) {
 
 // The marker is deleted by another program after a part was applied, and the commit had a deletion.
 NXTEST(save3_marker_deleted_after_a_part_with_a_deletion) {
+    Impatient quick;
     TempDir t("r3b2");
     const stdfs::path root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2303,6 +2322,7 @@ NXTEST(save3_marker_deleted_after_a_part_with_a_deletion) {
 
 // Write a new file, delete the old one, rename; the staged file is held, then taken.
 NXTEST(save3_replaced_by_rename_then_staged_file_taken) {
+    Impatient quick;
     TempDir t("r3c");
     const stdfs::path root = t.p / "save";
     {
@@ -2348,6 +2368,7 @@ NXTEST(save3_commit_asked_again_after_the_changes_were_dropped) {
 
 // The commit waits, the rest is lost, and the next change (not the next commit) finds out.
 NXTEST(save3_loss_found_by_a_change_is_told) {
+    Impatient quick;
     TempDir t("r3e");
     const stdfs::path root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2370,6 +2391,7 @@ NXTEST(save3_loss_found_by_a_change_is_told) {
 
 // A second mount (read only) refuses the marker; the writer then commits again.
 NXTEST(save3_reader_refuses_the_marker_and_the_writer_is_told) {
+    Impatient quick;
     TempDir t("r3f");
     const stdfs::path root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2426,6 +2448,7 @@ NXTEST(save3_brief_byte_lock_on_the_staged_file) {
 
 // The first staged file has the same contents as the committed one and is taken before anything was applied: the deletions are skipped.
 NXTEST(save3_unchanged_file_lost_before_the_deletions) {
+    Impatient quick;
     TempDir t("r3j");
     const stdfs::path root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2650,11 +2673,6 @@ unsigned fuzz_seed() {                   // NXRT_SAVE_FUZZ_SEED: other histories
     return s ? 100000u * static_cast<unsigned>(std::atoi(s)) : 0u;
 }
 
-struct Impatient {                       // busy files are tried once: the random cases get through many more histories
-    Impatient() { Volume::set_patience_for_tests(0); }
-    ~Impatient() { Volume::set_patience_for_tests(20); }
-};
-
 }  // namespace
 
 // A marker describes the finished state. Applied up to any step (a kill, also in the middle of a deletion), then as a whole, then once more: it always
@@ -2841,6 +2859,7 @@ NXTEST(save3_damaged_marker_is_written_again) {
 
 // A commit that only deletes, and its marker is deleted before the file goes: nobody can tell any more whether it was finished, so it is not a success.
 NXTEST(save3_deletion_that_did_not_happen_is_told) {
+    Impatient quick;
     TempDir t("r3_deletion");
     const auto root = t.p / "save";
     Volume v(root.string(), true, false, 0);
@@ -2860,6 +2879,7 @@ NXTEST(save3_deletion_that_did_not_happen_is_told) {
 
 // Two mounts of one process use the same work folder. The older one is late: what the newer one has staged is not its business.
 NXTEST(save3_older_mount_leaves_the_newer_one_alone) {
+    Impatient quick;
     TempDir t("r3_two");
     const auto root = t.p / "save";
     Volume late(root.string(), true, false, 0);
@@ -2889,6 +2909,7 @@ NXTEST(save3_older_mount_leaves_the_newer_one_alone) {
 
 // The save folder is a link to another drive (NXRT_OTHER_DRIVE names a folder there): a move between drives is a copy.
 NXTEST(save3_save_folder_on_another_drive) {
+    Impatient quick;
     const char* other = std::getenv("NXRT_OTHER_DRIVE");
     if (!other) {
         nxtest::skip("NXRT_OTHER_DRIVE not set (a folder on another drive)");
