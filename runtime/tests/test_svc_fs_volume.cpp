@@ -3163,65 +3163,98 @@ NXTEST(save4_file_that_did_not_open_then_commit) {
     CHECK_EQ(a, b);
 }
 
+namespace {
+
+constexpr DWORD kShareModes[] = {0, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SHARE_DELETE};
+
+// A save, and the place in it that another program holds for 250 ms.
+struct Held {
+    TempDir t;
+    std::string where, want, result;
+    DWORD share;
+    std::unique_ptr<Volume> v;
+    stdfs::path path;
+    bool was_held = false;
+    ULONGLONG ms = 0;
+    Held(const char* name, std::string place, DWORD mode) : t(name), where(std::move(place)), share(mode) {}
+};
+
+// All of them at the same time: they only wait.
+template <class F>
+void side_by_side(std::vector<std::unique_ptr<Held>>& all, F&& act) {
+    std::vector<std::thread> threads;
+    for (auto& p : all)
+        threads.emplace_back([&act, p = p.get()] {
+            OtherProgram other(p->path, p->share);
+            p->was_held = other.ok();
+            std::thread release([&] { Sleep(250); other.close(); });
+            const ULONGLONG t0 = GetTickCount64();
+            act(*p);
+            p->ms = GetTickCount64() - t0;
+            release.join();
+        });
+    for (auto& one : threads) one.join();
+}
+
+}  // namespace
+
 // A program holds a folder or file of the save that commit() needs for a moment, at every place: a commit waits for it like for the others.
 NXTEST(save4_brief_hold_on_every_place_while_saving) {
-    int n = 0, wrong = 0;
+    std::vector<std::unique_ptr<Held>> all;
     for (const char* where : {"work", "work/000", "work/000/Auto", "save", "save/000", "save/000/Auto", "", "journal"})
-        for (const DWORD share : {DWORD{0}, DWORD{FILE_SHARE_READ}, DWORD{FILE_SHARE_WRITE}, DWORD{FILE_SHARE_READ | FILE_SHARE_WRITE}, DWORD{FILE_SHARE_DELETE}}) {
-            TempDir t(("r4c_brief" + std::to_string(n++)).c_str());
-            const auto root = t.p / "save";
-            Volume v(root.string(), true, false, 0);
-            first_pair(v, "old");
-            for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(v, p, "new", false));
-            std::string w = where;
+        for (const DWORD share : kShareModes) {
+            auto p = std::make_unique<Held>(("r4c_brief" + std::to_string(all.size())).c_str(), where, share);
+            const auto root = p->t.p / "save";
+            p->v = std::make_unique<Volume>(root.string(), true, false, 0);
+            first_pair(*p->v, "old");
+            for (const char* f : {"/000/Auto", "/000/Global"}) REQUIRE(put(*p->v, f, "new", false));
+            const std::string w = where;
             std::string journal = own_work(root).string();           // the name that this round's journal gets
             journal.replace(journal.rfind(".work."), 6, ".journal.");
             if (w == "journal") std::ofstream(journal) << "left behind by a commit that failed";
-            const stdfs::path held = w == "journal" ? stdfs::path(journal) : w.rfind("work", 0) == 0 ? stdfs::path(own_work(root).string() + w.substr(4)) : t.p / w;
-            OtherProgram other(held, share);
-            REQUIRE(other.ok());
-            std::thread release([&] { Sleep(250); other.close(); });
-            const ULONGLONG t0 = GetTickCount64();
-            const uint32_t r = v.commit();
-            const ULONGLONG ms = GetTickCount64() - t0;
-            release.join();
-            if (r) {
-                ++wrong;
-                std::printf("    %s held for 250 ms with share mode %lu: commit 0x%x after %llu ms\n", where, share, r, ms);
-            }
+            p->path = w == "journal" ? stdfs::path(journal) : w.rfind("work", 0) == 0 ? stdfs::path(own_work(root).string() + w.substr(4)) : p->t.p / w;
+            all.push_back(std::move(p));
         }
+    side_by_side(all, [](Held& p) { p.result = p.v->commit() ? "the commit fails" : "saved"; });
+    int wrong = 0;
+    for (const auto& p : all)
+        if (!p->was_held || p->result != "saved") {
+            ++wrong;
+            std::printf("    %s held for 250 ms with share mode %lu (%s): %s after %llu ms\n", p->where.c_str(), p->share, yes(p->was_held), p->result.c_str(), p->ms);
+        }
+    std::printf("    %zu places and share modes\n", all.size());
     CHECK_EQ(wrong, 0);
 }
 
 // The same for the mount and for opening the files.
 NXTEST(save4_brief_hold_on_every_place_while_mounting) {
-    int n = 0, wrong = 0;
+    std::vector<std::unique_ptr<Held>> all;
     for (const char* where : {"work", "work/000", "work/000/Auto", "save", "save/000", "save/000/Auto", "", "commit"})
-        for (const DWORD share : {DWORD{0}, DWORD{FILE_SHARE_READ}, DWORD{FILE_SHARE_WRITE}, DWORD{FILE_SHARE_READ | FILE_SHARE_WRITE}, DWORD{FILE_SHARE_DELETE}})
+        for (const DWORD share : kShareModes)
             for (const bool waits : {false, true}) {
-                TempDir t(("r4c_mount" + std::to_string(n++)).c_str());
-                const auto root = t.p / "save";
-                auto v = std::make_unique<Volume>(root.string(), true, false, 0);
-                first_pair(*v, "old");
-                for (const char* p : {"/000/Auto", "/000/Global"}) REQUIRE(put(*v, p, "new", false));
-                if (waits) killed_while_saving(std::move(v), 1);
                 const std::string w = where;
                 if (w == "commit" && !waits) continue;
-                const stdfs::path held = w == "commit" ? stdfs::path(root.string() + ".commit") : w.rfind("work", 0) == 0 ? stdfs::path(own_work(root).string() + w.substr(4)) : t.p / w;
-                OtherProgram other(held, share);
-                REQUIRE(other.ok());
-                std::thread release([&] { Sleep(250); other.close(); });
-                const ULONGLONG t0 = GetTickCount64();
-                Volume next(root.string(), true, false, 0);
-                const std::string a = next.ok() ? read_all(next, "/000/Auto") : "<no mount>";
-                const ULONGLONG ms = GetTickCount64() - t0;
-                release.join();
-                if (a != (waits ? "new" : "old")) {
-                    ++wrong;
-                    std::printf("    %s held for 250 ms with share mode %lu%s: Auto is %s after %llu ms\n", where, share, waits ? ", a commit waits" : "", a.c_str(), ms);
-                }
-                if (v) v.reset();
+                auto p = std::make_unique<Held>(("r4c_mount" + std::to_string(all.size())).c_str(), w + (waits ? " beside a commit that waits" : ""), share);
+                const auto root = p->t.p / "save";
+                p->v = std::make_unique<Volume>(root.string(), true, false, 0);
+                first_pair(*p->v, "old");
+                for (const char* f : {"/000/Auto", "/000/Global"}) REQUIRE(put(*p->v, f, "new", false));
+                p->path = w == "commit" ? stdfs::path(root.string() + ".commit") : w.rfind("work", 0) == 0 ? stdfs::path(own_work(root).string() + w.substr(4)) : p->t.p / w;
+                if (waits) killed_while_saving(std::move(p->v), 1);
+                p->want = waits ? "new" : "old";
+                all.push_back(std::move(p));
             }
+    side_by_side(all, [](Held& p) {
+        Volume next((p.t.p / "save").string(), true, false, 0);
+        p.result = next.ok() ? read_all(next, "/000/Auto") : "<no mount>";
+    });
+    int wrong = 0;
+    for (const auto& p : all)
+        if (!p->was_held || p->result != p->want) {
+            ++wrong;
+            std::printf("    %s held for 250 ms with share mode %lu (%s): Auto is %s after %llu ms\n", p->where.c_str(), p->share, yes(p->was_held), p->result.c_str(), p->ms);
+        }
+    std::printf("    %zu places and share modes\n", all.size());
     CHECK_EQ(wrong, 0);
 }
 
@@ -3339,7 +3372,7 @@ void two_games(bool locked) {
     SetSecurityDescriptorDacl(&sd, TRUE, reinterpret_cast<ACL*>(acl), FALSE);
     SECURITY_ATTRIBUTES sa{sizeof sa, &sd, FALSE};
     HANDLE shut = locked ? nullptr : CreateMutexW(&sa, FALSE, name);
-    const int ms = stress() ? 45000 : 12000;
+    const int ms = stress() ? 45000 : 6000;
     HANDLE games[2];
     for (int i = 0; i < 2; ++i) {
         games[i] = start_child("save4_second_game \"" + root.string() + "\" " + (i ? "B" : "A") + " " + std::to_string(ms));
