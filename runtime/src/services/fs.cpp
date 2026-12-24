@@ -64,7 +64,6 @@ struct FsState {
     std::shared_ptr<fs::RomfsImage> rom;
     bool rom_failed = false;
     std::map<uint64_t, std::shared_ptr<fs::RomfsImage>> aoc_rom;   // add-on content data id -> its RomFS image
-    std::map<std::string, std::weak_ptr<Volume>> saves;   // key -> open volume (one at a time per save)
     std::map<uint64_t, std::string> ids;                  // SaveDataId -> key, for the commands that name a save by id
 };
 FsState& st() {
@@ -215,19 +214,14 @@ uint32_t delete_save(const std::string& key) {
     if (const uint32_t r = Volume::destroy(root_of(key).string())) return r;
     std::error_code ec;
     stdfs::remove(meta_of(key), ec);          // without the folder it says nothing, and the next save of this name writes its own
-    st().saves.erase(key);
     return 0;
 }
 
 std::shared_ptr<Volume> open_save_volume(const std::string& key, bool read_only) {
     std::lock_guard<std::mutex> lk(st().mu);
-    auto it = st().saves.find(key);
-    if (!read_only && it != st().saves.end())
-        if (auto v = it->second.lock()) return v;
     const SaveMeta m = read_meta(key);
     auto v = std::make_shared<Volume>(root_of(key).string(), true, read_only, static_cast<uint64_t>(m.size));
     if (!v->ok()) return nullptr;
-    if (!read_only) st().saves[key] = v;
     st().ids[save_id_of(key)] = key;
     return v;
 }
@@ -393,14 +387,9 @@ std::shared_ptr<Service> make_filesystem(std::shared_ptr<Volume> v, std::string 
                 bool readable = !failed && size > 0 && size <= kMaxGuardedSaveBytes;
                 if (readable) {
                     bytes.resize(static_cast<size_t>(size));
-                    // Another program can lock the file's bytes for a moment.
-                    for (int i = 0; i <= 20; ++i) {
-                        if (i) Sleep(50);
-                        uint64_t got = 0;
-                        failed = f->read(0, bytes.data(), bytes.size(), &got);
-                        if (!failed && got != bytes.size()) failed = fs::rc::kGenericFailure;
-                        if (!failed) break;
-                    }
+                    uint64_t got = 0;
+                    failed = f->read(0, bytes.data(), bytes.size(), &got);        // it waits for a program that locks the bytes for a moment
+                    if (!failed && got != bytes.size()) failed = fs::rc::kGenericFailure;
                 }
                 if (failed) {
                     // Not the same as damaged: told that there is no autosave, the game would start without it and save over it.
@@ -652,6 +641,10 @@ void collect_saves(std::vector<std::string>* keys) {
     std::error_code ec;
     const stdfs::path base = stdfs::u8path(save_dir());
     for (stdfs::recursive_directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) {
+        // Not into a save or its work folder: one that another program holds would end the list.
+        std::error_code e2;
+        const std::string name = it->path().string();
+        if (name.find(".work.") != std::string::npos || stdfs::exists(stdfs::path(name + ".meta"), e2)) it.disable_recursion_pending();
         if (it->path().extension() != ".meta") continue;
         const auto u8rel = it->path().lexically_relative(base).generic_u8string();
         std::string rel(u8rel.begin(), u8rel.end());
@@ -728,7 +721,7 @@ uint32_t open_save(uint8_t space, const SaveAttr& a, bool read_only, std::shared
         if (hi == p.user_uid_hi && lo == p.user_uid_lo) {
             NXLOG_I("fs", "OpenSaveDataFileSystem %s: creating the account save data of the starting user at '%s' (000 has %zu files); the game starts with no progress",
                     key.c_str(), root_s.c_str(), existing_files);
-            fsapi::ensure_account_save(hi, lo, nullptr);
+            if (const uint32_t r = fsapi::ensure_account_save(hi, lo, nullptr)) return r;      // the drive is gone: that is not "no save data"
         }
     }
     if (!save_exists(key)) {
@@ -950,7 +943,6 @@ void fs_reset() {
     st().rom.reset();
     st().rom_failed = false;
     st().aoc_rom.clear();
-    st().saves.clear();
     st().ids.clear();
 }
 
