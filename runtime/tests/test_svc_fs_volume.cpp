@@ -2811,7 +2811,11 @@ NXTEST(save3_random_interference_never_mixes_a_save) {
                 if (what == 4) {
                     trace += decided ? " kill" : " kill(undecided)";
                     ++restarts;
-                    if (rng() % 2) v.reset(); else v.release();
+                    if (rng() % 2) v.reset();
+                    else {
+                        (void)v.release();
+                        held_work = held_work || !decided;      // the folder of a killed process goes at a start with another process id
+                    }
                     v = std::make_unique<Volume>(root.string(), true, false, 0);
                     if (!v->ok()) { problem = "does not open after a restart"; break; }
                     const HostTree disk = host_tree(root);
