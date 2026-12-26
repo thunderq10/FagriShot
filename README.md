@@ -9,7 +9,7 @@ FagriShot runs the game from the files of your own copy and puts all of its text
 
 The launcher is available in Arabic and English, with a mods page and settings for 4K, 60 and 120 FPS.
 
-**[Download FagriShot 0.5.0 for Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [What's new](https://github.com/thunderq10/FagriShot/releases/latest)
+**[Download FagriShot 0.6.0 for Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [What's new](https://github.com/thunderq10/FagriShot/releases/latest)
 
 ![The FagriShot launcher in English, ready to play](https://raw.githubusercontent.com/thunderq10/FagriShot/master/docs/images/launcher-en.png)
 
@@ -24,7 +24,11 @@ After that, you just open the launcher and click **Play**. Leave the two game fo
 
 You can play with a controller or the keyboard. The keys are listed under **Game setup**. The launcher follows the language of Windows, and you can switch it in the side bar.
 
-**Updating from an older version?** Extract the new one into its own folder and open its launcher. Your saves, settings and mods are kept. Version 0.5.0 has a new engine, so click **Build game code** once more.
+### Updating
+
+FagriShot updates itself. When a new version is out, an **Update** button appears in the launcher. One click downloads and installs it, and FagriShot opens again. Your saves, settings, mods and game files stay as they are.
+
+Versions before 0.6.0 can't do this yet. Extract the new version into its own folder once and open its launcher. If you come from a version before 0.5.0, also click **Build game code** once more.
 
 ### What you need
 
@@ -56,7 +60,7 @@ Ray-traced reflections are experimental and off by default. They need a graphics
 <details>
 <summary><b>Setting up NVIDIA DLSS</b></summary>
 
-You need an RTX card and four files from NVIDIA. DLSS was tested with an earlier version, but not yet with 0.5.0.
+You need an RTX card and four files from NVIDIA. DLSS was last tested with version 0.3.0.
 
 1. Download the [Streamline 2.14.16 SDK](https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip).
 2. From its `bin/x64` folder, copy `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` into `upscalers/streamline` next to `FagriShotLauncher.exe`.
@@ -66,7 +70,7 @@ You need an RTX card and four files from NVIDIA. DLSS was tested with an earlier
 
 ## What goes online
 
-The game itself never goes online. The launcher only does when you click **Check for updates** (GitHub) or **Find mods** (GameBanana), and it sends nothing about you or your game.
+The game itself never goes online. When the launcher opens, it asks GitHub whether there is a newer version. You can switch that off under **About**. It goes online for anything else only when you click it: an update from GitHub, or **Find mods** on GameBanana. It sends nothing about you or your game.
 
 ## About
 
