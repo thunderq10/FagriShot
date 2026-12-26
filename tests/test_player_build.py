@@ -82,6 +82,29 @@ class PortableBuild(unittest.TestCase):
         player.verify_player_runtime(json.loads(self.stamp.read_bytes()))
         self.assertEqual(inspect_exefs(self.original), self.input)
 
+    def test_what_a_stopped_build_left_behind_does_not_block_the_next(self):
+        self.build()
+        prepared, game = self.stamp.parent / "prepared-exefs", self.exe.parent
+        (prepared / "tmp1a2b3c4d").write_bytes(b"half a module")
+        (prepared / "folder").mkdir()
+        (game / ".installing-x").write_bytes(b"half a game")
+        self.stamp.unlink()
+        self.build()
+        self.assertEqual(inspect_exefs(prepared)["exefs"], self.input["exefs"])
+        self.assertFalse((game / ".installing-x").exists())
+
+    def test_an_open_copy_of_the_launcher_does_not_stop_the_new_version(self):
+        self.build()
+        copy, locator = self.exe.parent / "FagriShotLauncher.exe", self.exe.parent / "player-root.txt"
+        self.resources["FagriShotLauncher.exe"] = b"newer launcher"
+        self.write_package()
+        locator.write_text("elsewhere", encoding="utf-8")
+        with copy.open("rb"):
+            player.open_player_build(self.root / "settings")
+            self.assertEqual((copy.read_bytes(), locator.read_text("utf-8")), (b"launcher", str(self.root)))
+        player.open_player_build(self.root / "settings")
+        self.assertEqual(copy.read_bytes(), b"newer launcher")
+
     def test_compiler_change_gets_new_workspace_but_frontend_change_reuses_link(self):
         self.build()
         old_stage = self.stage

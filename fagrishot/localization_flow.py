@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 import ctypes as C
 from functools import lru_cache
+import re
 import unicodedata
 
 from .arabic_font import ARABIC_SCRIPT, _icu, visual_text
@@ -12,6 +13,8 @@ from .localization import LocalizationError, Message, _choice_texts
 _COLOR = bytes.fromhex("0e000003000200")
 _RESET = _COLOR + b"\xff\x00"
 _OBJECT = "\ufffc"
+# Values joined by / or : are a date, a time or a score.
+_JOINED = re.compile(f"[{_OBJECT}0-9]+(?:[/:][{_OBJECT}0-9]+)+")
 # Names and zero-parameter layouts come from the owned Msg/USen/Msg.msbp
 # Localize group, indices 1, 2, 4, 5. Arabic letters do not change case,
 # but substituted character names and Latin identifiers may do so.
@@ -87,7 +90,8 @@ def _mapped_line(chars):
     """Shape the whole logical line and map every visual UTF-16 glyph back to its original atom/style."""
     if not chars:
         return []
-    text = "".join(x[0] for x in chars)
+    # ICU sees them as the digits they will be, and keeps their order as in a written 12/25.
+    text = _JOINED.sub(lambda m: m[0].replace(_OBJECT, "0"), "".join(x[0] for x in chars))
     if any(ord(c) > 65535 or unicodedata.bidirectional(c) in
            ("LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI") for c in text):
         raise LocalizationError("This inline Arabic line needs an explicit layout.")

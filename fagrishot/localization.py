@@ -6,10 +6,13 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+import secrets
 import stat
 import struct
 import tempfile
+
+from .mod_files import delete
+from .storage import move
 
 
 MAX_RESOURCE = 32 * 1024 * 1024
@@ -324,7 +327,9 @@ def write_override_tables(romfs, output_romfs, tables, *, prepare_entries=None, 
     destination = _ordinary(message_dir, True) / "USen"
     if os.path.lexists(destination):
         raise LocalizationError("The output already contains a USen directory. Build a fresh private overlay.")
-    stage = Path(tempfile.mkdtemp(prefix=".msbt-", dir=message_dir))
+    # Not mkdtemp: its folders have rights of their own, and this one stays under another name (see building in arabic.py).
+    stage = message_dir / (".msbt-" + secrets.token_hex(4))
+    stage.mkdir()
     try:
         changed = 0
         compressor = zstandard.ZstdCompressor(level=9)
@@ -338,11 +343,11 @@ def write_override_tables(romfs, output_romfs, tables, *, prepare_entries=None, 
             if include_unchanged or patched != table.raw:
                 (stage / name).write_bytes(compressor.compress(patched))
                 changed += 1
-        stage.rename(destination)
+        move(stage, destination)
         return changed
     finally:
         if stage.exists():
-            shutil.rmtree(stage)
+            delete(stage)
 
 
 def write_catalog(romfs, output):

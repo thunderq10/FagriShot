@@ -11,7 +11,7 @@ import sys
 import uuid
 from contextlib import contextmanager
 
-from .storage import write_json
+from .storage import move, write_json
 
 ID = re.compile(r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}")
 KEEP = 10
@@ -23,6 +23,15 @@ def ordinary(path):
         raise ValueError("A save or backup contains a link. Use an ordinary local save directory.")
     if not (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode)):
         raise ValueError("Unrecognized file type in the save tree.")
+
+
+def _remove(folder):
+    """Delete a tree of ours. Saves can be write-protected, and their copies then are as well."""
+    def writable(function, path, error):
+        os.chmod(path, stat.S_IWRITE)
+        function(path)
+
+    shutil.rmtree(folder, onexc=writable)
 
 
 def inventory(root):
@@ -71,10 +80,23 @@ def _prune(dirs):
                 if {item.name for item in backup.iterdir()} != {"data", "snapshot.json"}:
                     print(f"Preserved backup {key} because it contains additional files.", file=sys.stderr)
                     continue
-                shutil.rmtree(backup)
+                _remove(backup)
         except (ValueError, OSError):
             # A damaged, locked or foreign directory must not evict a recoverable snapshot.
             print(f"Could not verify or prune backup {key}. Inspect it before removing any files.", file=sys.stderr)
+
+
+def _new_id(dirs):
+    """The present time, but later than every backup there is. With a clock that once ran ahead, a new backup would count as the oldest."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    for key in reversed(list_backups(dirs)):
+        try:
+            latest = datetime.datetime.strptime(key[:21], "%Y%m%dT%H%M%S%f").replace(tzinfo=datetime.timezone.utc)
+            now = max(now, latest + datetime.timedelta(microseconds=1))
+            break
+        except (ValueError, OverflowError):
+            continue            # No date at all, such as a 13th month.
+    return now.strftime("%Y%m%dT%H%M%S%fZ-") + uuid.uuid4().hex[:8]
 
 
 def snapshot(dirs, *, apply_retention=True, reuse_latest=False):
@@ -96,16 +118,16 @@ def snapshot(dirs, *, apply_retention=True, reuse_latest=False):
             except (OSError, ValueError):
                 # An unreadable or damaged backup cannot cover the current save.
                 pass
-    key = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ-") + uuid.uuid4().hex[:8]
+    key = _new_id(dirs)
     temp = backups / ("pending-" + key)
     temp.mkdir()
     try:
         files = checked_copy(saves, temp / "data")
         write_json(temp / "snapshot.json", {"schema": 1, "product": "FagriShot", "id": key, "files": files})
-        temp.rename(backups / key)
+        move(temp, backups / key)
     finally:
         if temp.exists():
-            shutil.rmtree(temp)
+            _remove(temp)
     if apply_retention:
         _prune(dirs)
     return key
@@ -131,7 +153,26 @@ def _staged_restore(backup, expected, saves):
         yield incoming
     finally:
         if incoming.exists():
-            shutil.rmtree(incoming)
+            _remove(incoming)
+
+
+def _clear_empty(saves):
+    """Every command creates an empty saves folder when there is none. That is not a restored tree: a backup is never empty."""
+    if saves.exists():
+        ordinary(saves)
+        if saves.is_dir() and not any(saves.iterdir()):
+            saves.rmdir()
+
+
+def _publish(tree, saves):
+    """Put a complete save tree in its place, even if another command creates the empty folder just then."""
+    for attempt in range(100):
+        _clear_empty(saves)
+        try:
+            return move(tree, saves)
+        except FileExistsError:
+            if attempt == 99:
+                raise
 
 
 def recover(dirs):
@@ -145,6 +186,7 @@ def recover(dirs):
     if not isinstance(key, str) or not ID.fullmatch(key):
         raise ValueError("The restore journal is invalid. Existing save trees have been preserved.")
     old = saves.with_name(".saves-before-restore")
+    _clear_empty(saves)
     had_old, had_saves = old.exists(), saves.exists()
     if had_old or not had_saves:
         ordinary(dirs["backups"])
@@ -156,16 +198,16 @@ def recover(dirs):
         if not had_saves:
             if remaining != expected:
                 raise ValueError("Previous saves differ from the verified snapshot. The recovery copies are retained.")
-            old.rename(saves)
+            _publish(old, saves)
         else:
             ordinary(saves)
             if not saves.is_dir() or not remaining.items() <= expected.items():
                 raise ValueError("Previous saves changed during recovery. Both copies are retained.")
             # Cleanup can have stopped halfway. Every remaining entry still has a verified copy.
-            shutil.rmtree(old)
+            _remove(old)
     elif not had_saves:
         with _staged_restore(backup, expected, saves) as incoming:
-            incoming.rename(saves)
+            _publish(incoming, saves)
     journal.unlink()
 
 
@@ -186,11 +228,11 @@ def restore(dirs, key):
         previous = snapshot(dirs, apply_retention=False)
         if previous:
             write_json(saves.with_name(".fagrishot-restore.json"), {"previous": previous})
-            saves.rename(old)
+            move(saves, old)
         elif saves.exists():
             saves.rmdir()  # only an empty tree can be removed
         try:
-            temp.rename(saves)
+            _publish(temp, saves)
         except OSError:
             recover(dirs)
             raise

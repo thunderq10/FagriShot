@@ -201,6 +201,8 @@ def _verified_romfs(root, cache, refresh):
         record = read_verified(cache, b"romfs")
         if isinstance(record, dict) and record.get("stamp") == stamp:
             return record["tree"]
+    if cache is not None and stamp is None:
+        print("RomFS is not on a local NTFS drive, so FagriShot has to read all of it at every start. On an NTFS drive of this PC that takes a moment.", flush=True)
     tree, single_links = _romfs_tree(root)
     if stamp and single_links:
         if directory_stamp(root) != stamp:
@@ -254,7 +256,7 @@ def inspect_exefs(exefs):
     """Fingerprint every ExeFS entry and inventory root NSO0 modules and main.npdm."""
     root = _resolved_root(_plain_path(exefs, "ExeFS", directory=True), "ExeFS")
     _plain_path(root / "main", "ExeFS main")
-    modules = {}
+    modules, others = {}, []
     program = None
 
     def inspect_entry(name):
@@ -267,15 +269,19 @@ def inspect_exefs(exefs):
             if name == "main" or head[:4] == b"NSO0":
                 modules[name] = _module(head, size)
                 return modules[name]
+            others.append(name)
             return None
 
-        return read if "/" not in name else None
+        if "/" in name:
+            others.append(name)
+            return None
+        return read
 
     try:
         tree = _tree(root, "ExeFS", inspect_entry)
     except (OSError, UnicodeError):
         raise InputError("Could not read all ExeFS entries. Check extraction, file permissions and filenames.") from None
-    return {"schema": 1, "program": program, "modules": modules, "exefs": tree}
+    return {"schema": 1, "program": program, "modules": modules, "exefs": tree, "exefs_others": sorted(others)}
 
 
 def _cnmt(path, kind):
@@ -412,6 +418,12 @@ def check_support(inventory, manifest_path):
                 and record["base_cnmt_sha256"] == (base and base["sha256"])
                 and record["update_cnmt_sha256"] == (update and update["sha256"])):
             return record
+    if others := inventory.get("exefs_others"):
+        raise InputError(f"The ExeFS folder contains files that are not part of the game: {', '.join(others[:5])}. Remove them, then try again.")
+    expected = _TRIAL_FILE_COUNTS.get((candidate["program_id"], candidate["update_version"]))
+    if expected and inventory["romfs"]["files"] != expected:
+        raise InputError(f"The RomFS folder contains {inventory['romfs']['files']} files instead of {expected}. Extract it again with the update merged in. "
+                         "Hidden files such as desktop.ini count as well and have to be removed.")
     raise InputError(f"ExeFS matches {candidate['version']}. This RomFS and metadata combination has no verified "
                      "FagriShot pairing. Keep the inventory and check the content from the matching base and update.")
 

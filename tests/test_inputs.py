@@ -152,8 +152,14 @@ class GameInputs(unittest.TestCase):
             check_support(moved, path)
         (self.rom / "new name").rename(self.rom / "private-title-name")
         (self.exe / "extra metadata").write_bytes(b"different effective ExeFS")
-        with self.assertRaisesRegex(InputError, "no verified"):
+        with self.assertRaisesRegex(InputError, "not part of the game: extra metadata. Remove them"):
             check_support(inspect_inputs(self.exe, self.rom, base_cnmt=self.base, update_cnmt=self.update), path)
+        (self.exe / "extra metadata").unlink()
+        files = self.inventory["romfs"]["files"]
+        with patch.dict(inputs._TRIAL_FILE_COUNTS, {(self.candidate["program_id"], self.candidate["update_version"]): files}):
+            (self.rom / "desktop.ini").write_bytes(b"from Explorer")
+            with self.assertRaisesRegex(InputError, f"contains {files + 1} files instead of {files}.*desktop.ini"):
+                check_support(inspect_inputs(self.exe, self.rom, base_cnmt=self.base, update_cnmt=self.update), path)
 
     def test_paired_metadata_checked(self):
         self.base.write_bytes(cnmt(application=1))

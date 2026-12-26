@@ -1,6 +1,9 @@
+import os
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from fagrishot.graphics import Ini, STREAMLINE, preferences
 from fagrishot.storage import build_lock
@@ -31,6 +34,22 @@ class GraphicsPreferences(unittest.TestCase):
         self.graphics(scale="1.0")
         self.assertEqual((self.graphics()["scale"], self.graphics()["fixed_render"]), ("1.0", ""))
         self.assertEqual(Ini(self.ini).get("fefw", "fps120"), "0")
+
+    def test_a_file_of_an_older_editor_is_read_and_becomes_utf8(self):
+        text = "; g\u00fcnstig\r\n[fefw]\r\noutput = 1440p\r\n"
+        for encoding in ("cp1252", "utf-16", "utf-8-sig"):
+            with self.subTest(encoding):
+                self.ini.write_bytes(text.encode(encoding))
+                self.assertEqual(self.graphics(fps="60")["output"], "1440p")
+                self.assertIn("g\u00fcnstig" if encoding != "cp1252" or os.name == "nt" else "g", self.ini.read_text("utf-8"))
+
+    def test_a_write_protected_file_is_named(self):
+        self.ini.write_text("[fefw]\n", encoding="utf-8")
+        os.chmod(self.ini, stat.S_IREAD)
+        self.addCleanup(os.chmod, self.ini, stat.S_IWRITE)
+        with patch("fagrishot.storage.time.sleep"), self.assertRaisesRegex(ValueError, r"cannot write .*fefw\.ini\. Remove its write protection"):
+            self.graphics(fps="60")
+        self.assertEqual([p.name for p in self.settings.iterdir() if p.suffix != ".lock"], ["fefw.ini"])
 
     def test_window_mode_is_kept_with_the_controls_of_the_game(self):
         # A new player has no controls.ini yet: the launcher shows what the game will do, its own default.

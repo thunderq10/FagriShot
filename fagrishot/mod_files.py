@@ -48,6 +48,10 @@ def folder_name(text):
 
 # ---- what is refused ---------------------------------------------------------------------------------------------------
 
+class CannotUnpack(ValueError):
+    """Another program may still be able to open the archive."""
+
+
 def unsafe(name):
     return name in ("", ".", "..") or bool(UNSAFE.search(name) or RESERVED.fullmatch(name)) or name[-1] in " ."
 
@@ -78,9 +82,18 @@ def usage(folder):
 
 
 def refuse_links(folder):
-    for base, inside, names in os.walk(long_form(folder)):
-        if any(is_link(Path(base, name)) for name in [*inside, *names]):
-            raise linked()
+    waiting = [long_form(folder)]
+    while waiting:
+        try:
+            with os.scandir(waiting.pop()) as entries:
+                for entry in entries:
+                    # The listing says what is a link. Asking Windows about every file takes seconds for a large mod, at each Play.
+                    if entry.is_symlink() or entry.is_junction():
+                        raise linked()
+                    if entry.is_dir(follow_symlinks=False):
+                        waiting.append(entry.path)
+        except OSError:
+            continue
 
 
 def check_tree(folder):
@@ -127,7 +140,7 @@ def unpack_zip(source, folder):
             raise too_large()
         for member in members:
             if member.flag_bits & 1:
-                raise ValueError("The archive is protected with a password. Unpack it yourself, then choose Add folder.")
+                raise CannotUnpack("The archive is protected with a password. Unpack it yourself, then choose Add folder.")
             if stat.S_ISLNK(member.external_attr >> 16):
                 raise linked()
             parts = member_parts(member.filename)
@@ -145,14 +158,18 @@ def unpack_zip(source, folder):
 
 
 def unpack_other(source, folder):
-    """.7z and .rar through Windows' own tar, which keeps every file below the folder it unpacks into."""
+    """.7z and .rar through Windows' own tar, which keeps every file below the folder it unpacks into.
+
+    tar cannot open a path with characters outside the code page of this Windows, such as an Arabic user name on an English
+    one. That is why it reads the archive as its input and starts in the folder.
+    """
     tool = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "tar.exe"
     advice = "Unpack it yourself, then choose Add folder."
     if not tool.is_file():
-        raise ValueError(f"This version of Windows cannot unpack {source.suffix} files. {advice}")
-    with tempfile.TemporaryFile() as errors:
-        process = subprocess.Popen([tool, "-xf", source, "-C", folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                   stderr=errors, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        raise CannotUnpack(f"This version of Windows cannot unpack {source.suffix} files. {advice}")
+    with source.open("rb") as packed, tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen([tool, "-xf", "-"], cwd=folder, stdin=packed, stdout=subprocess.DEVNULL, stderr=errors,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             while process.poll() is None:
                 time.sleep(0.25)
@@ -165,11 +182,12 @@ def unpack_other(source, folder):
                 process.wait()
         if process.returncode:
             errors.seek(0)
-            reason = errors.read(2000).decode("utf-8", "replace").strip().splitlines()
-            raise ValueError(f"Windows could not unpack {source.name}. {advice}" + (f" ({reason[-1]})" if reason else ""))
+            # The last line only says that there were errors.
+            reason = [line for line in errors.read(2000).decode("utf-8", "replace").strip().splitlines() if "Error exit delayed" not in line]
+            raise CannotUnpack(f"Windows could not unpack {source.name}. {advice}" + (f" ({reason[0]})" if reason else ""))
     if not usage(folder)[0]:
         # tar also ends without an error on some damaged archives.
-        raise ValueError(f"Windows found no files in {source.name}. {advice}")
+        raise CannotUnpack(f"Windows found no files in {source.name}. {advice}")
 
 
 def copy_folder(source, folder):
@@ -178,7 +196,17 @@ def copy_folder(source, folder):
     count, size = usage(source)
     if count > MAX_FILES or size > MAX_BYTES:
         raise too_large()
-    shutil.copytree(source, long_form(folder), dirs_exist_ok=True)
+    copy_tree(source, folder)
+
+
+def copy_tree(source, folder):
+    try:
+        shutil.copytree(long_form(source), long_form(folder), dirs_exist_ok=True)
+    except shutil.Error as exc:
+        # It lists every file that failed, thousands on a full drive. The first one says why.
+        name, _, reason = exc.args[0][0]
+        reason = re.sub(r"^\[\w+ \d+\] |: '.*$", "", str(reason))
+        raise ValueError(f"Windows could not copy {Path(name).name}: {reason}. Nothing was added.") from exc
 
 
 # ---- taking away -------------------------------------------------------------------------------------------------------
@@ -212,8 +240,9 @@ def recycle(path):
                     ("names", ctypes.c_void_p), ("title", wintypes.LPCWSTR)]
 
     # FO_DELETE with FOF_ALLOWUNDO, NOCONFIRMATION, SILENT, NOERRORUI. WANTNUKEWARNING: when the Recycle Bin is off or too
-    # small, Windows asks the player before it deletes for good. The list of paths ends with an empty one.
-    names = ctypes.create_unicode_buffer(str(path) + "\0")
+    # small, Windows asks the player before it deletes for good. The list of paths ends with an empty one. Every drive has its
+    # own bin, so the path must not lead there through a link.
+    names = ctypes.create_unicode_buffer(str(path.parent.resolve() / path.name) + "\0")
     operation = Operation(None, 3, ctypes.cast(names, wintypes.LPCWSTR), None, 0x40 | 0x10 | 0x4 | 0x400 | 0x4000, False, None, None)
     if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation)) or operation.aborted or path.exists():
         raise ValueError(f"Windows could not move {path.name} to the Recycle Bin. Close any program that uses its files.")

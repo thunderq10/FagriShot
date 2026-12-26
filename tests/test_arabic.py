@@ -1,7 +1,13 @@
+from contextlib import contextmanager
+import errno
 import json
 import hashlib
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
+import threading
 import unicodedata
 import unittest
 from unittest.mock import patch
@@ -60,6 +66,15 @@ class PhotographedScreenTests(unittest.TestCase):
         self.assertRegex(version["parts"][0], r"^[ء-ي]+ $")
         self.assertIn("__Number.bffnt.zst", FONT_NAMES)
 
+    def test_every_battle_title_fits_the_title_font(self):
+        # The large font of the title has these signs, and the Arabic ones from us. For any other it draws a block.
+        signs = set(" !'(),-./0123456789:?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+        titles = self.data["BattleTitle.msbt.zst"]
+        self.assertGreaterEqual(len(titles), 100)
+        for label, record in titles.items():
+            missing = {c for c in "".join(record["parts"]) if c not in signs and not arabic.ARABIC_SCRIPT.match(c)}
+            self.assertEqual(missing, set(), label)
+
     def test_threat_range_pages_keep_both_highlights_and_one_enemy_apart_from_all(self):
         tutorial = self.data["Tutorial.msbt.zst"]
         one = tutorial["MID_TUT_Bmap_HazardRange_m01_002"]
@@ -97,21 +112,29 @@ class ArabicPreviewTests(unittest.TestCase):
         (self.catalogs / "first.json").write_text(json.dumps({"System.msbt.zst": {"one": self.entry}}))
         (self.catalogs / "second.json").write_text(json.dumps({"System.msbt.zst": {"two": self.entry}}))
 
-    def test_shared_catalog_and_corrupt_preference_recovery(self):
-        self.settings.mkdir()
-        (self.settings / "arabic.json").write_text("{")
-        state = arabic.status(self.settings, self.root)
-        self.assertTrue(state["available"])
-        self.assertFalse(state["enabled"])
-        self.assertEqual((state["covered"], state["reviewed"], state["machine_draft"]), (2, 2, 0))
-        self.assertTrue(arabic.set_enabled(self.settings, self.root, True)["enabled"])
-        self.assertFalse(arabic.set_enabled(self.settings, self.root, False)["enabled"])
-        (self.catalogs / "duplicate.json").write_text(json.dumps({"System.msbt.zst": {"one": self.entry}}))
-        with self.assertRaisesRegex(ValueError, "duplicate"):
-            arabic.status(self.settings, self.root)
+    def add_campaign(self):
+        import zstandard
+        from fagrishot.arabic_campaign import ELIGIBLE_LABELS, SOURCE_LABELS
 
-    def test_immutable_overlay_reuse_and_recovery_when_file_changes(self):
-        romfs, private = self.root / "input", self.root / "private"
+        folder, name = self.catalogs / "campaign", "System.msbt.zst"
+        folder.mkdir()
+        older = {**self.entry, "parts": ["نص آلي"]}
+        compressed = zstandard.ZstdCompressor().compress(json.dumps({"one": older, "three": older}).encode())
+        (folder / (name + ".json.zst")).write_bytes(compressed)
+        (folder / "manifest.json").write_text(json.dumps({
+            "schema": 1, "source_update": 131072, "source_labels": SOURCE_LABELS, "eligible_labels": ELIGIBLE_LABELS,
+            "files": {name: {"entries": 2, "sha256": hashlib.sha256(compressed).hexdigest()}}}))
+        return folder
+
+    def list_files(self):
+        """Turn the installation into a player package, which has a list of its files."""
+        files = {p.relative_to(self.root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                 for folder in ("fagrishot", "fonts") for p in (self.root / folder).rglob("*") if p.is_file()}
+        (self.root / "player-package.json").write_text(json.dumps({"files": files}))
+
+    @contextmanager
+    def small_files(self, **replaced):
+        """Every step of a generation writes small files instead of the game's. replaced: other steps for a test."""
         def messages(source, output, tables, *, prepare_entries, include_unchanged):
             [(name, rows, hashes)] = list(tables)
             self.assertEqual(set(prepare_entries(name, None, rows)), {"one", "two"})
@@ -134,11 +157,30 @@ class ArabicPreviewTests(unittest.TestCase):
             for path in PARAGRAPHS:
                 (output / path).parent.mkdir(parents=True, exist_ok=True)
                 (output / path).write_bytes(b"synthetic layout")
-        with (patch.object(arabic, "write_override_tables", side_effect=messages) as generate,
-              patch("fagrishot.localization_layout.patch_layouts", side_effect=layouts),
+        steps = {"messages": messages, "fonts": fonts, "layouts": layouts, **replaced}
+        with (patch.object(arabic, "write_override_tables", side_effect=steps["messages"]) as generate,
+              patch("fagrishot.localization_layout.patch_layouts", side_effect=steps["layouts"]),
               patch("fagrishot.arabic_font.visual_text", side_effect=lambda s: s),
-              patch("fagrishot.arabic_font.patch_fonts", side_effect=fonts),
+              patch("fagrishot.arabic_font.patch_fonts", side_effect=steps["fonts"]),
               patch("fagrishot.localization_art.patch_tutorials", side_effect=artwork)):
+            yield generate
+
+    def test_shared_catalog_and_corrupt_preference_recovery(self):
+        self.settings.mkdir()
+        (self.settings / "arabic.json").write_text("{")
+        state = arabic.status(self.settings, self.root)
+        self.assertTrue(state["available"])
+        self.assertFalse(state["enabled"])
+        self.assertEqual((state["covered"], state["reviewed"], state["machine_draft"]), (2, 2, 0))
+        self.assertTrue(arabic.set_enabled(self.settings, self.root, True)["enabled"])
+        self.assertFalse(arabic.set_enabled(self.settings, self.root, False)["enabled"])
+        (self.catalogs / "duplicate.json").write_text(json.dumps({"System.msbt.zst": {"one": self.entry}}))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            arabic.status(self.settings, self.root)
+
+    def test_immutable_overlay_reuse_and_recovery_when_file_changes(self):
+        romfs, private = self.root / "input", self.root / "private"
+        with self.small_files() as generate:
             first = arabic.prepare(romfs, private, "verified", self.root)
             self.assertEqual(first, arabic.prepare(romfs, private, "verified", self.root))
             self.assertEqual(generate.call_count, 1)
@@ -148,20 +190,107 @@ class ArabicPreviewTests(unittest.TestCase):
             self.assertEqual(generate.call_count, 2)
             self.assertFalse(first.exists())
 
-    def test_offline_draft_integrity_and_reviewed_precedence(self):
-        import zstandard
-        from fagrishot.arabic_campaign import Campaign, ELIGIBLE_LABELS, SOURCE_LABELS
+    def test_what_is_of_no_use_makes_room_before_a_new_text_is_prepared(self):
+        cache = self.root / "private/arabic"
+        for name in ("overlay-older", ".building-interrupted"):
+            (cache / name / "mods").mkdir(parents=True)
+        (cache / "older.json").write_text("{}")
+        def full(source, output, characters, face):
+            self.assertEqual([p.name[:10] for p in cache.iterdir()], [".building-"], "Only the new folder is there.")
+            raise OSError(errno.ENOSPC, "No space left on device")
+        with self.small_files(fonts=full), self.assertRaisesRegex(OSError, "No space left"):
+            arabic.prepare(self.root / "input", self.root / "private", "verified", self.root)
+        self.assertEqual(list(cache.iterdir()), [])
 
-        pkg = self.catalogs / "campaign"
-        pkg.mkdir()
-        name = "System.msbt.zst"
-        older = {**self.entry, "parts": ["نص آلي"]}
-        compressed = zstandard.ZstdCompressor().compress(json.dumps({"one": older, "three": older}).encode())
+    @unittest.skipUnless(os.name == "nt", "Only Windows refuses to rename a folder with an open file.")
+    def test_a_virus_scanner_only_delays_a_new_text(self):
+        def layouts(source, output):
+            for path in PARAGRAPHS:
+                (output / path).parent.mkdir(parents=True, exist_ok=True)
+                (output / path).write_bytes(b"synthetic layout")
+            scanned = (output / path).open("rb")
+            threading.Timer(0.3, scanned.close).start()
+        with self.small_files(layouts=layouts):
+            text = arabic.prepare(self.root / "input", self.root / "private", "verified", self.root)
+        self.assertTrue((text / "Arabic/romfs/Msg/USen/System.msbt.zst").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "Windows rights")
+    def test_a_new_text_has_the_rights_of_its_place(self):
+        # Everyone (S-1-1-0, WD in the saved list) may read this place. A folder of tempfile would not inherit that.
+        private, saved = self.root / "private", self.root / "rights.txt"
+        private.mkdir()
+        subprocess.run(["icacls", private, "/grant", "*S-1-1-0:(OI)(CI)(RX)"], check=True, capture_output=True)
+        with self.small_files():
+            text = arabic.prepare(self.root / "input", private, "verified", self.root)
+        subprocess.run(["icacls", text, "/save", saved], check=True, capture_output=True)
+        self.assertIn(";;;WD)", saved.read_text("utf-16-le"))
+
+    def test_a_damaged_package_gives_one_message_and_leaves_the_switch_free(self):
+        import zstandard
+
+        recipe = self.root / "fagrishot/arabic_art/tutorials.json.zst"
+        recipe.parent.mkdir()
+        recipe.write_bytes(zstandard.ZstdCompressor().compress(b"{}"))
+        self.add_campaign()
+        self.list_files()
+        self.assertTrue(arabic.status(self.settings, self.root)["available"])
+        table = "fagrishot/arabic_data/campaign/System.msbt.zst.json.zst"
+        cut = lambda path: path.write_bytes(path.read_bytes()[:6])
+        damage = {"a catalog is gone": lambda root: (root / "fagrishot/arabic_data/second.json").unlink(),
+                  "a catalog is cut off": lambda root: cut(root / "fagrishot/arabic_data/second.json"),
+                  "the campaign is gone": lambda root: shutil.rmtree(root / "fagrishot/arabic_data/campaign"),
+                  "a table is gone": lambda root: (root / table).unlink(),
+                  "a table is cut off": lambda root: cut(root / table),
+                  "the pictures are cut off": lambda root: cut(root / "fagrishot/arabic_art/tutorials.json.zst"),
+                  "the font is gone": lambda root: (root / "fonts/DejaVuSans.ttf").unlink(),
+                  "the list is cut off": lambda root: cut(root / "player-package.json")}
+        for number, (what, spoil) in enumerate(damage.items()):
+            with self.subTest(what):
+                root, settings = self.root / f"player{number}", self.root / f"profile{number}"
+                for name in ("fagrishot", "fonts"):
+                    shutil.copytree(self.root / name, root / name)
+                shutil.copy(self.root / "player-package.json", root)
+                arabic.set_enabled(settings, root, True)
+                spoil(root)
+                state = arabic.status(settings, root)
+                self.assertEqual((state["enabled"], state["available"]), (True, False))
+                message = r"^The file [\w.-]+ is missing or damaged\. Extract the complete FagriShot ZIP again\.$"
+                self.assertRegex(state["message"], message)
+                with self.assertRaisesRegex(ValueError, message):
+                    arabic.prepare(self.root / "input", self.root / "private", "verified", root)
+                with self.assertRaisesRegex(ValueError, message):
+                    arabic.set_enabled(settings, root, True)
+                self.assertIsInstance(arabic.overlay_files(root), set, "The Mods page opens.")
+                self.assertFalse(arabic.set_enabled(settings, root, False)["enabled"])
+                self.assertFalse(arabic.enabled(settings))
+
+    def test_a_package_ignores_what_an_older_version_left(self):
+        campaign = self.add_campaign()
+        self.list_files()
+        state, files = arabic.status(self.settings, self.root), arabic.overlay_files(self.root)
+        self.assertEqual((state["available"], state["covered"]), (True, 3))
+        shutil.copy(self.catalogs / "first.json", self.catalogs / "earlier-name.json")
+        (campaign / "Older.msbt.zst.json.zst").write_bytes(b"a table of an older version")
+        self.assertEqual((arabic.status(self.settings, self.root), arabic.overlay_files(self.root)), (state, files))
+        # In a source checkout nothing says which of them belongs there.
+        (self.root / "player-package.json").unlink()
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            arabic.status(self.settings, self.root)
+        (self.catalogs / "earlier-name.json").unlink()
+        with self.assertRaisesRegex(ValueError, "differ from the manifest"):
+            arabic.status(self.settings, self.root)
+
+    def test_a_package_without_a_campaign_ignores_an_older_one(self):
+        self.list_files()
+        self.add_campaign()
+        self.assertEqual(arabic.status(self.settings, self.root)["covered"], 2)
+
+    def test_offline_draft_integrity_and_reviewed_precedence(self):
+        from fagrishot.arabic_campaign import Campaign
+
+        pkg, name = self.add_campaign(), "System.msbt.zst"
         file = pkg / (name + ".json.zst")
-        file.write_bytes(compressed)
-        (pkg / "manifest.json").write_text(json.dumps({
-            "schema": 1, "source_update": 131072, "source_labels": SOURCE_LABELS, "eligible_labels": ELIGIBLE_LABELS,
-            "files": {name: {"entries": 2, "sha256": hashlib.sha256(compressed).hexdigest()}}}))
+        compressed = file.read_bytes()
         state = arabic.status(self.settings, self.root)
         self.assertEqual((state["covered"], state["reviewed"], state["machine_draft"]), (3, 2, 1))
         campaign = Campaign(pkg)

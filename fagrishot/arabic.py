@@ -1,28 +1,67 @@
 """Stage the opt-in Arabic text preview from the player's verified US-English resources."""
+from contextlib import contextmanager
 import hashlib
 import json
 from functools import lru_cache
 from pathlib import Path
 import re
-import shutil
+import secrets
 import stat
-import tempfile
 import unicodedata
 
 from .build import sha
 from .arabic_campaign import Campaign, ELIGIBLE_LABELS, FORMAT_ONLY, SOURCE_LABELS
 from .arabic_font import ARABIC_SCRIPT
 from .localization import write_override_tables
-from .storage import build_lock, check_separation, write_json
+from .mod_files import delete
+from .storage import build_lock, check_separation, move, write_json
+
+_LISTED = ("fagrishot/arabic_data/", "fagrishot/arabic_art/", "fonts/DejaVuSans.ttf")
+
+
+def incomplete(name):
+    return ValueError(f"The file {Path(name).name} is missing or damaged. Extract the complete FagriShot ZIP again.")
+
+
+def listed(root):
+    """{path: SHA-256} of the Arabic files in this player package. None in a source checkout, which has no such list."""
+    package = root / "player-package.json"
+    try:
+        files = json.loads(package.read_bytes())["files"]
+        return {name: digest for name, digest in files.items() if name.startswith(_LISTED)}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise incomplete(package) from exc
+
+
+def check_files(root):
+    """Compare the Arabic files of a player package with its list, so that all kinds of damage give the same message."""
+    for name, digest in (listed(root) or {}).items():
+        try:
+            intact = sha(root / name) == digest
+        except OSError:
+            intact = False
+        if not intact:
+            raise incomplete(name)
 
 
 def assets(root):
     package = root / "fagrishot"
     catalogs = sorted((package / "arabic_data").glob("*.json"))
+    names = listed(root)
+    if names is not None:
+        # The others are left from an older version: the player extracted this one over it.
+        catalogs = [p for p in catalogs if "fagrishot/arabic_data/" + p.name in names]
     faces = [root / path for path in ("fonts/DejaVuSans.ttf", "runtime/assets/fonts/DejaVuSans.ttf",
                                       "runtime-bin/fonts/DejaVuSans.ttf")]
     face = next((p for p in faces if p.is_file()), faces[0])
     return catalogs, face
+
+
+def campaign_tables(root):
+    names, folder = listed(root), "fagrishot/arabic_data/campaign/"
+    return Campaign(root / folder, None if names is None else {n.removeprefix(folder) for n in names if n.startswith(folder)})
 
 
 def catalog_data(paths):
@@ -57,11 +96,17 @@ def status(settings, root):
     from .localization_art import TUTORIAL_RECIPE, tutorial_art_outputs
     from .localization_logo import logo_outputs
 
+    active, warning = _preference(settings)
+    try:
+        check_files(root)
+    except ValueError as exc:
+        # The switch still shows what is set, and the player can turn it off.
+        return {"enabled": active, "available": False, "coverage": "", "message": str(exc)}
     catalogs, face = assets(root)
     reviewed = catalog_data(catalogs)
     format_only = sum(len(entries.keys() & FORMAT_ONLY.get(name, set())) for name, entries in reviewed.items())
     count = sum(map(len, reviewed.values())) - format_only
-    campaign = Campaign(root / "fagrishot/arabic_data/campaign")
+    campaign = campaign_tables(root)
     drafted = sum(e["entries"] for e in campaign.files.values())
     for name in reviewed.keys() & campaign.files.keys():
         merged = campaign.merged(name, reviewed[name])
@@ -73,7 +118,6 @@ def status(settings, root):
                 "localization_logo.py")
     available = bool(total and face.is_file() and all((root / "fagrishot" / p).is_file() for p in builders))
     illustrations = len(tutorial_art_outputs(root)) if (root / TUTORIAL_RECIPE).is_file() else 1
-    active, warning = _preference(settings)
     return {"enabled": active, "available": available, "source_labels": SOURCE_LABELS, "eligible": ELIGIBLE_LABELS,
             "covered": total, "reviewed": count, "machine_draft": drafted, "remaining": ELIGIBLE_LABELS - total,
             "reviewed_dynamic_formats": format_only,
@@ -84,8 +128,8 @@ def status(settings, root):
 
 def set_enabled(settings, root, value):
     with build_lock(settings / "save.lock"):
-        if value and not status(settings, root)["available"]:
-            raise ValueError("The Arabic preview files are unavailable in this installation.")
+        if value and not (state := status(settings, root))["available"]:
+            raise ValueError(state["message"])
         write_json(settings / "arabic.json", {"schema": 1, "enabled": value})
         return status(settings, root)
 
@@ -389,25 +433,40 @@ def file_hashes(folder):
 
 
 def overlay_files(root, names=None):
-    """The RomFS paths that the Arabic text replaces."""
+    """The RomFS paths that the Arabic text replaces. The Mods page asks without names, and opens with damaged files too."""
     from .arabic_font import FONT_NAMES
     from .localization_art import tutorial_art_outputs
     from .localization_layout import PARAGRAPHS
     from .localization_logo import logo_outputs
     if names is None:
-        names = catalog_data(assets(root)[0]).keys() | Campaign(root / "fagrishot/arabic_data/campaign").files.keys()
+        try:
+            return overlay_files(root, catalog_data(assets(root)[0]).keys() | campaign_tables(root).files.keys())
+        except (OSError, ValueError, TypeError, KeyError):
+            return set()
     return {*("Msg/USen/" + name for name in names), *("Font/" + name for name in FONT_NAMES),
             *PARAGRAPHS, *tutorial_art_outputs(root), *logo_outputs(root)}
 
 
 def remove_older(cache, key, generation):
-    """Keep only the text in use. Each version takes 111 MB, and Play holds the build lock here."""
+    """Keep only the text in use. Each version takes 130 MB, and Play holds the build lock here."""
     for receipt in cache.glob("*.json"):
         if receipt.stem != key:
             receipt.unlink(missing_ok=True)
     for folder in [*cache.glob("overlay-*"), *cache.glob(".building-*")]:
         if folder.name != generation and folder.is_dir() and not (folder.is_symlink() or folder.is_junction()):
-            shutil.rmtree(folder, ignore_errors=True)
+            delete(folder)
+
+
+@contextmanager
+def building(cache):
+    """A new folder that is gone at the end. One of tempfile has rights of its own, and its contents keep them: what a start as
+    administrator made there, a normal start may neither read nor delete."""
+    folder = cache / (".building-" + secrets.token_hex(4))
+    folder.mkdir()
+    try:
+        yield folder
+    finally:
+        delete(folder)
 
 
 def prepare(romfs, private, input_key, root):
@@ -415,8 +474,9 @@ def prepare(romfs, private, input_key, root):
     from .localization_art import TUTORIAL_RECIPE, patch_tutorials
     from .localization_layout import patch_layouts
     from .localization_logo import LOGO_RECIPE, patch_logos
+    check_files(root)
     catalogs, face = assets(root)
-    campaign = Campaign(root / "fagrishot/arabic_data/campaign")
+    campaign = campaign_tables(root)
     if not (catalogs or campaign.files) or not face.is_file():
         raise ValueError("Re-extract the complete player to restore the Arabic preview files.")
     catalog = catalog_data(catalogs)
@@ -447,13 +507,14 @@ def prepare(romfs, private, input_key, root):
     except (OSError, ValueError, TypeError, KeyError):
         pass
     print("Preparing the private Arabic text and font overlay.", flush=True)
+    # First, because a nearly full drive needs the room: nothing that is there fits, and an interrupted attempt leaves its files.
+    remove_older(cache, key, "")
     cached_visual = lru_cache(maxsize=8192)(visual_text)
     glyphs = set()
     def rows():
         for name in names:
             yield name, campaign.merged(name, catalog.get(name, {}))
-    with tempfile.TemporaryDirectory(prefix=".building-", dir=cache) as staging:
-        folder = Path(staging)
+    with building(cache) as folder:
         mods = folder / "mods"
         overlay = mods / "Arabic" / "romfs"
         overlay.mkdir(parents=True)
@@ -511,7 +572,6 @@ def prepare(romfs, private, input_key, root):
             raise ValueError("The Arabic overlay is missing translated messages or font files.")
         final = cache / ("overlay-" + folder.name.removeprefix(".building-"))
         final.mkdir()
-        mods.rename(final / "mods")
+        move(mods, final / "mods")
         write_json(receipt, {"generation": final.name, "files": outputs})
-    remove_older(cache, key, final.name)
     return final / "mods"

@@ -1,10 +1,14 @@
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
+import threading
 import unittest
 
-from fagrishot.localization import LocalizationError, Message, MessageTable, read_resource, write_catalog, write_overrides
+from fagrishot.localization import (LocalizationError, Message, MessageTable, read_resource, write_catalog, write_override_tables,
+                                    write_overrides)
 from fagrishot.localization_art import _encode_ink, _mode6_color, _offset, patch_autosave_art
 
 
@@ -135,6 +139,22 @@ class OverlayTests(unittest.TestCase):
             write_overrides(self.input, self.out, {**self.changes, "../other.msbt.zst": {}})
         self.assertEqual(list((self.out / "Msg").iterdir()), [])
         self.assertEqual((self.en / self.name).read_bytes(), self.source)
+
+    @unittest.skipUnless(os.name == "nt", "Only Windows refuses to rename a folder with an open file.")
+    def test_a_virus_scanner_only_delays_a_new_locale(self):
+        def tables():
+            yield self.name, self.changes[self.name], None
+            [new] = (self.out / "Msg").glob("*/" + self.name)
+            scanned = new.open("rb")
+            threading.Timer(0.3, scanned.close).start()
+        self.assertEqual(write_override_tables(self.input, self.out, tables()), 1)
+        self.assertEqual([p.name for p in (self.out / "Msg").iterdir()], ["USen"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows rights")
+    def test_a_new_locale_inherits_the_rights_of_its_place(self):
+        write_overrides(self.input, self.out, self.changes)
+        rights = subprocess.run(["icacls", self.out / "Msg/USen"], check=True, capture_output=True).stdout
+        self.assertIn(b"(I)", rights)
 
 
 class TutorialTextureTests(unittest.TestCase):

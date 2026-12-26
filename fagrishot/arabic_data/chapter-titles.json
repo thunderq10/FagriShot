@@ -419,13 +419,13 @@
     "MID_BattleTitle_SC11_05": {
       "source_sha256": "c3ab5e48c1a66b328512ef189962ddc197a20f6ab451de7543b9f7bc572df17d",
       "parts": [
-        "التصفيات — لواء غايا"
+        "التصفيات: لواء غايا"
       ]
     },
     "MID_BattleTitle_SC11_06": {
       "source_sha256": "18fcdf720874524689d112c6214c0beb3ce7bf381ce5b6a88a75da8411db8b41",
       "parts": [
-        "التصفيات — فرسان سحابة الرعد"
+        "التصفيات: فرسان سحابة الرعد"
       ]
     },
     "MID_BattleTitle_SC11_07": {
@@ -437,13 +437,13 @@
     "MID_BattleTitle_SC11_09": {
       "source_sha256": "9885b6cca6432f92d29daad3cfcc71d489af895b11a8ec87c3c28c2b8d89385d",
       "parts": [
-        "التصفيات — أخوية براغانسا"
+        "التصفيات: أخوية براغانسا"
       ]
     },
     "MID_BattleTitle_SC11_10": {
       "source_sha256": "2e51ef2d322ac9d5178a605abe84bd14b5547e4058f7d352c5efa5db420dc732",
       "parts": [
-        "الدور الرئيسي — مواجهة ليدا"
+        "الدور الرئيسي: مواجهة ليدا"
       ]
     },
     "MID_BattleTitle_SC11_11": {
@@ -455,7 +455,7 @@
     "MID_BattleTitle_SC11_12": {
       "source_sha256": "d228517733ed722df28edf4fe79295dda85f424e6eabedf1080279dac63807e3",
       "parts": [
-        "نصف النهائي — مواجهة ثيودورا"
+        "نصف النهائي: مواجهة ثيودورا"
       ]
     },
     "MID_BattleTitle_SC11_13": {
@@ -467,7 +467,7 @@
     "MID_BattleTitle_SC11_14": {
       "source_sha256": "05c3fa2af6f4d53c63b2a81e3ab03670b06b9f645171f91e02ecf0eb1fa7562c",
       "parts": [
-        "النهائي — مواجهة برتران"
+        "النهائي: مواجهة برتران"
       ]
     },
     "MID_BattleTitle_SC12_00": {
@@ -491,7 +491,7 @@
     "MID_BattleTitle_SC12_06": {
       "source_sha256": "18fcdf720874524689d112c6214c0beb3ce7bf381ce5b6a88a75da8411db8b41",
       "parts": [
-        "التصفيات — فرسان سحابة الرعد"
+        "التصفيات: فرسان سحابة الرعد"
       ]
     },
     "MID_BattleTitle_SC12_08": {
@@ -503,13 +503,13 @@
     "MID_BattleTitle_SC12_09": {
       "source_sha256": "20da28ce576066afb006fa22cd1244e3ce5db9420272a1ecfbb148bd5071f417",
       "parts": [
-        "التصفيات — فرسان تيلوس الفضيون"
+        "التصفيات: فرسان تيلوس الفضيون"
       ]
     },
     "MID_BattleTitle_SC12_10": {
       "source_sha256": "c5bb45cc606c239a4ecd343eeb50a56062f658cba3df00fb150965456eaaed0d",
       "parts": [
-        "التصفيات — جوهرتا أراغو"
+        "التصفيات: جوهرتا أراغو"
       ]
     },
     "MID_BattleTitle_SC12_12": {
@@ -527,19 +527,19 @@
     "MID_BattleTitle_SC12_15": {
       "source_sha256": "ea6bb6380290cf243c302e3f803f1b52906692bf5c13f923f65c2fee0fc719ad",
       "parts": [
-        "الدور الرئيسي — مواجهة أناتوليا"
+        "الدور الرئيسي: مواجهة أناتوليا"
       ]
     },
     "MID_BattleTitle_SC12_16": {
       "source_sha256": "9eaf066532586719933027e1f98772030bc80fccc361b321b55db96eed3ea687",
       "parts": [
-        "الدور الرئيسي — مواجهة برتران"
+        "الدور الرئيسي: مواجهة برتران"
       ]
     },
     "MID_BattleTitle_SC12_17": {
       "source_sha256": "2fe725b8d914677df23a9406003a720a74f208aeed4e5fc1d703f87cbc804720",
       "parts": [
-        "نزال استعراضي — مواجهة مارس"
+        "نزال استعراضي: مواجهة مارس"
       ]
     },
     "MID_BattleTitle_SC13_00": {
@@ -563,19 +563,19 @@
     "MID_BattleTitle_SC13_03": {
       "source_sha256": "c3ab5e48c1a66b328512ef189962ddc197a20f6ab451de7543b9f7bc572df17d",
       "parts": [
-        "التصفيات — لواء غايا"
+        "التصفيات: لواء غايا"
       ]
     },
     "MID_BattleTitle_SC13_04": {
       "source_sha256": "acbd0f2718cdcbbacfbf94563a5e004251e6f63ea500b90f7558f90cc2317a2f",
       "parts": [
-        "التصفيات — ألكور المنسي"
+        "التصفيات: ألكور المنسي"
       ]
     },
     "MID_BattleTitle_SC13_06": {
       "source_sha256": "019b26d5c65cf87218e41e823edff2a2af6671089a1bf97d268b0b6d10aaa4e9",
       "parts": [
-        "نزال استعراضي — مواجهة برتران"
+        "نزال استعراضي: مواجهة برتران"
       ]
     },
     "MID_BattleTitle_SC13_07": {
@@ -587,7 +587,7 @@
     "MID_BattleTitle_SC13_08": {
       "source_sha256": "20da28ce576066afb006fa22cd1244e3ce5db9420272a1ecfbb148bd5071f417",
       "parts": [
-        "التصفيات — فرسان تيلوس الفضيون"
+        "التصفيات: فرسان تيلوس الفضيون"
       ]
     },
     "MID_BattleTitle_SC13_09": {
@@ -605,13 +605,13 @@
     "MID_BattleTitle_SC13_11": {
       "source_sha256": "171575d1fda63b4d41ca70ce7c9e4a3a5b2a5f3c6ed66a756be984fc8f020256",
       "parts": [
-        "الدور الرئيسي — مواجهة تاليمون"
+        "الدور الرئيسي: مواجهة تاليمون"
       ]
     },
     "MID_BattleTitle_SC13_12": {
       "source_sha256": "7802dd5cb3419ea0ea3b73ce0cfe0675527f2e81cea3e1423a176c8afd59689c",
       "parts": [
-        "نصف النهائي — مواجهة كاي"
+        "نصف النهائي: مواجهة كاي"
       ]
     },
     "MID_BattleTitle_SC13_13": {
@@ -647,13 +647,13 @@
     "MID_BattleTitle_SC14_06": {
       "source_sha256": "044ff54c7bbe6725977ed9afbc2483bc72f571dca717b825f90823db42407232",
       "parts": [
-        "التصفيات — أمطار بالما"
+        "التصفيات: أمطار بالما"
       ]
     },
     "MID_BattleTitle_SC14_08": {
       "source_sha256": "20da28ce576066afb006fa22cd1244e3ce5db9420272a1ecfbb148bd5071f417",
       "parts": [
-        "التصفيات — فرسان تيلوس الفضيون"
+        "التصفيات: فرسان تيلوس الفضيون"
       ]
     },
     "MID_BattleTitle_SC14_09": {
@@ -665,19 +665,19 @@
     "MID_BattleTitle_SC14_11": {
       "source_sha256": "9885b6cca6432f92d29daad3cfcc71d489af895b11a8ec87c3c28c2b8d89385d",
       "parts": [
-        "التصفيات — أخوية براغانسا"
+        "التصفيات: أخوية براغانسا"
       ]
     },
     "MID_BattleTitle_SC14_12": {
       "source_sha256": "6ad78a7fc916702a24e2aee2c365b87c5bf8e52fc5e4b5af38664561054b08ad",
       "parts": [
-        "الدور الرئيسي — مواجهة كاي"
+        "الدور الرئيسي: مواجهة كاي"
       ]
     },
     "MID_BattleTitle_SC14_13": {
       "source_sha256": "d228517733ed722df28edf4fe79295dda85f424e6eabedf1080279dac63807e3",
       "parts": [
-        "نصف النهائي — مواجهة ثيودورا"
+        "نصف النهائي: مواجهة ثيودورا"
       ]
     },
     "MID_BattleTitle_BD14_17": {
@@ -695,7 +695,7 @@
     "MID_BattleTitle_SC14_15": {
       "source_sha256": "05c3fa2af6f4d53c63b2a81e3ab03670b06b9f645171f91e02ecf0eb1fa7562c",
       "parts": [
-        "النهائي — مواجهة برتران"
+        "النهائي: مواجهة برتران"
       ]
     },
     "MID_BattleTitle_SC30_00": {

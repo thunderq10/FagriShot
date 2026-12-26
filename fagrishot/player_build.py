@@ -12,10 +12,12 @@ import tempfile
 from . import UPSTREAM, VERSION
 from .build import CATALOG, EXE, PRIVATE, ROOT, run, sha, source_state
 from .inputs import check_executable, inspect_exefs
-from .storage import OperationBusy, build_lock, write_json
+from .mod_files import delete, is_link
+from .storage import OperationBusy, build_lock, move, write_json
 
 
 MODULES = ("main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld")
+UNFINISHED = ".installing-"
 
 
 def _payload():
@@ -82,20 +84,35 @@ def verify_player_runtime(record):
             raise ValueError(f"The installed game runtime file changed: {name}. Run Build game again.")
 
 
-def _install(source, dest, digest):
+def _install(source, dest, digest, *, patient=True):
     """Publish a verified file by rename, keeping an existing destination intact on copy failure."""
     if dest.is_file() and sha(dest) == digest:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as stream:
+    with tempfile.NamedTemporaryFile(prefix=UNFINISHED, dir=dest.parent, delete=False) as stream:
         temp = Path(stream.name)
     try:
         shutil.copyfile(source, temp)
         if sha(temp) != digest:
             raise ValueError(f"File changed while installing {dest.name}. Re-extract the player package and retry.")
-        os.replace(temp, dest)
+        move(temp, dest, replace=True, patient=patient)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def _install_modules(source, prepared):
+    """The private copy of the game's modules. A copy that was stopped halfway leaves a file that would make all of it unreadable."""
+    dest, names = PRIVATE / "prepared-exefs", (*MODULES, "main.npdm")
+    for item in dest.iterdir() if dest.is_dir() else ():
+        if item.name not in names:
+            item.unlink() if is_link(item) or item.is_file() else delete(item)
+    for name in names:
+        _install(source / name, dest / name, prepared["program"]["sha256"] if name == "main.npdm" else prepared["modules"][name]["sha256"])
+
+
+def _sweep_unfinished():
+    for item in EXE.parent.glob(UNFINISHED + "*"):
+        item.unlink(missing_ok=True)
 
 
 def _legacy_builds(settings):
@@ -135,9 +152,7 @@ def _adopt(legacy):
         _install(ROOT / name, EXE.parent / name, digest)
     _install(game / "fefw.sites", EXE.parent / "fefw.sites", sites)
     _install(game / "FagriShot.exe", EXE, record["exe_sha256"])
-    for name in (*MODULES, "main.npdm"):
-        digest = prepared["program"]["sha256"] if name == "main.npdm" else prepared["modules"][name]["sha256"]
-        _install(plain / name, PRIVATE / "prepared-exefs" / name, digest)
+    _install_modules(plain, prepared)
     runtime["fefw.sites"] = sites
     if record["runtime_files"] == runtime:
         try:
@@ -154,7 +169,10 @@ def _install_launcher():
     # Directly opening the built game delegates to its adjacent launcher. The copy uses
     # this locator to start the tools from the most recently opened installation.
     locator = EXE.parent / "player-root.txt"
-    _install(ROOT / "FagriShotLauncher.exe", EXE.parent / "FagriShotLauncher.exe", _payload()["FagriShotLauncher.exe"])
+    try:
+        _install(ROOT / "FagriShotLauncher.exe", EXE.parent / "FagriShotLauncher.exe", _payload()["FagriShotLauncher.exe"], patient=False)
+    except PermissionError:
+        pass    # This copy is open, perhaps from before an update. The next start renews it.
     try:
         if locator.read_text(encoding="utf-8") == str(ROOT):
             return
@@ -164,7 +182,9 @@ def _install_launcher():
         temp = Path(out.name)
         out.write(str(ROOT))
     try:
-        os.replace(temp, locator)
+        move(temp, locator, replace=True, patient=False)
+    except PermissionError:
+        pass
     finally:
         temp.unlink(missing_ok=True)
 
@@ -281,14 +301,13 @@ def build_player(exefs, inventory, jobs):
 
     # The receipt becomes visible only after both the executable and everything it maps have been installed.
     stamp.unlink(missing_ok=True)
+    _sweep_unfinished()
     for name, digest in runtime.items():
         _install(ROOT / name, EXE.parent / name, digest)
     runtime["fefw.sites"] = sites_digest
     _install(stage / "fefw.sites", EXE.parent / "fefw.sites", runtime["fefw.sites"])
     dest = PRIVATE / "prepared-exefs"
-    for name in (*MODULES, "main.npdm"):
-        _install(stage / "exefs" / name, dest / name,
-                 prepared["program"]["sha256"] if name == "main.npdm" else prepared["modules"][name]["sha256"])
+    _install_modules(stage / "exefs", prepared)
     installed = inspect_exefs(dest)
     if installed["exefs"] != prepared["exefs"]:
         raise ValueError(f"The private prepared ExeFS contains unexpected files. Inspect {dest} and retry.")

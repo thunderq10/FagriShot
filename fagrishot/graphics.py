@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from .storage import build_lock
+from .storage import build_lock, move
 
 
 OPTIONS = {
@@ -27,9 +27,13 @@ class Ini:
     def __init__(self, path):
         self.path = path
         try:
-            text = path.read_bytes().decode("utf-8-sig")
+            data = path.read_bytes()
         except FileNotFoundError:
-            text = ""
+            data = b""
+        try:
+            text = data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("mbcs" if os.name == "nt" else "latin-1", "replace")      # Saved by an older editor. It becomes UTF-8 again.
         self.newline = "\r\n" if "\r\n" in text else "\n"
         self.lines = text.splitlines()
 
@@ -69,8 +73,13 @@ class Ini:
         with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as stream:
             temporary = Path(stream.name)
         try:
-            temporary.write_bytes(data)
-            os.replace(temporary, self.path)
+            with temporary.open("wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            move(temporary, self.path, replace=True)
+        except PermissionError as exc:
+            raise ValueError(f"FagriShot cannot write {self.path}. Remove its write protection or close the program that uses it.") from exc
         finally:
             temporary.unlink(missing_ok=True)
 

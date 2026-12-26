@@ -2,15 +2,17 @@ import json
 import io
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
 
 from fagrishot.saves import list_backups, recover, restore, snapshot
-from fagrishot.storage import build_lock, check_separation, locations, write_json
+from fagrishot.storage import build_lock, check_separation, locations, move, write_json
 
 
 class StorageTests(unittest.TestCase):
@@ -102,20 +104,86 @@ class StorageTests(unittest.TestCase):
         with patch("fagrishot.saves.KEEP", 1):
             key = snapshot(self.dirs)
             self.slot.write_bytes(b"current state")
-            rename = Path.rename
 
             def fail_install(path, target):
                 if path.name.startswith(".incoming-"):
                     raise OSError("fixture failed to install")
-                return rename(path, target)
+                return move(path, target)
 
-            with patch.object(Path, "rename", fail_install):
+            with patch("fagrishot.saves.move", fail_install):
                 with self.assertRaisesRegex(OSError, "failed to install"):
                     restore(self.dirs, key)
             self.assertEqual(self.slot.read_bytes(), b"current state")
             self.assertIn(key, list_backups(self.dirs))
             restore(self.dirs, key)
             self.assertEqual(self.slot.read_bytes(), b"original synthetic save")
+
+    def test_the_empty_folder_of_another_command_is_not_a_restored_tree(self):
+        # A restore was stopped between its two renames, and the next command created the usual folders first.
+        write_json(self.root / ".fagrishot-restore.json", {"previous": snapshot(self.dirs)})
+        self.saves.rename(self.root / ".saves-before-restore")
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "local")}):
+            (self.root / "local").mkdir()
+            self.root.joinpath("saves").mkdir()
+            self.assertTrue(locations()["saves"].is_dir())
+        recover(self.dirs)
+        self.assertEqual(self.slot.read_bytes(), b"original synthetic save")
+        self.assertFalse((self.root / ".fagrishot-restore.json").exists())
+        # The same command comes in the middle of a restore that is running.
+        key = snapshot(self.dirs)
+        self.slot.write_bytes(b"newer")
+
+        def disturbed(source, target):
+            if source.name.startswith(".incoming-") and not disturbed.done:
+                disturbed.done = True
+                self.saves.mkdir()
+            return move(source, target)
+
+        disturbed.done = False
+        with patch("fagrishot.saves.move", disturbed):
+            restore(self.dirs, key)
+        self.assertEqual((disturbed.done, self.slot.read_bytes()), (True, b"original synthetic save"))
+
+    def test_a_clock_that_runs_behind_costs_no_backup(self):
+        with patch("fagrishot.saves.KEEP", 3):
+            for number in range(3):
+                self.slot.write_bytes(b"from the future %d" % number)
+                key = snapshot(self.dirs)
+                (self.dirs["backups"] / key).rename(self.dirs["backups"] / f"2099010{number + 1}T000000000000Z-0000000{number}")
+                record = self.dirs["backups"] / f"2099010{number + 1}T000000000000Z-0000000{number}/snapshot.json"
+                record.write_text(record.read_text("utf-8").replace(key, record.parent.name), "utf-8")
+            self.slot.write_bytes(b"today")
+            today = snapshot(self.dirs)
+            self.assertEqual(list_backups(self.dirs)[-1], today)
+            restore(self.dirs, list_backups(self.dirs)[0])
+            self.assertEqual(self.slot.read_bytes(), b"from the future 1")
+            self.assertIn(b"today", [(self.dirs["backups"] / key / "data/slot").read_bytes() for key in list_backups(self.dirs)])
+
+    def test_write_protected_saves_can_be_restored_and_pruned(self):
+        os.chmod(self.slot, stat.S_IREAD)
+        self.addCleanup(lambda: [os.chmod(p, stat.S_IWRITE) for p in self.root.rglob("*") if p.is_file()])
+        with patch("fagrishot.saves.KEEP", 1):
+            key = snapshot(self.dirs)
+            restore(self.dirs, key)
+            snapshot(self.dirs)
+        self.assertEqual(len(list_backups(self.dirs)), 1)
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"saves", "backups"})
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to rename a folder with an open file")
+    def test_a_file_that_is_open_for_a_moment_does_not_stop_a_rename(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        (folder / "file").write_bytes(b"x")
+        held = (folder / "file").open("rb")
+        threading.Timer(0.3, held.close).start()
+        move(folder, self.root / "renamed")
+        self.assertTrue((self.root / "renamed/file").is_file())
+        with (self.root / "renamed/file").open("rb"), patch("fagrishot.storage.time.sleep") as sleep, self.assertRaises(PermissionError):
+            move(self.root / "renamed", folder)
+        self.assertGreater(sum(call.args[0] for call in sleep.call_args_list), 3)
+        self.saves.joinpath("other").mkdir()
+        with self.assertRaises(FileExistsError):
+            move(self.root / "renamed", self.saves)
 
     def test_retry_after_interrupted_old_tree_cleanup(self):
         (self.saves / "other").write_bytes(b"previous file")

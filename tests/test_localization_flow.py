@@ -40,6 +40,22 @@ class InlineFlowTests(unittest.TestCase):
         self.assertTrue(placed.parts[1].startswith(" "))
 
     @unittest.skipUnless(os.name == "nt", "The player uses Windows ICU.")
+    def test_joined_values_keep_their_order_in_an_arabic_line(self):
+        second, third = start_tag(1, 1, b""), start_tag(1, 2, b"")
+        values = {ARG: "4", second: "25", third: "412"}
+        for sign in "/:":
+            with self.subTest(sign=sign):
+                source = Message.parse(b"On " + ARG + sign.encode() + second + b" of " + third + b".\0")
+                placed = Message.parse(render(source, ["بتاريخ ", sign, " من عام ", "."]))
+                filled = "".join(p if isinstance(p, str) else values[p] for p in placed.parts)
+                self.assertEqual(filled, visual_text(f"بتاريخ 4{sign}25 من عام 412."))
+                self.assertIn(f"4{sign}25", filled)
+        # A heading and what follows it are read one after the other, from the right.
+        heading = Message.parse(b"Learned " + ARG + b": " + second + b"\0")
+        placed = Message.parse(render(heading, ["تم تعلم ", ": "]))
+        self.assertEqual([p for p in placed.parts if isinstance(p, bytes)], [second, ARG])
+
+    @unittest.skipUnless(os.name == "nt", "The player uses Windows ICU.")
     def test_mixed_line_matches_complete_icu_paragraph_and_keeps_substitution(self):
         src = Message.parse(b"Select " + ARG + b" here\0")
         text = ["اختر ", " E34 هنا."]

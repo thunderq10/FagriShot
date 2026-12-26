@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -32,6 +33,17 @@ def locations(*, create=True):
     return folders
 
 
+def move(source, target, *, replace=False, patient=True):
+    """Rename a file or folder. A virus scanner or Explorer may be looking at it for a moment, and Windows then refuses."""
+    for pause in (0.1, 0.3, 0.6, 1, 2, None) if patient else (None,):
+        try:
+            return os.replace(source, target) if replace else os.rename(source, target)
+        except PermissionError:
+            if pause is None:
+                raise
+            time.sleep(pause)
+
+
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as out:
@@ -46,7 +58,7 @@ def write_json(path, value):
             temp.unlink(missing_ok=True)
             raise
     try:
-        temp.replace(path)
+        move(temp, path, replace=True)
     finally:
         temp.unlink(missing_ok=True)
 

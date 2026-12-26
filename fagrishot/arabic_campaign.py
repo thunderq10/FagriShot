@@ -14,12 +14,13 @@ _LIMIT = 16 * 1024 * 1024
 
 
 class Campaign:
-    def __init__(self, folder):
+    def __init__(self, folder, names=None):
+        """names: the files that the player package lists for this folder. Others are left from an older version."""
         self.folder = Path(folder)
         self.manifest = self.folder / "manifest.json"
         self.files = {}
         self.digest = ""
-        if not self.folder.exists():
+        if not self.folder.exists() or names is not None and self.manifest.name not in names:
             return
         if (self.folder.is_symlink() or self.folder.is_junction()
                 or not self.manifest.is_file() or self.manifest.is_symlink()):
@@ -39,7 +40,8 @@ class Campaign:
         if sum(e["entries"] for e in self.files.values()) > ELIGIBLE_LABELS:
             raise ValueError("The Arabic campaign entry count exceeds the game's source inventory.")
         expected = {name + ".json.zst" for name in self.files}
-        actual = {p.name for p in self.folder.glob("*.json.zst") if p.is_file() and not p.is_symlink()}
+        actual = {p.name for p in self.folder.glob("*.json.zst")
+                  if p.is_file() and not p.is_symlink() and (names is None or p.name in names)}
         if actual != expected:
             raise ValueError("The Arabic campaign table files differ from the manifest. Re-extract the player.")
         self.digest = hashlib.sha256(raw).hexdigest()

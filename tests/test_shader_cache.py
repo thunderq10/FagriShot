@@ -22,6 +22,16 @@ class ShaderCache(unittest.TestCase):
         self.fields = "hash\tgroup\tstage\tstages_using\tstatus\tspv_bytes\tresources\terror\n"
         self.requested = {self.hash: ("cs", 1)}
 
+    def test_only_unfinished_folders_are_removed(self):
+        key = "0123456789abcdef" * 4
+        gone = [f"{key[:12]}-pending-x1y2z3w4", f"{key[:12]}-pending-0a1b2c3d", f"{key}-previous-0a1b2c3d"]
+        kept = [key, "f" * 64, "notes", f"{key}-previous-mine", "pending"]
+        for name in (*gone, *kept):
+            (self.root / "shaders" / name).mkdir(parents=True)
+            (self.root / "shaders" / name / "file").write_bytes(b"x")
+        shaders._remove_unfinished(self.root / "shaders")
+        self.assertEqual({p.name for p in (self.root / "shaders").iterdir()}, set(kept))
+
     def write_row(self, state, size=20, error=""):
         row = f"{self.hash}\tcs\tcompute\t1\t{state}\t{size}\t\t{error}\n"
         self.results.write_text(self.fields + row, encoding="utf-8")

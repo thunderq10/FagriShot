@@ -89,6 +89,8 @@ class BrowseTests(unittest.TestCase):
             shown = self.ask(action="about", id=1)
         self.assertEqual(shown["description"], "Hi\n\nOne & two\nthree\n\n• a")
         self.assertEqual([(f["id"], f["kind"], f["clean"]) for f in shown["files"]], [(7, "files", True), (8, "unknown", False)])
+        for text in ("Made for fans of D&D", "Q&A", "A </script>stray end"):
+            self.assertEqual(browse.plain(text, 600), text.replace("</script>", ""))
 
     def test_a_download_is_offered_like_a_file_of_the_player_and_remembers_its_page(self):
         page = record(1, "Better title", _sVersion="1.5", _sDescription="Short <b>words</b>", _aFiles=[self.file])
@@ -106,6 +108,58 @@ class BrowseTests(unittest.TestCase):
             out.writestr("Title/mod.json", b'{"name": "Better title"}')
         offer = self.ask(action="inspect", source=str(self.root / "title.zip"))["offer"]
         self.assertEqual([(m["name"], m["page"]) for m in self.ask(action="install", session=offer["session"], picks=["Title"])["mods"]], [("Better title", None)])
+
+    def add(self, name, files, title="Better Music", page=11):
+        """Add a file from a page, and show the list: name, folder, page and what the first file holds."""
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, "w") as out:
+            for path, data in files.items():
+                out.writestr(path, data)
+        data = packed.getvalue()
+        file = {**self.file, "_sFile": name, "_nFilesize": len(data), "_sMd5Checksum": hashlib.md5(data).hexdigest()}
+        with self.site({"ProfilePage": record(page, title, _aFiles=[file]), "/dl/7": data}):
+            offer = self.ask(action="download", id=page, file=7)["offer"]
+        installed = self.ask(action="install", session=offer["session"], picks=[o["id"] for o in offer["offers"]])["mods"]
+        self.assertEqual([o["installed"] for o in offer["offers"]], [len(installed) == len(getattr(self, "before", []))] * len(offer["offers"]))
+        self.before = installed
+        return [(m["name"], m["id"], m["page"]) for m in installed]
+
+    def test_files_of_one_page_stay_beside_each_other_and_new_versions_replace_theirs(self):
+        songs = {f"romfs/Sound/{n}": b"1" for n in range(4)}
+        self.assertEqual(self.add("main.zip", songs), [("Better Music", "Better Music", 11)])
+        both = self.add("title_song.zip", {"romfs/Sound/0": b"addition"})
+        self.assertEqual(both, [("Better Music", "Better Music", 11), ("Better Music (title song)", "Better Music (title song)", 11)])
+        # A new version often has a new title. It is told by its files.
+        self.assertEqual(self.add("main2.zip", {**songs, "romfs/Sound/9": b"2"}, "Better Music 2.0"),
+                         [("Better Music 2.0", "Better Music", 11), ("Better Music (title song)", "Better Music (title song)", 11)])
+        self.assertEqual(self.add("title_song2.zip", {"romfs/Sound/0": b"addition 2"}, "Better Music 2.0"),
+                         [("Better Music 2.0", "Better Music", 11), ("Better Music 2.0 (title song2)", "Better Music (title song)", 11)])
+        self.assertEqual((self.dirs["mods"] / "Better Music (title song)/romfs/Sound/0").read_bytes(), b"addition 2")
+
+    def test_the_closest_file_of_a_page_is_the_older_version(self):
+        songs = {f"romfs/Sound/{n}": b"1" for n in range(4)}
+        self.add("addition.zip", {"romfs/Sound/extra": b"1"})
+        self.assertEqual([m[0] for m in self.add("main.zip", songs)], ["Better Music", "Better Music (main)"])
+        # The next version brings the addition along. It is still a version of the larger mod.
+        self.add("main2.zip", {**songs, "romfs/Sound/extra": b"2"})
+        self.assertEqual({m["id"]: m["files"] for m in self.before}, {"Better Music": 1, "Better Music (main)": 5})
+
+    def test_pages_with_the_same_title_are_different_mods(self):
+        files = {"romfs/UI/title.bin": b"1"}
+        self.add("ann.zip", files, "Title Screen", 11)
+        self.assertEqual(self.add("bob.zip", files, "Title Screen", 22)[1:], [("Title Screen (bob)", "Title Screen (bob)", 22)])
+        named = {**files, "mod.json": b'{"name": "Title Screen"}'}
+        self.assertEqual(self.add("eve.zip", named, "Eve", 33)[2:], [("Title Screen", "Title Screen (2)", 33)])
+
+    def test_a_download_that_cannot_be_unpacked_leads_to_its_page(self):
+        for name, data in (("mod.rar", b"Rar!\x1a\x07\x01\x00broken"), ("mod.zip", b"not a zip")):
+            file = {**self.file, "_sFile": name, "_nFilesize": len(data), "_sMd5Checksum": hashlib.md5(data).hexdigest()}
+            with self.subTest(name), self.site({"ProfilePage": record(1, _aFiles=[file]), "/dl/7": data}):
+                with self.assertRaisesRegex(ValueError, f"cannot unpack {name}. Open the page of the mod on GameBanana"):
+                    self.ask(action="download", id=1, file=7)
+            (self.root / name).write_bytes(data)
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "Unpack it yourself, then|is damaged"):
+                self.ask(action="inspect", source=str(self.root / name))
 
     def test_a_downloaded_mod_keeps_what_it_says_about_itself(self):
         for files, names in (({"A/romfs/a": b"1", "A/mod.json": b'{"name": "Own name"}'}, ["Own name"]), ({"A/romfs/a": b"1", "B/romfs/a": b"2"}, ["A", "B"])):
@@ -150,6 +204,7 @@ class BrowseTests(unittest.TestCase):
     def test_problems_of_the_site_are_explained(self):
         for answer, message in ((urllib.error.URLError("offline"), "Could not reach GameBanana"), (IncompleteRead(b"{"), "Could not reach GameBanana"),
                                 (BadStatusLine("?"), "Could not reach GameBanana"), (b"<html>", "cannot read"), ([], "cannot read"),
+                                (b"[" * 200000, "cannot read"), (b"9" * 5000, "cannot read"),
                                 (b"x" * (browse.MAX_ANSWER + 1), "too large")):
             with self.subTest(message), self.site({"Mod/Index": answer}), self.assertRaisesRegex(ValueError, message):
                 self.ask(action="find")

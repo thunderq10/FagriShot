@@ -109,7 +109,10 @@ def _lettering(root):
     path = Path(root) / TUTORIAL_RECIPE
     if not path.exists():
         return {}
-    payload = zstandard.ZstdDecompressor().decompress(_ordinary(path).read_bytes(), max_output_size=48 << 20)
+    try:
+        payload = zstandard.ZstdDecompressor().decompress(_ordinary(path).read_bytes(), max_output_size=48 << 20)
+    except zstandard.ZstdError as exc:
+        raise LocalizationError("Invalid Arabic tutorial lettering recipe.") from exc
     entries = json.loads(payload)
     for name, entry in entries.items():
         if (not re.fullmatch(r"TUT_[A-Za-z0-9_]+", name)

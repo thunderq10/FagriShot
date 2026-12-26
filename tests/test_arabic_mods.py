@@ -8,7 +8,7 @@ import unittest
 
 import test_localization as fixtures
 from fagrishot import localization_layout as layout, mods
-from fagrishot.arabic_mods import combinable, merge_messages
+from fagrishot.arabic_mods import add_title, combinable, merge_messages, pictures
 from fagrishot.localization import LocalizationError, MessageTable, unpack
 
 
@@ -41,6 +41,59 @@ def archive(layouts):
         data += raw
     head = b"SFAT" + struct.pack("<HHI", 12, len(files), 0x65) + nodes + b"SFNT" + struct.pack("<HH", 8, 0) + names
     return b"SARC" + struct.pack("<HHIII", 20, 0xFEFF, 20 + len(head) + len(data), 20 + len(head), 0) + head + data
+
+
+TITLE = "Title_TitleLogo_USen^q"
+
+
+def menu(images, kind=1):
+    """An archive of menu pictures, {name: pixels}. kind stands for their size and format."""
+    heads = 48 + 8 * len(images)
+    places = heads + 128 * len(images)
+    names = places + 8 * len(images)
+    words = [struct.pack("<H", len(name)) + name.encode() + b"\0" for name in images]
+    pixels = names + sum(map(len, words))
+    table, headers, starts, data = b"", b"", b"", b""
+    for i, image in enumerate(images.values()):
+        table += struct.pack("<Q", heads + 128 * i)
+        headers += b"BRTI" + bytes(12) + struct.pack("<I60xI12x", kind, len(image))
+        headers += struct.pack("<QQQ8x", names + sum(map(len, words[:i])), 0, places + 8 * i)
+        starts += struct.pack("<Q", pixels + len(data))
+        data += image
+    size = pixels + len(data)
+    bntx = b"BNTX" + bytes(24) + struct.pack("<I4sIQ", size, b"Ounc", len(images), 48) + table + headers + starts + b"".join(words) + data
+    head = b"SFAT" + struct.pack("<HHIIIII", 12, 1, 0x65, 0xC3525D09, 1 << 24, 0, size) + b"SFNT\x08\0\0\0timg/__Combined.bntx\0\0\0\0"
+    return b"SARC" + struct.pack("<HHIII", 20, 0xFEFF, 20 + len(head) + size, 20 + len(head), 0) + head + bntx
+
+
+class PictureTests(unittest.TestCase):
+    arabic = menu({"Icon^q": b"icon", TITLE: b"ARABIC", "Frame^q": b"frame"})
+
+    def test_a_mod_keeps_its_pictures_and_gets_the_arabic_title(self):
+        # The mod changes an icon and the title, brings a larger frame and a new picture, and has them in another order.
+        modded = {"New^q": b"new", TITLE: b"OF MOD", "Frame^q": b"larger frame", "Icon^q": b"ICON"}
+        self.assertEqual(add_title(menu(modded), self.arabic), menu({**modded, TITLE: b"ARABIC"}))
+        self.assertEqual(add_title(menu({"Icon^q": b"icon", TITLE: b"TITLE.", "Frame^q": b"frame"}), self.arabic), self.arabic)
+        self.assertEqual([name.decode() for name in pictures(menu(modded))], list(modded))
+
+    def broken(self):
+        good = {"Icon^q": b"icon", TITLE: b"TITLE.", "Frame^q": b"frame"}
+        raw = menu(good)
+        at = raw.index(b"BRTI")
+        def with_value(place, form, value):
+            changed = bytearray(raw)
+            struct.pack_into(form, changed, place, value)
+            return bytes(changed)
+        return {"another size": menu({**good, TITLE: b"LONG TITLE"}), "another format": menu(good, 2), "a picture less": menu({TITLE: b"TITLE."}),
+                "no title": menu({"Icon^q": b"icon", "Frame^q": b"frame"}), "cut off": raw[:-3], "nothing": b"", "something else": bytes(500),
+                "another file": raw.replace(struct.pack("<I", 0xC3525D09), b"else"), "no picture": raw.replace(b"BRTI", b"else", 1),
+                "too many": with_value(raw.index(b"Ounc") + 4, "<I", 1 << 31), "the same twice": with_value(raw.index(b"Ounc") + 24, "<Q", 72),
+                "pixels outside": with_value(at + 80, "<I", 1 << 30), "a place far away": with_value(at + 112, "<Q", (1 << 64) - 1)}
+
+    def test_archives_that_do_not_fit_are_refused(self):
+        for what, raw in self.broken().items():
+            with self.subTest(what), self.assertRaises((LocalizationError, struct.error, OverflowError, KeyError)):
+                add_title(raw, self.arabic)
 
 
 class LayoutTests(unittest.TestCase):
@@ -79,6 +132,7 @@ class MergeTests(unittest.TestCase):
 
     def test_which_files_can_be_combined(self):
         for path, expected in (("Msg/USen/Job.msbt.zst", True), ("msg/usen/job.msbt.zst", True), ("Layout/Common.arc.zst", True), ("Font/a.bffnt.zst", False),
+                               ("Layout/Textures/Common.arc.zst", True), ("Layout/Textures/Title.arc.zst", False),
                                ("Layout/Title.arc.zst", False), ("Msg/EUen/Job.msbt.zst", False), ("Msg/USen/../x.msbt.zst", False)):
             with self.subTest(path):
                 self.assertEqual(combinable(path), expected)
@@ -144,6 +198,23 @@ class PlayTests(unittest.TestCase):
             self.assertEqual(names, ["001-A", "002-Arabic"])
             self.assertEqual(texts(MergeTests.arabic), texts(self.unpack(self.text / "Arabic/romfs/Msg/USen/Job.msbt.zst")))
             self.assertIn("Could not combine msg/usen/job.msbt.zst", told)
+
+    def test_menu_pictures_of_a_mod_stay_when_the_title_is_arabic(self):
+        path = "Layout/Textures/Common.arc.zst"
+        self.put(self.text / "Arabic/romfs", path, PictureTests.arabic)
+        modded = {"Icon^q": b"ICON", TITLE: b"OF MOD", "Frame^q": b"frame"}
+        self.put(self.dirs["mods"] / "A/romfs", path.lower(), menu(modded))
+        names, used, told = self.play()
+        self.assertEqual((names, told), (["001-A", "002-Arabic", "003-Arabic with mods"], ""))
+        self.assertEqual(used[path.lower()], menu({**modded, TITLE: b"ARABIC"}))
+        shown = mods.overview(self.dirs, self.romfs, [path])["mods"][0]
+        self.assertEqual((shown["combined"], shown["arabic_title"], shown["arabic_files"]), (0, True, 0))
+        for what, raw in PictureTests().broken().items():
+            self.put(self.dirs["mods"] / "A/romfs", path.lower(), raw)
+            names, used, told = self.play()
+            with self.subTest(what):
+                self.assertEqual((names, used[path.lower()]), (["001-A", "002-Arabic"], PictureTests.arabic))
+                self.assertIn("Could not combine layout/textures/common.arc.zst", told)
 
     def test_a_damaged_layout_does_not_stop_play(self):
         for damaged in (LayoutTests.raw[:-60], LayoutTests.raw[:60], b"SARC"):

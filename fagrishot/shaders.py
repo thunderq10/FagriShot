@@ -11,12 +11,12 @@ import re
 import shutil
 import struct
 import subprocess
-import tempfile
 import uuid
 
 from .build import EXE, PLAYER_PACKAGE, PRIVATE, ROOT, VENV, run, sha
 from .file_state import directory_stamp, read_verified, write_verified
-from .storage import write_json
+from .mod_files import delete
+from .storage import move, write_json
 
 
 SHADERS = ROOT / "tools/shaders"
@@ -26,6 +26,7 @@ HARNESS = (ROOT / "tools/spirv_harness/spirv_harness.dll" if PLAYER_PACKAGE.is_f
 LOCAL_DOTNET = SHADERS / "build/sdk-cache/sdk/dotnet.exe"
 TARGET = "vulkan1.3"
 HASH16 = re.compile(r"[0-9a-f]{16}")
+UNFINISHED = re.compile(r"[0-9a-f]{12}-pending-\w+|[0-9a-f]{64}-previous-[0-9a-f]{8}")
 FEATURE_ENV = ("FEFW_NO_FLOAT64", "FEFW_NO_DIVERGENT_BARRIERS")
 STAGE_NAMES = {"vs": "vertex", "ps": "fragment", "cs": "compute", "gs": "geometry",
                "tcs": "tessellationcontrol", "tes": "tessellationevaluation"}
@@ -239,20 +240,31 @@ def _dotnet():
     raise ValueError("Build the project-local .NET 10 shader tools with python scripts/build_shaders.py.")
 
 
+def _remove_unfinished(folder):
+    """The CLI holds its build lock through preparation and launch, so what an earlier attempt left here is not in use.
+    The last failed one stays until now for its log."""
+    for left in folder.iterdir():
+        if UNFINISHED.fullmatch(left.name):
+            delete(left)
+
+
 def prepare_shaders(paths, inv, dirs, jobs):
     identity = _identity(inv)
     cache = dirs["caches"] / "shaders" / _key(identity)
-    if (cache / "ready.json").is_file():
-        try:
+    try:
+        if (cache / "ready.json").is_file():
             return _ready(cache, identity)
-        except ValueError:
-            print("The cached shader outputs changed. Preparing a fresh copy.", flush=True)
+    except (OSError, ValueError):
+        print("The cached shader outputs changed. Preparing a fresh copy.", flush=True)
     harness_cmd = [HARNESS.with_suffix(".exe")] if PLAYER_PACKAGE.is_file() else [_dotnet(), HARNESS]
     validator = _validator()
     if not VENV.is_file():
         raise ValueError("Initialize the pinned Python environment with python scripts/setup_python.py.")
     cache.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=cache.name[:12] + "-pending-", dir=cache.parent))
+    _remove_unfinished(cache.parent)
+    # Not tempfile.mkdtemp: a folder it makes in a program run as administrator is closed to the player afterwards.
+    stage = cache.with_name(f"{cache.name[:12]}-pending-{uuid.uuid4().hex[:8]}")
+    stage.mkdir()
     print(f"Preparing private shaders in {stage}", flush=True)
     corpus, spirv = stage / "corpus", stage / "spirv"
     prepared = PRIVATE / "prepared-exefs"
@@ -290,17 +302,18 @@ def prepare_shaders(paths, inv, dirs, jobs):
             raise ValueError("Shader outputs changed during validation. Run Build game code again.")
         write_verified(stage / "verified-modules.json", b"spirv",
                        {"files": module_stamp, "receipt": sha(stage / "ready.json")})
-    # The CLI holds its build lock through preparation and launch. Keep failed attempts for diagnostics.
     previous = None
     if cache.exists():
         previous = cache.with_name(cache.name + "-previous-" + uuid.uuid4().hex[:8])
-        cache.rename(previous)
+        move(cache, previous)
     try:
-        stage.rename(cache)
+        move(stage, cache)
     except OSError:
         if previous is not None and not cache.exists():
-            previous.rename(cache)
+            move(previous, cache)
         raise
+    if previous is not None:
+        delete(previous)
     print(f"Validated {len(modules)} SPIR-V modules for {TARGET}, including all {runtime_count} required shaders. "
           f"Host DLSS replaces {len(console_cuda)} console CUDA kernels. See {cache / 'shader-report.json'}.", flush=True)
     return cache

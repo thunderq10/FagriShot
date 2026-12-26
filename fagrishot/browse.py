@@ -46,7 +46,7 @@ class Text(HTMLParser):
             self.parts.append("\n• ")
 
     def handle_endtag(self, tag):
-        self.hidden -= tag in ("script", "style")
+        self.hidden = max(self.hidden - (tag in ("script", "style")), 0)
         if tag in ("p", "h1", "h2", "h3", "h4", "ul", "ol"):
             self.parts.append("\n")
 
@@ -58,6 +58,7 @@ class Text(HTMLParser):
 def plain(html, limit):
     reader = Text()
     reader.feed(str(html or ""))
+    reader.close()              # Without it, text that ends like "Q&A" is still waiting for the rest of a character code.
     lines = (" ".join(line.split()) for line in "".join(reader.parts).splitlines())
     text = whole(re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip())
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " …"
@@ -89,9 +90,10 @@ def fetch(path):
 
 
 def ask(path):
+    text = fetch(path)
     try:
-        answer = json.loads(fetch(path))
-    except json.JSONDecodeError as exc:
+        answer = json.loads(text)
+    except (ValueError, RecursionError) as exc:
         raise ValueError("GameBanana sent an answer that FagriShot cannot read. Try again later.") from exc
     if not isinstance(answer, dict):
         raise ValueError("GameBanana sent an answer that FagriShot cannot read. Try again later.")

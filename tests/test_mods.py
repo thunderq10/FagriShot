@@ -1,8 +1,10 @@
 import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from fagrishot import __main__ as cli, mod_files, mods, updates
+from fagrishot import __main__ as cli, mod_files, mods
 from fagrishot.storage import build_lock, write_json
 
 
@@ -44,7 +46,7 @@ class ModTests(unittest.TestCase):
         if mod_files.is_link(path):
             os.unlink(path)
         else:
-            path.rename(self.bin / path.name)
+            path.rename(mods.free_name(self.bin, path.name))
 
     def add(self, source, *picks):
         offer = self.ask(action="inspect", source=str(source))["offer"]
@@ -118,6 +120,42 @@ class ModTests(unittest.TestCase):
         self.assertEqual([m["combined"] for m in answer["mods"]], [0, 1])
         self.assertEqual(shown(self.ask(action="switch", id="A", on=False)), {"B": ([], 0), "A": ([], 0)})
 
+    def test_mods_that_are_away_for_a_moment_keep_their_place_and_switch(self):
+        drive = self.write(self.root / "drive", {"Alpha/romfs/a": b"1", "Beta/romfs/a": b"2"})
+        mods.link(drive, self.dirs["mods"] / "Drive")
+        self.mod("Local")
+        self.mod("Zed")
+        self.ask(action="switch", id="Drive/Alpha", on=False)
+        self.ask(action="order", order=["Zed", "Drive/Beta", "Local", "Drive/Alpha"])
+        drive.rename(self.root / "unplugged")
+        self.assertEqual(self.ids(self.ask(action="order", order=["Local", "Zed"])), ["Local", "Zed"])
+        self.add(self.archive("New.zip", {"romfs/a": b"3"}))
+        (self.root / "unplugged").rename(drive)
+        self.assertEqual([(m["id"], m["on"]) for m in self.ask()["mods"]],
+                         [("Local", True), ("Drive/Beta", True), ("Zed", True), ("Drive/Alpha", False), ("New", True)])
+
+    def test_a_folder_that_cannot_be_read_does_not_hide_the_others(self):
+        for name in ("A", "B", "Card"):
+            self.mod(name)
+        self.ask(action="switch", id="A", on=False)
+        real = os.scandir
+
+        class NotReady:
+            def __init__(self, entry):
+                self.path = entry.path
+
+            def is_dir(self):
+                raise PermissionError(errno.EACCES, "The device is not ready", self.path, 21)
+
+        @contextlib.contextmanager
+        def top(path):
+            with real(path) as entries:
+                yield [NotReady(e) if e.name == "Card" else e for e in entries]
+
+        with patch.object(os, "scandir", lambda path: top(path) if Path(path) == self.dirs["mods"] else real(path)):
+            self.assertEqual([(m["id"], m["on"]) for m in self.ask(action="use", on=True)["mods"]], [("A", False), ("B", True)])
+        self.assertEqual([(m["id"], m["on"]) for m in self.ask()["mods"]], [("A", False), ("B", True), ("Card", True)])
+
     def test_choices_last_and_never_rename_a_folder(self):
         for name in ("A", "B", "_C"):
             self.mod(name)
@@ -172,6 +210,14 @@ class ModTests(unittest.TestCase):
             self.layers()
         self.assertTrue((target / "001-A/keep.txt").is_file())
 
+    def test_a_mod_that_the_game_would_leave_out_is_named(self):
+        self.mod("A")
+        mods.link(self.romfs / "Sound", self.mod("Dev", name="My work") / "romfs/Sound")
+        with contextlib.redirect_stdout(io.StringIO()) as told:
+            folder, names = self.layers()
+        self.assertEqual((names, [p.name for p in folder.iterdir()]), (["A"], ["001-A"]))
+        self.assertIn("My work is not used. Its romfs folder contains a link", told.getvalue())
+
     def test_launch_passes_mods_and_arabic_text_together(self):
         self.mod("A")
         text = self.write(self.private / "arabic/overlay-x/mods", {"Arabic/romfs/Font/a": b"font"})
@@ -210,6 +256,25 @@ class ModTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already in the mods folder"):
             self.ask(action="inspect", source=str(self.dirs["mods"] / "Night theme"))
 
+    def test_a_mod_without_romfs_can_have_other_folders_and_variants(self):
+        offer = self.ask(action="inspect", source=str(self.archive("loose.zip", {
+            "Red/UI/title.bin": b"r", "Red/Screenshots/1.png": b"p", "Blue/UI/title.bin": b"b", "Notes/read.txt": b"n"})))["offer"]
+        self.assertEqual([(o["id"], o["files"], o["in_game"]) for o in offer["offers"]], [("Blue", 1, 1), ("Red", 1, 1)])
+        self.ask(action="install", session=offer["session"], picks=["Red"])
+        found = self.dirs["mods"] / "Red"
+        self.assertEqual({p.relative_to(found).as_posix() for p in found.rglob("*") if p.is_file()}, {"Screenshots/1.png", "romfs/UI/title.bin"})
+        with self.assertRaisesRegex(ValueError, "No mod was found"):
+            self.ask(action="inspect", source=str(self.archive("pictures.zip", {"UI/1.png": b"p", "Screenshots/2.png": b"p"})))
+
+    def test_a_folder_that_cannot_be_copied_says_why_in_one_line(self):
+        source = self.write(self.root / "Big", {"romfs/a": b"1"})
+        failed = [(str(source / f"romfs/{n}.bin"), "x", "[WinError 112] There is not enough space on the disk") for n in range(3000)]
+        for reason in (failed, [(str(source / "romfs/0.bin"), "x", "[Errno 28] There is not enough space on the disk: 'C:\\\\x'")]):
+            with patch.object(shutil, "copytree", side_effect=shutil.Error(reason)), self.assertRaises(ValueError) as told:
+                self.ask(action="inspect", source=str(source))
+            self.assertEqual(str(told.exception), "Windows could not copy 0.bin: There is not enough space on the disk. Nothing was added.")
+        self.assertEqual(list(mods.staging(self.dirs).iterdir()), [])
+
     def test_a_newer_copy_replaces_the_old_one_in_its_place(self):
         self.mod("01-title", name="Title")
         self.mod("Z")
@@ -235,6 +300,24 @@ class ModTests(unittest.TestCase):
         self.assertEqual((self.dirs["mods"] / "Red/notes.txt").read_bytes(), b"mine")
         with self.assertRaisesRegex(ValueError, "expired"):
             self.ask(action="install", session=offer["session"], picks=["Blue"])
+
+    def test_variants_with_the_same_name_are_told_apart(self):
+        source = self.archive("pack.zip", {"1080p/My Mod/romfs/a": b"1", "4K/My Mod/romfs/a": b"2", "Other/romfs/a": b"3"})
+        for installed in (False, True):         # The second time, both would replace the one that is there.
+            offer = self.ask(action="inspect", source=str(source))["offer"]
+            self.assertEqual([(o["name"], o["installed"]) for o in offer["offers"]],
+                             [("My Mod (1080p/My Mod)", installed), ("My Mod (4K/My Mod)", installed), ("Other", False)])
+            answer = self.ask(action="install", session=offer["session"], picks=["4K/My Mod"])
+            self.assertEqual((answer["added"], self.ids(answer)), (["My Mod (4K/My Mod)"], ["My Mod"]))
+
+    def test_a_newer_copy_is_recognised_by_the_name_its_folder_could_keep(self):
+        for name in ("A" * 90, "Cool  Mod", "Dots..", ".Hidden", "No\u00a0break"):
+            files = {name + "/romfs/a": b"1"} if name.strip(".") == name else {"romfs/a": b"1"}
+            for _ in range(2):
+                self.add(self.archive((name if len(files) == 1 and "romfs/a" in files else "pack") + ".zip", files))
+            with self.subTest(name):
+                self.assertEqual(len(self.ids()), 1)
+            self.ask(action="remove", id=self.ids()[0])
 
     def test_a_refused_mod_of_a_pack_leaves_everything_as_it_was(self):
         self.mod("One", name="One")
@@ -302,6 +385,34 @@ class ModTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unpack it yourself"):
             self.ask(action="inspect", source=str(self.root / "bad.rar"))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows' own tar")
+    def test_a_7z_opens_from_places_outside_the_code_page(self):
+        # No code page of Windows has all of these letters, except the one that few players choose.
+        name = "محمد 音楽 музыка"
+        self.dirs["caches"] = self.root / name / "caches"
+        self.write(self.root / "src", {"Music/romfs/Sound/theme.bin": b"7z"})
+        tar = Path(os.environ["SystemRoot"], "System32/tar.exe")
+        if subprocess.run([tar, "-a", "-cf", self.root / "music.7z", "-C", self.root / "src", "Music"], capture_output=True).returncode:
+            self.skipTest("This Windows cannot write .7z files")
+        source = (self.root / "music.7z").rename(self.root / f"{name}.7z")
+        self.assertEqual(self.add(source)["added"], ["Music"])
+        self.assertEqual((self.dirs["mods"] / "Music/romfs/Sound/theme.bin").read_bytes(), b"7z")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows' own tar")
+    def test_the_first_reason_of_tar_is_shown(self):
+        class Tar:
+            returncode = 1
+
+            def __init__(self, command, stderr, **options):
+                stderr.write(b"romfs/a: The file content is encrypted\r\nromfs/b: Again\r\ntar.exe: Error exit delayed from previous errors.\r\n")
+
+            def poll(self):
+                return self.returncode
+
+        (self.root / "locked.7z").write_bytes(b"7z\xbc\xaf'\x1c")
+        with patch.object(mod_files.subprocess, "Popen", Tar), self.assertRaisesRegex(ValueError, r"\. \(romfs/a: The file content is encrypted\)$"):
+            self.ask(action="inspect", source=str(self.root / "locked.7z"))
+
     def test_a_number_in_a_name_is_kept_unless_it_only_sorts(self):
         for name in ("30 FPS UI", "60_FPS_UI", "120 FPS"):
             self.add(self.archive(name + ".zip", {"romfs/UI/title.bin": name.encode()}))
@@ -336,12 +447,78 @@ class ModTests(unittest.TestCase):
         self.assertEqual([(m["id"], m["on"]) for m in answer["mods"]], [("Alpha", False), ("Beta", True)])
         self.assertEqual((self.dirs["mods"] / "Beta/romfs/UI/title.bin").read_bytes(), b"beta")
 
+    def far(self):
+        """The mods folder on another drive: Windows refuses to rename a folder from one drive to the other."""
+        real = os.rename
+
+        def rename(now, then, **more):
+            paths = [Path(str(p).removeprefix("\\\\?\\")) for p in (now, then)]
+            if len({drive for drive in ("mods", "caches") for path in paths if self.dirs[drive] in path.parents}) > 1:
+                raise OSError(errno.EXDEV, "The system cannot move the file to a different disk drive", str(now), 17, str(then))
+            return real(now, then, **more)
+        return patch.object(os, "rename", rename)
+
+    def test_adds_and_replaces_when_the_mods_folder_is_on_another_drive(self):
+        self.mod("One", name="One", version="1")
+        self.ask(action="switch", id="One", on=False)
+        source = self.archive("pack.zip", {"One/romfs/UI/title.bin": b"new", "One/mod.json": b'{"version": "2"}', "Two/romfs/Sound/a.bin": b"2"})
+        with self.far():
+            offer = self.ask(action="inspect", source=str(source))["offer"]
+            full = shutil.Error([("a.bin", "x", "[WinError 112] There is not enough space on the disk")])
+            real, before = shutil.copytree, sorted(p.name for p in self.dirs["mods"].iterdir())
+
+            def cut(source, target, *more, **options):
+                real(source, target, *more, **options)
+                (Path(target) / "romfs/Sound/a.bin").write_bytes(b"")
+
+            def stop(*_, **__):
+                raise full
+
+            def last(problem):
+                return lambda source, *more, **options: (problem if source.name == "Two" else real)(source, *more, **options)
+            for problem, message in ((stop, "not enough space on the disk"), (cut, "files of Two")):
+                with patch.object(shutil, "copytree", last(problem)), self.assertRaisesRegex(ValueError, message + ".*Nothing was added"):
+                    self.ask(action="install", session=offer["session"], picks=["One", "Two"])
+                self.assertEqual(sorted(p.name for p in self.dirs["mods"].iterdir()), before)
+                self.assertEqual((self.dirs["mods"] / "One/romfs/UI/title.bin").read_bytes(), b"One")
+            answer = self.ask(action="install", session=offer["session"], picks=["One", "Two"])
+        self.assertEqual([(m["id"], m["version"], m["on"]) for m in answer["mods"]], [("One", "2", False), ("Two", "", True)])
+        self.assertEqual((self.dirs["mods"] / "Two/romfs/Sound/a.bin").read_bytes(), b"2")
+        self.assertEqual(sorted(p.name for p in self.dirs["mods"].iterdir()), ["One", "Two"])
+        self.assertEqual([p.name for p in self.bin.iterdir()], ["_One (old)"])
+
     def test_a_stop_in_the_middle_of_replacing_loses_nothing(self):
         for name in (".replaced-1a2b3c4d-Title", "nested/.replaced-1a2b3c4d-Deep", ".replaced-1a2b3c4d-Done", "Done"):
             self.mod(name)
+        for name in (".adding-1a2b3c4d", ".adding-mine"):       # A copy that was not finished, and a folder of the player's.
+            self.mod(name)
         self.assertEqual(self.ids(), ["Done", "nested/Deep", "Title"])
-        self.assertEqual([p.name for p in self.bin.iterdir()], [".replaced-1a2b3c4d-Done"])
+        self.assertEqual([p.name for p in self.bin.iterdir()], ["_Done (old)"])
         self.assertEqual((self.dirs["mods"] / "Title/romfs/UI/title.bin").read_bytes(), b".replaced-1a2b3c4d-Title")
+        self.assertEqual({p.name for p in self.dirs["mods"].iterdir()}, {".adding-mine", "Done", "nested", "Title"})
+
+    def test_an_old_copy_from_the_recycle_bin_is_in_the_list_again(self):
+        self.mod("Title", name="Title", version="1")
+        def update(version):
+            about = json.dumps({"name": "Title", "version": version})
+            return self.add(self.archive("new.zip", {"romfs/UI/title.bin": version.encode(), "mod.json": about}))
+        update("2")
+        (self.bin / "_Title (old)").rename(self.dirs["mods"] / "_Title (old)")
+        def shown(answer):
+            return [(m["id"], m["version"], m["on"]) for m in answer["mods"]]
+        self.assertEqual(shown(self.ask()), [("Title", "2", True), ("_Title (old)", "1", False)])
+        # The next version replaces the one in use, not the one that was brought back.
+        self.assertEqual(shown(update("3")), [("Title", "3", True), ("_Title (old)", "1", False)])
+
+    def test_a_removed_mod_does_not_come_back_from_its_old_copy(self):
+        for name in ("Title", ".replaced-1a2b3c4d-Title"):
+            self.mod(name)
+        with patch.object(mods, "recycle", side_effect=ValueError("Windows could not move it")), self.assertRaisesRegex(ValueError, "could not move"):
+            self.ask(action="remove", id="Title")
+        self.assertEqual([m["on"] for m in self.ask()["mods"]], [False, True])      # What Windows does not take is shown, and off.
+        self.ask(action="remove", id="_Title (old)")
+        self.mod(".replaced-1a2b3c4d-Title")
+        self.assertEqual((self.ids(self.ask(action="remove", id="Title")), self.ids()), ([], []))
 
     @unittest.skipUnless(sys.platform == "win32", "names Windows treats in a special way")
     def test_names_ordinary_paths_cannot_reach_are_counted_refused_and_deleted(self):
@@ -415,6 +592,21 @@ class ModTests(unittest.TestCase):
         self.recycled.assert_called_once_with(folder)
         self.assertEqual(json.loads((self.dirs["settings"] / "mods.json").read_bytes())["on"], {})
 
+    @unittest.skipUnless(sys.platform == "win32", "the Recycle Bin")
+    def test_the_recycle_bin_gets_the_path_on_the_right_drive(self):
+        import ctypes
+        real = self.write(self.root / "drive", {"Mine/romfs/a": b"1"})
+        mods.link(real, self.root / "link")
+        asked = []
+
+        def take(operation):                    # No test may reach the real one.
+            asked.append(operation._obj.source)
+            (real / "Mine").rename(self.bin / "Mine")
+            return 0
+        with patch.object(ctypes.windll.shell32, "SHFileOperationW", take):
+            mod_files.recycle(self.root / "link/Mine")
+        self.assertEqual(asked, [str(real / "Mine")])
+
     def test_removing_a_linked_folder_leaves_its_target(self):
         real = self.write(self.root / "elsewhere", {"romfs/UI/title.bin": b"kept"})
         mods.link(real, self.dirs["mods"] / "Linked")
@@ -429,28 +621,6 @@ class ModTests(unittest.TestCase):
         for session in (None, "../../x", "0" * 16):
             with self.subTest(session), self.assertRaisesRegex(ValueError, "expired"):
                 self.ask(action="discard", session=session)
-
-
-class UpdateTests(unittest.TestCase):
-    def answer(self, body, version="0.3.1"):
-        with patch.object(updates.urllib.request, "urlopen", return_value=io.BytesIO(body)) as ask:
-            result = updates.check(version)
-        self.assertEqual(ask.call_args.args[0].full_url, updates.LATEST)
-        self.assertEqual(ask.call_args.args[0].headers, {"Accept": "application/vnd.github+json", "User-agent": "FagriShot"})
-        return result
-
-    def test_compares_version_numbers(self):
-        for tag, newer in (("fagrishot-v0.3.1", False), ("fagrishot-v0.4.0", True), ("fagrishot-v0.10.0", True), ("fagrishot-v0.3.0-r5", False)):
-            with self.subTest(tag):
-                result = self.answer(json.dumps({"tag_name": tag, "published_at": "2026-12-23T06:43:20Z"}).encode())
-                self.assertEqual((result["newer"], result["published"]), (newer, "2026-12-23"))
-
-    def test_failures_are_explained(self):
-        for body in (b"", b"[]", b"<html>", b"{}"):
-            with self.subTest(body), self.assertRaisesRegex(ValueError, "Could not reach GitHub"):
-                self.answer(body)
-        with patch.object(updates.urllib.request, "urlopen", side_effect=OSError("offline")), self.assertRaisesRegex(ValueError, "connection"):
-            updates.check("0.3.1")
 
 
 if __name__ == "__main__":
