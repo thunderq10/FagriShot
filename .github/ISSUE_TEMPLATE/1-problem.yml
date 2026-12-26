@@ -1,0 +1,39 @@
+name: Problem · مشكلة
+description: Something in the launcher or the game doesn't work · شيء في المشغّل أو في اللعبة لا يعمل كما ينبغي
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time! Tell what you did, where you were in the launcher or the game, and what happened. English or Arabic, as you like. Please don't attach any files of the game.
+
+        <div dir="rtl">شكرًا لوقتك! اكتب ما فعلته، وأين كنت في المشغّل أو في اللعبة، وما الذي حدث، بالعربية أو بالإنجليزية كما تحب. ومن فضلك لا ترفق أي ملف من ملفات اللعبة.</div>
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? · ماذا حدث؟
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: FagriShot version · رقم الإصدار
+      description: At the bottom of the launcher's side bar · أسفل القائمة الجانبية في المشغّل
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Graphics card and Windows version · بطاقة الرسوم وإصدار ويندوز
+      placeholder: RTX 4060, Windows 11
+  - type: markdown
+    attributes:
+      value: |
+        If the game closes or doesn't start, its log helps a lot. In the launcher, choose **About**, then **Open logs folder**, and drag `FagriShot.log` into the box below. This page is public, and a log names your folders, often with your Windows user name.
+
+        <div dir="rtl">إذا أُغلقت اللعبة أو لم تبدأ، فالسجل يساعد كثيرًا. اختر في المشغّل <b>حول المشروع</b> ثم <b>فتح مجلد السجلات</b>، واسحب الملف <code>FagriShot.log</code> إلى المربع أدناه. هذه الصفحة عامة، والسجل يذكر أسماء مجلداتك، وفيها غالبًا اسم المستخدم في Windows.</div>
+  - type: textarea
+    id: log
+    attributes:
+      label: Picture or log · صورة أو سجل

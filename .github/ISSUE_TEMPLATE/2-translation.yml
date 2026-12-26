@@ -1,0 +1,26 @@
+name: Translation mistake · خطأ في الترجمة
+description: Arabic text that is wrong, cut off or hard to understand · نص عربي خاطئ أو مقصوص أو غير مفهوم
+title: "Translation: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping to make the Arabic text better! Write the text down or drag a picture of the screen into the first box. English or Arabic, as you like.
+
+        <div dir="rtl">شكرًا لمساعدتك في تحسين النص العربي! اكتب النص أو اسحب صورة للشاشة إلى المربع الأول، بالعربية أو بالإنجليزية كما تحب.</div>
+  - type: textarea
+    id: text
+    attributes:
+      label: Which text is it? · ما النص؟
+    validations:
+      required: true
+  - type: input
+    id: where
+    attributes:
+      label: Where does it appear? · أين يظهر؟
+      description: Chapter, menu or character · الفصل أو القائمة أو الشخصية
+  - type: textarea
+    id: better
+    attributes:
+      label: How should it read? · كيف ينبغي أن يكون؟
+      description: If you have a suggestion · إن كان لديك اقتراح
