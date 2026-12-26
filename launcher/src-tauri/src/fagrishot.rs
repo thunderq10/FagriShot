@@ -2,8 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod cpu;
 mod direct_play;
+mod player_update;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,6 +16,8 @@ struct ActiveTask {
     pid: u32,
     cancellable: bool,
     cancelled: bool,
+    /// Play checks the files before it opens the game, and it reports to this program. If this program ended now, the game would never open.
+    starting: bool,
 }
 
 #[derive(Default)]
@@ -58,7 +61,8 @@ fn managed_source(folder: &Path, exe: &Path) -> Result<PathBuf, String> {
     let repair = "The saved player location is missing or has changed. Open FagriShotLauncher.exe from the extracted player folder to reconnect the built game.";
     let recorded = std::fs::read_to_string(folder.join("player-root.txt")).map_err(|_| repair)?;
     let root = PathBuf::from(recorded.trim_end_matches(['\r', '\n']));
-    if !root.is_absolute() || !root.join("player-package.json").is_file() { return Err(repair.into()); }
+    // The launcher in that folder also undoes an update that stopped halfway.
+    if !root.is_absolute() || !root.join("player-package.json").is_file() || player_update::interrupted(&root) { return Err(repair.into()); }
     let installed = root.join("FagriShotLauncher.exe");
     let len = std::fs::metadata(exe).map_err(|_| repair)?.len();
     if std::fs::metadata(&installed).map_err(|_| repair)?.len() != len ||
@@ -97,13 +101,13 @@ fn command(args: &[String]) -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// The page gives the texts in its language. Nothing else in the window can be pressed while the picker is open.
 #[tauri::command]
-async fn pick(app: tauri::AppHandle, kind: String) -> Option<String> {
-    let dialog = app.dialog().file();
+async fn pick(window: tauri::WebviewWindow, kind: String, title: String, filter: Option<String>) -> Option<String> {
+    let dialog = window.dialog().file().set_parent(&window).set_title(title);
     let chosen = match kind.as_str() {
-        "ExeFS" | "RomFS" => dialog.set_title(format!("Select extracted {kind}")).blocking_pick_folder(),
-        "mod-folder" => dialog.set_title("Select the folder of a mod").blocking_pick_folder(),
-        "mod-file" => dialog.set_title("Select a mod").add_filter("Mods (.zip, .7z, .rar)", &["zip", "7z", "rar"]).blocking_pick_file(),
+        "ExeFS" | "RomFS" | "mod-folder" => dialog.blocking_pick_folder(),
+        "mod-file" => dialog.add_filter(filter.unwrap_or_default(), &["zip", "7z", "rar"]).blocking_pick_file(),
         _ => None,
     };
     chosen.and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
@@ -172,27 +176,29 @@ async fn overview() -> Result<serde_json::Value, String> {
     Ok(status)
 }
 
-#[tauri::command]
-async fn mods(app: tauri::AppHandle, request: serde_json::Value) -> Result<serde_json::Value, String> {
-    let args = vec!["mods".into(), request.to_string()];
-    if request["action"] != "download" { return json_command(args).await; }
-    // A download can take minutes. It reports its progress line by line and can be stopped.
+/// Every line of a program, even if a driver or the game writes something that is not UTF-8.
+fn lines(stream: impl Read) -> impl Iterator<Item = String> {
+    BufReader::new(stream).split(b'\n').map_while(Result::ok).map(|line| String::from_utf8_lossy(&line).trim_end_matches('\r').to_owned())
+}
+
+/// A download can take minutes. It reports its progress line by line and can be stopped.
+async fn watched_command(app: tauri::AppHandle, args: Vec<String>, mark: &'static str, event: &'static str) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Download>();
         let mut child = {
             let mut job = state.0.lock().unwrap();
             if job.is_some() { return Err("Another action is running.".into()); }
             let child = command(&args)?.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start FagriShot's local tools: {e}"))?;
-            *job = Some(ActiveTask { pid: child.id(), cancellable: true, cancelled: false });
+            *job = Some(ActiveTask { pid: child.id(), cancellable: true, cancelled: false, starting: false });
             child
         };
         let stderr = child.stderr.take().unwrap();
         let window = app.clone();
         let diagnostic = std::thread::spawn(move || {
             let mut text = String::new();
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                match line.strip_prefix("[download] ") {
-                    Some(progress) => { let _ = window.emit("mods-download", progress); }
+            for line in lines(stderr) {
+                match line.strip_prefix(mark) {
+                    Some(progress) => { let _ = window.emit(event, progress); }
                     None => { text.push_str(&line); text.push('\n'); }
                 }
             }
@@ -200,14 +206,23 @@ async fn mods(app: tauri::AppHandle, request: serde_json::Value) -> Result<serde
         });
         let output = child.wait_with_output().map_err(|e| e.to_string());
         let diagnostic = diagnostic.join().unwrap_or_default();
-        if state.0.lock().unwrap().take().is_some_and(|job| job.cancelled) { return Err("The download was cancelled.".into()); }
+        let cancelled = state.0.lock().unwrap().take().is_some_and(|job| job.cancelled);
         let output = output?;
         if !output.status.success() {
+            if cancelled { return Err("The download was cancelled.".into()); }
             return Err(if diagnostic.trim().is_empty() { format!("The local tools exited with {}.", output.status) } else { diagnostic.trim().to_owned() });
         }
         serde_json::from_slice(&output.stdout).map_err(|e| format!("Could not read the response from FagriShot: {e}"))
     }).await.map_err(|e| e.to_string())?
 }
+
+#[tauri::command]
+async fn mods(app: tauri::AppHandle, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    let args = vec!["mods".into(), request.to_string()];
+    if request["action"] != "download" { return json_command(args).await; }
+    watched_command(app, args, "[download] ", "mods-download").await
+}
+
 #[tauri::command]
 async fn cancel_download(app: tauri::AppHandle) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || stop(&app.state::<Download>().0)).await.map_err(|e| e.to_string())?
@@ -215,6 +230,26 @@ async fn cancel_download(app: tauri::AppHandle) -> Result<bool, String> {
 
 #[tauri::command]
 async fn updates() -> Result<serde_json::Value, String> { json_command(vec!["updates".into()]).await }
+
+/// What became of an update that was installed before this start.
+#[tauri::command]
+async fn update_outcome() -> Result<serde_json::Value, String> { json_command(vec!["update-finish".into()]).await }
+
+#[tauri::command]
+async fn prepare_update(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    watched_command(app, vec!["update-prepare".into()], "[update] ", "update-progress").await
+}
+
+/// The window closes, a helper exchanges the files, and the new version opens.
+#[tauri::command(async)]
+fn install_update(app: tauri::AppHandle, text: String) -> Result<(), String> {
+    if app.state::<Task>().0.lock().unwrap().is_some() || app.state::<Download>().0.lock().unwrap().is_some() {
+        return Err("Another action is running.".into());
+    }
+    player_update::begin(&source()?, &text)?;
+    app.exit(0);
+    Ok(())
+}
 
 #[tauri::command]
 async fn graphics(changes: BTreeMap<String, String>) -> Result<serde_json::Value, String> {
@@ -259,7 +294,7 @@ async fn action(app: tauri::AppHandle, action: String, exefs: String, romfs: Str
             if job.is_some() { return Err("Another action is running.".into()); }
             let child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start FagriShot's local tools: {e}"))?;
             let cancellable = action == "build-and-prepare";
-            *job = Some(ActiveTask { pid: child.id(), cancellable, cancelled: false });
+            *job = Some(ActiveTask { pid: child.id(), cancellable, cancelled: false, starting: action == "play" });
             if cancellable { let _ = app.emit("action-cancellable", &action); }
             child
         };
@@ -267,14 +302,34 @@ async fn action(app: tauri::AppHandle, action: String, exefs: String, romfs: Str
         let stderr = child.stderr.take().unwrap();
         std::thread::scope(|s| {
             let a = &app;
-            s.spawn(move || for line in BufReader::new(stdout).lines().map_while(Result::ok) { let _ = a.emit("build-line", line); });
-            s.spawn(move || for line in BufReader::new(stderr).lines().map_while(Result::ok) { let _ = a.emit("build-line", line); });
+            s.spawn(move || for line in lines(stdout) {
+                if line == direct_play::STARTED { started(a); }
+                let _ = a.emit("build-line", line);
+            });
+            s.spawn(move || for line in lines(stderr) { let _ = a.emit("build-line", line); });
         });
         let result = child.wait().map_err(|e| e.to_string());
         let cancelled = state.0.lock().unwrap().take().is_some_and(|job| job.cancelled);
+        let done = result.as_ref().is_ok_and(|status| status.success());
+        if let Some(window) = waiting(&app) {
+            // If the game did not open, the page says why.
+            let _ = if done { window.destroy() } else { window.show().and_then(|()| window.set_focus()) };
+        }
+        if done { return Ok(()); }
         if cancelled { return Err("Cancelled. Run the interrupted operation again when ready.".into()); }
-        if result?.success() { Ok(()) } else { Err("The operation stopped. See the last diagnostic below.".into()) }
+        result.and(Err("The operation stopped. See the last diagnostic below.".into()))
     }).await.map_err(|e| e.to_string())?
+}
+
+/// The window, if the player closed it while Play was starting. It is only hidden then.
+fn waiting(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    app.get_webview_window("main").filter(|window| !window.is_visible().unwrap_or(true))
+}
+
+/// The game opens now and does not need this program any more.
+fn started(app: &tauri::AppHandle) {
+    if let Some(job) = app.state::<Task>().0.lock().unwrap().as_mut() { job.starting = false; }
+    if let Some(window) = waiting(app) { let _ = window.destroy(); }
 }
 
 fn stop(state: &Mutex<Option<ActiveTask>>) -> Result<bool, String> {
@@ -286,7 +341,8 @@ fn stop(state: &Mutex<Option<ActiveTask>>) -> Result<bool, String> {
             use std::os::windows::process::CommandExt;
             let result = Command::new("taskkill").args(["/T", "/F", "/PID", &job.pid.to_string()])
                 .creation_flags(0x08000000).output().map_err(|e| format!("Could not cancel the operation: {e}"))?;
-            if !result.status.success() { return Err("Windows could not stop this operation.".into()); }
+            // 128: one of its programs was just ending by itself. The others are gone all the same.
+            if !matches!(result.status.code(), Some(0 | 128)) { return Err("Windows could not stop this operation.".into()); }
             job.cancelled = true;
             return Ok(true);
         }
@@ -320,8 +376,40 @@ fn require_webview(play_error: Option<&str>) {
     std::process::exit(2);
 }
 
+/// For problems that come up before there is a window.
+fn alarm(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+    #[cfg(windows)]
+    unsafe {
+        use windows::core::{w, HSTRING};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let _ = MessageBoxW(None, &HSTRING::from(message), w!("FagriShot"), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_log() {
+        let all: Vec<_> = super::lines(&b"one\r\n\xff two\n\nthree"[..]).collect();
+        assert_eq!(all, ["one", "\u{fffd} two", "", "three"]);
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == player_update::APPLY) { std::process::exit(player_update::apply(&args[1..])); }
+    if let Some(folder) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
+        match player_update::recover(folder) {
+            Ok(player_update::Found::Running) => std::process::exit(0),
+            Ok(_) => {}
+            Err(message) => {
+                // Only a command line has someone who reads what a program without a window writes.
+                if args.is_empty() || args == ["--play-game"] { alarm(&message); } else { let _ = writeln!(std::io::stderr(), "{message}"); }
+                std::process::exit(2);
+            }
+        }
+    }
     let play_error = if args == ["--play-game"] {
         match direct_play::run() {
             Ok(()) => return,
@@ -339,24 +427,23 @@ fn main() {
     #[cfg(windows)]
     require_webview(play_error.as_deref());
     let startup = tauri::Builder::default().plugin(tauri_plugin_dialog::init()).manage(Task::default()).manage(Download::default()).manage(play_error.clone())
-        .on_window_event(|win, ev| {
-            if matches!(ev, tauri::WindowEvent::Destroyed) {
+        .on_window_event(|win, ev| match ev {
+            tauri::WindowEvent::CloseRequested { api, .. } if win.state::<Task>().0.lock().unwrap().as_ref().is_some_and(|job| job.starting) => {
+                api.prevent_close();
+                let _ = win.hide();
+            }
+            tauri::WindowEvent::Destroyed => {
                 let _ = stop(&win.state::<Task>().0);
                 let _ = stop(&win.state::<Download>().0);
             }
+            _ => {}
         })
-        .invoke_handler(tauri::generate_handler![overview, graphics, arabic_text, mods, cancel_download, updates, open_page, open_folder, pick, action, cancel, startup_play_error])
+        .invoke_handler(tauri::generate_handler![overview, graphics, arabic_text, mods, cancel_download, updates, update_outcome, prepare_update, install_update, open_page, open_folder, pick, action, cancel, startup_play_error])
         .run(tauri::generate_context!());
     if let Err(error) = startup {
         let detail = format!("{}Could not open Game setup. Check that Microsoft Edge WebView2 Runtime is working and your Windows profile is writable.\n{error}\n\nWebView2 help: https://developer.microsoft.com/microsoft-edge/webview2/",
             play_error.map(|e| format!("{e}\n\n")).unwrap_or_default());
-        let _ = writeln!(std::io::stderr(), "{detail}");
-        #[cfg(windows)]
-        unsafe {
-            use windows::core::{w, HSTRING};
-            use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-            let _ = MessageBoxW(None, &HSTRING::from(detail), w!("FagriShot"), MB_OK | MB_ICONERROR);
-        }
+        alarm(&detail);
         std::process::exit(2);
     }
 }

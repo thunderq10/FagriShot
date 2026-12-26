@@ -4,9 +4,10 @@
 <title>FagriShot</title><link rel="icon" href="/icon.png"></head>
 <body><div id="shell"><aside><strong><img src="/icon.png" alt="">FagriShot</strong>
 <nav data-t-label="nav.main"><button data-page="setup" data-t="nav.setup"></button><button data-page="mods" data-t="nav.mods"></button><button data-page="data" data-t="nav.data"></button><button data-page="about" data-t="nav.about"></button></nav>
-<button id="language" type="button"></button>
+<button id="update-note" type="button" hidden></button><button id="language" type="button"></button>
 <small>Windows x64 &middot; <span data-version></span> <span data-t="preview"></span></small></aside>
 <main><header><h1 id="title"></h1></header>
+<div id="update-notice" class="card row between" role="status" hidden><p id="update-notice-text"></p><button id="update-notice-close" data-t="update.close"></button></div>
 
 <section id="setup"><div class="card"><div class="row between"><h2 dir="ltr">Fire Emblem: Fortune&rsquo;s Weave</h2><span class="tag" id="input-state"></span></div>
 <div id="direct-play-error" role="alert" hidden><h3 data-t="setup.stopped"></h3><pre id="play-diagnostic" dir="ltr"></pre></div>
@@ -65,7 +66,7 @@
 <ol id="mods-list"></ol>
 <div id="mods-empty" class="card empty" hidden><h2 data-t="mods.empty"></h2><p data-t="mods.emptyText"></p><button id="mods-find-first" data-t="find.tab"></button></div></div>
 <div id="mods-find" role="tabpanel" hidden><div class="card"><p data-t="find.intro"></p>
-<form id="find-form" class="row"><input id="find-text" type="search" maxlength="60" data-t-label="find.search"><button class="primary" data-t="find.go"></button><select id="find-sort" data-t-label="find.sort"></select><button type="button" data-link="mods" data-t="find.site"></button></form></div>
+<form id="find-form" class="row"><input id="find-text" type="search" maxlength="60" data-t-label="find.search"><button class="primary" data-t="find.go"></button><select id="find-sort" data-t-label="find.sort"></select><button type="button" data-link="mods" data-t="find.site"></button></form><div id="find-running" class="row between" hidden></div></div>
 <ol id="find-list"></ol><div class="row"><span id="find-status" role="status"></span><button id="find-retry" data-t="find.retry" hidden></button><button id="find-more" data-t="find.more" hidden></button></div></div></section>
 
 <section id="data" hidden><div class="card"><h2 data-t="data.title"></h2><dl>
@@ -77,9 +78,13 @@
 
 <section id="about" hidden><div class="card"><h2>FagriShot <span data-version></span></h2><p data-t="about.text"></p>
 <h3 data-t="about.updates"></h3><p data-t="about.updatesText"></p>
-<div class="row"><button id="update-check" data-t="about.check"></button><button id="update-open" data-link="releases" data-t="about.download" hidden></button><span id="update-result" role="status"></span></div>
+<div class="row"><button id="update-check" data-t="about.check"></button><button id="update-install" class="primary" hidden></button><button id="update-open" data-link="releases" hidden></button><span id="update-result" role="status"></span></div>
+<div id="update-progress" hidden><span id="update-step" role="status"></span> <span id="update-amount" aria-hidden="true"></span><progress id="update-bar" max="100" data-t-label="update.progress"></progress><p data-t="update.hint"></p><button id="update-cancel" data-t="find.cancel"></button></div>
+<label class="inline"><input id="update-auto" class="switch" type="checkbox"> <span data-t="about.auto"></span></label>
 <h3 data-t="about.report"></h3><p data-t="about.reportText"></p><div class="row"><button data-link="issues" data-t="about.issues"></button><button data-open="logs" data-t="about.logs"></button></div>
 <h3 data-t="about.credits"></h3><p data-t="about.creditsText"></p></div></section>
 
 <footer data-t-label="activity"><div class="row between"><span role="status" id="feedback"></span><button id="retry" data-t="activity.retry" hidden></button><button id="cancel" data-t="activity.cancel" hidden></button></div><pre id="output" dir="ltr" tabindex="0" data-t-label="activity.log"></pre></footer>
-</main></div><div id="drop" hidden><strong data-t="mods.drop"></strong></div><script type="module" src="/src/fagrishot.js"></script></body></html>
+</main></div><div id="drop" hidden><strong data-t="mods.drop"></strong></div>
+<dialog id="question" role="alertdialog" aria-labelledby="question-text"><form method="dialog"><p id="question-text"></p><div class="row"><button id="question-yes" class="primary" value="yes"></button><button id="question-no" value="no" autofocus></button></div></form></dialog>
+<script type="module" src="/src/fagrishot.js"></script></body></html>

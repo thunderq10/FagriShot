@@ -35,6 +35,9 @@ nav { display: grid; gap: 6px; }
 nav button, #language { border: 0; background: transparent; color: var(--side-text); text-align: start; font-weight: 500; padding: 11px 13px; }
 nav button[aria-current=page], nav button:not(:disabled):hover, #language:not(:disabled):hover { background: var(--side-active); color: #fff; }
 #language { margin-top: auto; border: 1px solid var(--side-active); }
+#update-note { margin-top: auto; background: var(--accent); border-color: var(--accent); color: var(--on-accent); text-align: start; }
+#update-note:not(:disabled):hover { background: var(--accent-hover); }
+#update-note:not([hidden]) + #language { margin-top: -14px; }
 aside small { color: var(--side-muted); }
 
 main { width: 100%; max-width: 1150px; margin: 0 auto; padding: clamp(22px, 4vw, 54px); }
@@ -61,7 +64,7 @@ details { margin: 14px 0; }
 dt { font-weight: 650; }
 dd { margin: 3px 0 12px; }
 #data dd { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
-#data dd span { overflow-wrap: anywhere; font: 13px Consolas, monospace; }
+#data dd span { overflow-wrap: anywhere; font: 13px Consolas, "Segoe UI", monospace; }
 #data dd button { padding: 4px 12px; }
 code, kbd { font: 13px Consolas, monospace; direction: ltr; unicode-bidi: isolate; }
 kbd { display: inline-block; border: 1px solid var(--control-line); border-bottom-width: 2px; border-radius: 4px; padding: 1px 7px; background: var(--control); color: var(--control-text); }
@@ -70,13 +73,19 @@ kbd { display: inline-block; border: 1px solid var(--control-line); border-botto
 .keys div { display: flex; justify-content: space-between; gap: 12px; align-items: center; border-bottom: 1px solid var(--soft); padding: 4px 0; }
 .keys dt { font-weight: 500; }
 .keys dd { margin: 0; white-space: nowrap; }
-pre { font: 12px/1.5 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 190px; overflow: auto; background: var(--note); margin: 8px 0 0; padding: 8px; border-radius: 4px; text-align: left; }
+/* Every line of the log has the direction of its own language. */
+pre { font: 12px/1.5 Consolas, "Segoe UI", monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 190px; overflow: auto; background: var(--note); margin: 8px 0 0; padding: 8px; border-radius: 4px; text-align: start; unicode-bidi: plaintext; }
 pre:empty { display: none; }
 progress { display: block; width: min(100%, 360px); height: 10px; margin-top: 10px; accent-color: var(--accent); }
 footer { color: var(--muted); margin-top: 8px; }
 #feedback { font-size: 14px; }
 #build-help { margin-top: 18px; }
-#build-progress { margin-top: 16px; }
+#build-progress, #update-progress { margin-top: 16px; }
+#update-progress p { margin-top: 10px; }
+#about label { margin-top: 14px; }
+#update-amount { color: var(--muted); margin-inline-start: 6px; font-variant-numeric: tabular-nums; }
+#update-notice { border-color: var(--accent); flex-wrap: nowrap; }
+#update-notice p { margin: 0; color: var(--text); }
 #build-phase { display: block; font-weight: 600; }
 
 .switch { appearance: none; position: relative; width: 38px; height: 22px; flex: none; margin: 0; border-radius: 11px; border: 1px solid var(--control-line); background: var(--soft); cursor: pointer; vertical-align: middle; transition: background .15s; }
@@ -107,10 +116,11 @@ footer { color: var(--muted); margin-top: 8px; }
 .find-details { grid-column: 1 / -1; border-top: 1px solid var(--soft); margin-top: 10px; padding-top: 10px; }
 .find-text { white-space: pre-line; max-height: 260px; overflow: auto; overflow-wrap: anywhere; }
 .find-file { display: flex; gap: 16px; justify-content: space-between; align-items: flex-start; border: 1px solid var(--soft); border-radius: 6px; padding: 10px 14px; margin-bottom: 8px; }
-.find-file p { margin: 4px 0 0; }
+.find-file p { margin: 4px 0 0; overflow-wrap: anywhere; }
 .find-file strong { overflow-wrap: anywhere; }
 .find-file > button { flex: none; }
 .find-progress { display: grid; gap: 8px; justify-items: end; width: 170px; }
+#find-running { margin-top: 12px; overflow-wrap: anywhere; }
 #mods-list, #find-list { list-style: none; margin: 0; padding: 0; }
 #mods-list.unused { opacity: .55; }
 .mod { display: grid; grid-template-columns: auto 52px minmax(0, 1fr) auto; gap: 4px 16px; align-items: start; padding: 14px 18px; }
@@ -120,8 +130,8 @@ footer { color: var(--muted); margin-top: 8px; }
 .mod h3 { margin: 4px 0 2px; font-size: 16px; display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; overflow-wrap: anywhere; }
 .mod-facts { margin: 0; font-size: 13px; display: flex; flex-wrap: wrap; gap: 0 14px; }
 .mod details { margin: 8px 0 0; font-size: 14px; }
-.mod details p { margin: 6px 0; }
-.mod .path { font: 12px Consolas, monospace; overflow-wrap: anywhere; }
+.mod details p { margin: 6px 0; overflow-wrap: anywhere; }
+.mod .path { font: 12px Consolas, "Segoe UI", monospace; overflow-wrap: anywhere; }
 /* A path runs from left to right, but it belongs to the text on the right. */
 :root[dir=rtl] .mod .path { text-align: right; }
 .mod-order { display: flex; gap: 4px; margin-top: 8px; }
@@ -135,8 +145,19 @@ footer { color: var(--muted); margin-top: 8px; }
 .offer { display: flex; gap: 12px; align-items: flex-start; font-weight: 400; margin: 0; border: 1px solid var(--soft); border-radius: 6px; padding: 10px 14px; }
 .offer input { width: 18px; height: 18px; margin: 3px 0 0; accent-color: var(--accent); }
 .offer p { margin: 4px 0 0; }
+#question { width: min(480px, 90vw); padding: 22px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--text); }
+#question::backdrop { background: rgb(0 0 0 / .45); }
+#question p { margin: 0 0 18px; color: var(--text); overflow-wrap: anywhere; }
 #drop { position: fixed; inset: 0; background: color-mix(in srgb, var(--accent) 88%, transparent); color: var(--on-accent); display: grid; place-items: center; font-size: 26px; pointer-events: none; }
 
+/* Contrast themes of Windows replace every background. What a background tells has to be told in their colours. */
+@media (forced-colors: active) {
+  .switch { forced-color-adjust: none; background: Canvas; border-color: CanvasText; }
+  .switch::after { background: CanvasText; }
+  .switch:checked { background: Highlight; border-color: Highlight; }
+  .switch:checked::after { background: HighlightText; }
+  nav button[aria-current=page], .tabs button[aria-selected=true] { text-decoration: underline; }
+}
 @media (max-width: 760px) {
   #shell { grid-template-columns: 150px 1fr; }
   aside { padding: 18px 8px; }

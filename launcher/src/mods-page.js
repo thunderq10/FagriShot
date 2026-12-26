@@ -1,6 +1,8 @@
 import {invoke} from '@tauri-apps/api/core';
 import {getCurrentWebview} from '@tauri-apps/api/webview';
+import {redraw} from './keyboard.js';
 import {amount, backend, language, onLanguage, t} from './language.js';
+import {ask, asking} from './question.js';
 
 const id = key => document.getElementById(key);
 const opened = new Set();
@@ -64,6 +66,7 @@ function row(mod, index) {
   about.append(heading, facts(mod));
   const notes = [...badges(mod).map(b => t(b[2])), ...mod.replaced.map(r => amount('mods.replaced', r.files, {name: isolated(r.name)}))];
   if (mod.combined) notes.push(amount('mods.combined', mod.combined));
+  if (mod.arabic_title) notes.push(t('mods.arabicTitle'));
   if (mod.arabic_files) notes.push(amount('mods.replacedArabic', mod.arabic_files));
   const details = element('details'), remove = button(t('mods.remove'), () => removeMod(mod), t('mods.remove') + ' ' + mod.name);
   details.open = opened.has(mod.id);
@@ -97,7 +100,7 @@ function render() {
   id('mods-enabled').disabled = busy || !data;
   id('mods-summary').textContent = mods.length ? t('mods.summary', {on, total: mods.length}) : '';
   id('mods-order').textContent = mods.length > 1 || (mods.length && arabic) ? t(arabic ? 'mods.orderArabic' : 'mods.order') : '';
-  id('mods-list').replaceChildren(...mods.map(row));
+  redraw(id('mods-list'), ...mods.map(row));
   id('mods-list').classList.toggle('unused', data?.enabled === false);
   id('mods-empty').hidden = !data || mods.length > 0;
   for (const key of ['mods-add', 'mods-add-folder']) id(key).disabled = busy || blocked || !data;
@@ -118,6 +121,7 @@ function renderOffer() {
   const heading = element('h2', '', t('mods.offer', {source: isolated(offer.source)})), list = element('div', 'offers');
   for (const item of offer.offers) {
     const label = element('label', 'offer'), box = element('input'), text = element('div'), name = element('strong');
+    label.dataset.mod = item.id;
     box.type = 'checkbox';
     box.checked = offer.chosen.has(item.id);
     box.disabled = busy || !item.files;
@@ -135,7 +139,7 @@ function renderOffer() {
   add.disabled = busy || blocked || !offer.chosen.size;
   cancel.disabled = busy;
   row.append(add, cancel);
-  panel.replaceChildren(heading, ...(offer.offers.length > 1 ? [element('p', '', t('mods.offerMany'))] : []), list, row);
+  redraw(panel, heading, ...(offer.offers.length > 1 ? [element('p', '', t('mods.offerMany'))] : []), list, row);
 }
 
 // ---- requests
@@ -168,10 +172,9 @@ function move(index, by) {
     [...buttons ?? []].sort((a, b) => a.disabled - b.disabled || (by > 0 ? -1 : 1))[0]?.focus();
   });
 }
-function removeMod(mod) {
-  if (window.confirm(t('mods.confirmRemove', {name: mod.name}))) {
-    change({action: 'remove', id: mod.id}, () => say(() => t('mods.removed', {name: isolated(mod.name)})));
-  }
+async function removeMod(mod) {
+  if (!await ask(t('mods.confirmRemove', {name: isolated(mod.name)}), t('mods.remove')) || blocked) return;
+  change({action: 'remove', id: mod.id}, () => say(() => t('mods.removed', {name: isolated(mod.name)})));
 }
 // A file of the player's or a download: show what is in it. Returns the problem, if there was one.
 export async function receive(request, waiting) {
@@ -190,11 +193,14 @@ export async function receive(request, waiting) {
   id('mods-confirm')?.focus({preventScroll: true});
   return undefined;
 }
-export async function inspect(source) {
-  if (busy || blocked || !source) return;
+export async function inspect(source, others = false) {
+  if (!source) return;
   show();
+  if (busy) return;           // The page shows what it is busy with.
+  if (blocked) { say(() => t('mods.wait')); return; }
   const name = source.split(/[\\/]/).pop();
-  await receive({action: 'inspect', source}, () => t('mods.reading', {source: isolated(name)}));
+  const problem = await receive({action: 'inspect', source}, () => t('mods.reading', {source: isolated(name)}));
+  if (others && !problem) say(() => t('mods.oneByOne', {source: isolated(name)}));
 }
 function install() {
   const {session, chosen} = offer;
@@ -214,6 +220,7 @@ async function discard() {
 }
 
 export const modsBusy = () => busy || blocked;
+export const modsWorking = () => busy;
 export const installedPages = () => new Set((data?.mods ?? []).map(m => m.page).filter(Boolean));
 export function blockMods(value) { if (blocked !== value) { blocked = value; render(); } }
 // The Arabic text can be switched while a download runs. The list is then read again afterwards.
@@ -226,16 +233,21 @@ export function bindMods(open) {
   show = open;
   id('mods-enabled').onchange = () => change({action: 'use', on: id('mods-enabled').checked});
   id('mods-refresh').onclick = () => { say(null); refreshMods(); };
-  for (const [key, kind] of [['mods-add', 'mod-file'], ['mods-add-folder', 'mod-folder']]) {
+  let picking = false;
+  for (const [key, kind, title] of [['mods-add', 'mod-file', 'mods.pickFile'], ['mods-add-folder', 'mod-folder', 'mods.pickFolder']]) {
     id(key).onclick = async () => {
-      try { await inspect(await invoke('pick', {kind})); } catch (error) { say(() => backend(error)); }
+      if (picking) return;            // The picker takes a moment to open. A second click must not open a second one.
+      picking = true;
+      try { await inspect(await invoke('pick', {kind, title: t(title), filter: t('mods.pickKinds')})); }
+      catch (error) { say(() => backend(error)); }
+      finally { picking = false; }
     };
   }
   onLanguage(render);
   getCurrentWebview().onDragDropEvent(({payload}) => {
-    const wanted = payload.type === 'enter' && payload.paths.length && !busy && !blocked;
+    const wanted = payload.type === 'enter' && payload.paths.length && !busy && !blocked && !asking();
     if (payload.type !== 'over') id('drop').hidden = !wanted;
-    if (payload.type === 'drop' && payload.paths.length) inspect(payload.paths[0]);
+    if (payload.type === 'drop' && payload.paths.length && !asking()) inspect(payload.paths[0], payload.paths.length > 1);
   }).catch(error => say(() => backend(error)));
   render();
 }

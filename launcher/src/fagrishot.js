@@ -6,16 +6,32 @@ import {backend, language, onLanguage, setLanguage, t, translatePage} from './la
 import {bindFind, showFind} from './find-mods.js';
 import {bindMods, blockMods, refreshMods} from './mods-page.js';
 import {bindPreferences, blockPreferences, loadArabic, preferencesBusy} from './player-preferences.js';
+import {bindUpdates, blockUpdates, startUpdates, updateBusy} from './player-update.js';
+import {keepFocus} from './keyboard.js';
+import {ask} from './question.js';
 
 const q = id => document.getElementById(id);
 const headings = {setup:'nav.setup', mods:'nav.mods', data:'nav.data', about:'title.about'};
-let status, page = 'setup', phase, feedback, update;
+let status, page = 'setup', phase, feedback;
 let loadedLocations = false;
 let active;
 let picking = false;
+let warnings = [], playError;
 
 // Texts that appear while the window is open are kept as functions, so that they follow the language.
 function say(make) { feedback = make; q('feedback').textContent = make ? make() : ''; }
+function showWarnings() {
+  q('settings-warning').textContent = warnings.map(backend).join(' ');
+  q('settings-warning').hidden = !warnings.length;
+}
+// A line of the log in the player's language. What other programs write stays as it is, with its indentation.
+const told = line => { const text = backend(line); return text === line.trim() ? line : text; };
+function showPlayError() {
+  q('play-diagnostic').textContent = String(playError ?? '').split(/\r?\n/).map(told).join('\n');
+  q('direct-play-error').hidden = !playError;
+}
+// The path of a folder. Explorer's "Copy as path" puts quotation marks around it.
+const folder = key => q(key).value.trim().replace(/^"(.*)"$/, '$1');
 
 function navigate(next) {
   page = next;
@@ -27,13 +43,15 @@ function navigate(next) {
 }
 
 function controls() {
-  const externalBusy = !status || Boolean(active) || picking;
+  const externalBusy = !status || Boolean(active) || picking || updateBusy();
   blockPreferences(externalBusy);
   blockMods(externalBusy);
   const blocked = externalBusy || preferencesBusy();
-  const exefs = q('exefs').value;
-  const romfs = q('romfs').value;
-  const bothEntered = Boolean(exefs.trim() && romfs.trim());
+  // A damaged installation may have no status. An update can then still repair it.
+  blockUpdates(Boolean(active) || picking || preferencesBusy());
+  const exefs = folder('exefs');
+  const romfs = folder('romfs');
+  const bothEntered = Boolean(exefs && romfs);
   const selected = (status?.locations_saved || status?.locations_detected) && exefs === status.exefs && romfs === status.romfs;
   const needsRepair = Boolean(status?.settings_warning);
   for (const button of document.querySelectorAll('[data-action],[data-pick]')) {
@@ -46,8 +64,8 @@ function controls() {
   q('cancel').hidden = !active?.canCancel;
   q('cancel').disabled = !active?.canCancel || active.cancelPending;
   if (status) {
-    q('input-state').textContent = t('state.' + (!exefs.trim() && !romfs.trim() ? 'both' :
-      !exefs.trim() ? 'exefs' : !romfs.trim() ? 'romfs' :
+    q('input-state').textContent = t('state.' + (!exefs && !romfs ? 'both' :
+      !exefs ? 'exefs' : !romfs ? 'romfs' :
       !selected ? 'new' : status.play_ready ? 'ready' : !status.exefs_present ? 'noExefs' :
       !status.romfs_present ? 'noRomfs' : status.locations_detected ? 'detected' : 'found'));
     q('play').classList.toggle('primary', status.play_ready === true);
@@ -55,6 +73,7 @@ function controls() {
     q('build-help').textContent = t(status.play_ready ? 'setup.helpReady' : !status.build_available ? 'setup.helpPackage' :
       status.exe_built ? 'setup.helpRebuild' : 'setup.helpBuild');
   }
+  keepFocus();
 }
 
 // A backup is named after its time in UTC, such as 20261126T102006838211Z-78a53bb3. Players see it in their own time.
@@ -81,8 +100,8 @@ async function refresh(reloadLocations = false) {
   loadedLocations = true;
   status = next;
   for (const key of ['settings','saves','mods','logs']) q('loc-'+key).textContent = status[key];
-  q('settings-warning').textContent = [status.settings_warning, status.setup_error, status.cpu_error].filter(Boolean).map(backend).join(' ');
-  q('settings-warning').hidden = !q('settings-warning').textContent;
+  warnings = [status.settings_warning, status.setup_error, status.cpu_error].filter(Boolean);
+  showWarnings();
   showBackups();
   q('retry').hidden = true;
   controls();
@@ -90,8 +109,8 @@ async function refresh(reloadLocations = false) {
 
 function statusFailed(error) {
   status = undefined;
-  q('settings-warning').textContent = backend(error);
-  q('settings-warning').hidden = false;
+  warnings = [error];
+  showWarnings();
   say(() => t('activity.noStatus'));
   q('retry').hidden = false;
   controls();
@@ -99,7 +118,7 @@ function statusFailed(error) {
 
 function log(line) {
   const out = q('output');
-  out.append(document.createTextNode(line+'\n'));
+  out.append(document.createTextNode(told(line)+'\n'));
   while (out.childNodes.length > 400) out.firstChild.remove();
   out.scrollTop = out.scrollHeight;
   if (active?.action === 'build-and-prepare') {
@@ -113,10 +132,9 @@ function showPhase() {
 }
 
 async function run(action) {
-  const trigger = document.querySelector(`[data-action="${action}"]`);
+  const trigger = document.querySelector(`[data-action="${action}"]`), backupId = q('snapshot').value;
+  if (action === 'restore' && !await ask(t('data.confirm', {id: backupTime(backupId)}), t('data.restore'))) return;
   if (active || trigger.disabled) return;
-  const backupId = q('snapshot').value;
-  if (action === 'restore' && !window.confirm(t('data.confirm', {id: backupTime(backupId)}))) return;
   active = {action, canCancel:false, cancelPending:false};
   const building = action === 'build-and-prepare';
   q('build-progress').hidden = !building;
@@ -126,9 +144,10 @@ async function run(action) {
   say(() => t(action === 'play' ? 'activity.opening' : 'activity.running'));
   q('output').replaceChildren();
   try {
-    await invoke('action',{action, exefs:q('exefs').value, romfs:q('romfs').value, backupId});
-    if (building || action === 'play') q('direct-play-error').hidden = true;
-    if (building || ['restore','backup','backups'].includes(action)) {
+    await invoke('action',{action, exefs:folder('exefs'), romfs:folder('romfs'), backupId});
+    if (building || action === 'play') { playError = undefined; showPlayError(); }
+    // Play has made a backup as well.
+    if (action !== 'doctor') {
       try { await refresh(building); } catch (error) { statusFailed(error); return; }
     }
     const built = building && status?.play_ready;
@@ -149,7 +168,7 @@ for (const button of document.querySelectorAll('[data-pick]')) button.onclick = 
   picking = true;
   controls();
   try {
-    const value = await invoke('pick',{kind:button.dataset.pick});
+    const value = await invoke('pick',{kind:button.dataset.pick, title:t('setup.pick' + button.dataset.pick)});
     if (value) q(button.dataset.pick.toLowerCase()).value = value;
   } catch (error) { say(() => backend(error)); }
   finally { picking = false; controls(); }
@@ -184,26 +203,13 @@ async function loadStatus() {
   } catch (error) { statusFailed(error); }
   finally { q('retry').disabled = false; }
 }
-q('retry').onclick = loadStatus;
+q('retry').onclick = () => { loadStatus(); loadArabic().then(refreshMods); };
 for (const button of document.querySelectorAll('[data-open]')) {
   button.onclick = () => invoke('open_folder', {folder: button.dataset.open}).catch(error => say(() => backend(error)));
 }
 for (const button of document.querySelectorAll('[data-link]')) {
   button.onclick = () => invoke('open_page', {page: button.dataset.link}).catch(error => say(() => backend(error)));
 }
-function showUpdate() {
-  q('update-open').hidden = !update?.newer;
-  q('update-result').textContent = !update ? '' : update.checking ? t('about.checking') : update.error ? backend(update.error) :
-    t(update.newer ? 'about.newer' : 'about.latest', {version: update.latest, current: update.current, date: update.published});
-}
-q('update-check').onclick = async () => {
-  q('update-check').disabled = true;
-  update = {checking: true};
-  showUpdate();
-  try { update = await invoke('updates'); }
-  catch (error) { update = {error}; }
-  finally { q('update-check').disabled = false; showUpdate(); }
-};
 function showLanguage() {
   // The button names the other language in that language.
   q('language').textContent = language === 'ar' ? 'English' : 'العربية';
@@ -217,27 +223,36 @@ onLanguage(() => {
   navigate(page);
   showLanguage();
   showPhase();
-  showUpdate();
+  showWarnings();
+  showPlayError();
   say(feedback);
   if (status) showBackups();
   controls();
 });
+// Loading the page again would lose the progress and the Cancel button of what is running. The menu of the right mouse button offers it as
+// well. In a text field and on marked text of the log or a path it stays, for Copy and Paste.
+addEventListener('keydown', event => {
+  if (event.key === 'F5' || event.key === 'BrowserRefresh' || event.ctrlKey && (event.code === 'KeyR' || event.key?.toLowerCase() === 'r')) event.preventDefault();
+});
+addEventListener('contextmenu', event => {
+  if (!event.target.closest('input') && !(event.target.closest('pre, dd') && String(getSelection()))) event.preventDefault();
+});
 translatePage();
 showLanguage();
 bindPreferences(controls);
+bindUpdates(controls, () => navigate('about'));
 bindMods(() => { navigate('mods'); showFind(false); });
 bindFind();
 q('mods-find-first').onclick = () => showFind(true);
 loadArabic().then(refreshMods);
 navigate('setup');
 controls();
-getVersion().then(version => {
-  for (const label of document.querySelectorAll('[data-version]')) label.textContent = version;
+const version = getVersion();
+version.then(number => {
+  for (const label of document.querySelectorAll('[data-version]')) label.textContent = number;
 }).catch(error => log(String(error)));
 invoke('startup_play_error').then(error => {
-  if (error) {
-    q('play-diagnostic').textContent = error;
-    q('direct-play-error').hidden = false;
-  }
+  playError = error;
+  showPlayError();
 }).catch(error => log(String(error)));
-loadStatus();
+loadStatus().then(() => version.catch(() => '')).then(startUpdates);

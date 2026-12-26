@@ -68,6 +68,9 @@ def parser():
     for name, choices in OPTIONS.items():
         graphics.add_argument("--" + name, choices=choices)
     commands.add_parser("updates", help="Look for a newer player on GitHub")
+    commands.add_parser("update-prepare", help="Download the newest player and make it ready beside this one")
+    commands.add_parser("update-finish", help="Tidy up after an update and tell what became of it")
+    commands.add_parser("update-test", help="Load every part of this player once")
     commands.add_parser("mods", help="List or change the player's mods").add_argument(
         "request", nargs="?", default="{}", help="A request of the launcher as JSON. Without it, the list.")
     commands.add_parser("arabic-status").add_argument("--json", action="store_true")
@@ -108,7 +111,7 @@ def diagnostic(dirs, paths):
     mods = overview(dirs)
     names = ", ".join(m["name"] for m in mods["mods"] if m["on"])
     print(f"Mods: {'used' if mods['enabled'] else 'not used'} at Play | on: {names or 'none'} | installed: {len(mods['mods'])}")
-    print("Updates: manual. Choose Check for updates under About, or download the Windows player ZIP from GitHub Releases.")
+    print("Updates: choose Check for updates under About.")
 
 
 def linked_record():
@@ -132,7 +135,11 @@ def ensure_exe(inv):
         raise ValueError(f"A complete game build is required. {repair}")
     if record["input"].get("exefs") != inv["exefs"] or record["exe_sha256"] != sha(EXE):
         raise ValueError(f"The linked game differs from this ExeFS or has changed. {repair}")
-    if not _compatible_build(record) or inspect_exefs(PRIVATE / "prepared-exefs")["exefs"] != record.get("prepared_exefs"):
+    try:
+        prepared = inspect_exefs(PRIVATE / "prepared-exefs")["exefs"]
+    except (OSError, InputError):
+        prepared = None         # The private copy is damaged, not the player's own files.
+    if not _compatible_build(record) or prepared != record.get("prepared_exefs"):
         raise ValueError(f"The runtime source or prepared module set changed. {repair}")
     if PLAYER_PACKAGE.is_file():
         from .player_build import verify_player_runtime
@@ -256,7 +263,10 @@ def launch(paths, cache, dirs):
     env["NXRT_LAUNCHER_DIR"] = str(ROOT)
     text = None
     if arabic.enabled(dirs["settings"]):
-        text = arabic.prepare(paths["romfs"], PRIVATE, cache.name, ROOT)
+        try:
+            text = arabic.prepare(paths["romfs"], PRIVATE, cache.name, ROOT)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ValueError(f"The Arabic text could not be prepared. {exc}") from exc
         env["NXRT_FEFW_ARABIC_REVEAL"] = "1"
         movie_map = ROOT / "fagrishot/arabic_art/map-films.bin"
         if movie_map.is_file():
@@ -300,8 +310,12 @@ def supported_inventory(opts, paths, dirs, source_checkout):
 
 
 def execute(opts):
-    dirs = locations()
     cmd = opts.command
+    if cmd == "update-test":
+        from .updates import self_test
+        print(json.dumps(self_test(VERSION)))
+        return
+    dirs = locations()
     if PLAYER_PACKAGE.is_file() and cmd in ("status", "doctor", "build-and-prepare", "prepare", "play"):
         from .player_build import open_player_build
         open_player_build(dirs["settings"])
@@ -311,9 +325,10 @@ def execute(opts):
                   else arabic.set_enabled(dirs["settings"], ROOT, opts.enabled == "on"))
         print(json.dumps(result, ensure_ascii=False))
         return
-    if cmd == "updates":
-        from .updates import check
-        print(json.dumps(check(VERSION)))
+    if cmd in ("updates", "update-prepare", "update-finish"):
+        from . import updates
+        print(json.dumps(updates.check(VERSION, ROOT) if cmd == "updates" else updates.finish(ROOT, PRIVATE) if cmd == "update-finish"
+                         else {"version": updates.prepare(ROOT, PRIVATE, VERSION, updates.report)}, ensure_ascii=False))
         return
     if cmd == "mods":
         from . import arabic, mods

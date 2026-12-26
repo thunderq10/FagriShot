@@ -19,7 +19,10 @@ export function amount(key, n, values = {}) {
 export function backend(message) {
   const text = String(message).replace(/^FagriShot: /, '').trim();
   if (language !== 'ar') return text;
-  for (const [pattern, translated] of arBackend) if (pattern.test(text)) return text.replace(pattern, translated);
+  for (const [pattern, translated] of arBackend) {
+    // A function is a sentence with its reason behind it, and the reason may have a translation of its own.
+    if (pattern.test(text)) return text.replace(pattern, typeof translated === 'function' ? (_, reason) => translated(backend(reason)) : translated);
+  }
   return text;
 }
 export function translatePage() {

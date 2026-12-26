@@ -97,7 +97,7 @@ def verify(path):
                 raise ValueError("The player archive has duplicate or case-colliding paths.")
             marker = json.loads(archive.read("player-package.json"))
             files = marker["files"]
-            if (marker["schema"] != 1 or marker["product"] != "FagriShot" or marker["version"] not in {"0.2.0", "0.3.0", "0.3.1", "0.4.0", "0.5.0"}
+            if (marker["schema"] != 1 or marker["product"] != "FagriShot" or marker["version"] not in {"0.2.0", "0.3.0", "0.3.1", "0.4.0", "0.5.0", "0.6.0"}
                     or set(files) != set(names) - {"player-package.json"}):
                 raise ValueError("The player manifest does not cover the exact archive payload.")
             archive.extractall(install)
@@ -161,6 +161,15 @@ def verify(path):
             added = ask("add a mod", action="install", session=offer["session"], picks=["Sample"])["mods"]
             if [(m["id"], m["on"], m["files"]) for m in added] != [("Sample", True, 1)]:
                 raise ValueError("The player could not add a mod.")
+        if "fagrishot/updates.py" in files:
+            # What the installed version does with this package before it lets it take its place.
+            if json.loads(run("answer to the version before", [exe, "-I", "-B", "-X", "utf8", install / "scripts/fagrishot.py", "update-test"])) != {"version": marker["version"]}:
+                raise ValueError("An installed player could not update itself to this package.")
+            check = ("import sys; from pathlib import Path; root = Path(sys.argv[1]); sys.path.insert(0, str(root)); from fagrishot import updates; "
+                     "files = updates.package_files((root / updates.LIST).read_bytes(), sys.argv[2] or None); print(len(files), *updates.names_at_the_top(files))")
+            entries = run("list for the update", [exe, "-I", "-c", check, install, "" if marker["draft"] else marker["version"]]).split()
+            if int(entries[0]) != len(files) or not {"fagrishot", "scripts", "tools", "player-package.json"} <= set(entries[1:]):
+                raise ValueError("The update would not exchange every part of this package.")
         run("embedded Python libraries", [exe, "-I", "-c",
             "import capstone,elftools,lz4.block,unicorn,zbic,zstandard"])
         run("persistent folder selection", [launcher, "configure", "--exefs", area / "dump/exefs", "--romfs", area / "dump/romfs"])

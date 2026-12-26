@@ -127,6 +127,13 @@ class CliTests(unittest.TestCase):
                     self.assertFalse(json.loads(self.invoke("status", "--json"))["exe_built"])
                     with self.assertRaisesRegex(ValueError, "Run build-code"):
                         cli.ensure_exe({})
+            # A damaged private copy is not the player's fault, and their folders are not the place to look.
+            record = {"product": "FagriShot", "input": {"exefs": {}}, "exe_sha256": cli.sha(exe), "prepared_exefs": {}}
+            (private / "linked.json").write_text(json.dumps(record), encoding="utf-8")
+            (private / "prepared-exefs").mkdir()
+            (private / "prepared-exefs/main").write_bytes(b"half")
+            with patch.object(cli, "_compatible_build", return_value=True), self.assertRaisesRegex(ValueError, "prepared module set changed. Run build-code"):
+                cli.ensure_exe({"exefs": {}})
 
     def test_one_click_build_saves_locations_and_only_enables_play_after_shaders(self):
         self.exefs.mkdir(parents=True)

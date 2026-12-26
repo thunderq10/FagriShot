@@ -302,7 +302,8 @@ def guides(payload, revision):
 3. Click Build game code. Keep the window open while the launcher builds the game and prepares its shaders.
 4. Click Play. Confirm the opening Autosave prompt with Enter or Space.
 
-After an update from a version before 0.5.0, click Build game code once more. Your saves, settings and mods stay as they are.
+FagriShot updates itself: when a new version is out, an Update button appears in the launcher. Your saves, settings, mods and
+game files stay as they are. If you come from a version before 0.5.0, click Build game code once more.
 
 Graphics settings is beside Play. Turn on Arabic text preview to play in Arabic. The first start with it prepares the
 text from your own game files. Mods lets you add, sort and switch mods. The launcher speaks English and Arabic.
@@ -316,7 +317,8 @@ See README.md for controls, backup and troubleshooting. Windows 11 x64, WebView2
 3. اضغط «بناء اللعبة» (Build game code) واترك النافذة مفتوحة حتى يكتمل البناء وتجهيز برامج التظليل.
 4. اضغط «ابدأ اللعب» (Play). عندما تظهر رسالة الحفظ التلقائي، اضغط Enter أو المسافة للمتابعة.
 
-بعد التحديث من إصدار أقدم من 0.5.0 اضغط «بناء اللعبة» (Build game code) مرة أخرى. تبقى ملفات الحفظ والإعدادات والتعديلات كما هي.
+يحدّث FagriShot نفسه: عند صدور إصدار جديد يظهر زر «التحديث» في المشغّل. تبقى ملفات الحفظ والإعدادات والتعديلات وملفات اللعبة
+كما هي. وإذا كان إصدارك السابق أقدم من 0.5.0، فاضغط «بناء اللعبة» (Build game code) مرة أخرى.
 
 ستجد «إعدادات الرسوم» بجانب «ابدأ اللعب». فعّل «معاينة النص العربي» للعب بالعربية، ويجهّز المشغّل النصوص من ملفات لعبتك عند
 أول تشغيل. ومن «التعديلات» تضيف التعديلات وترتّبها وتوقفها. يمكنك تبديل لغة المشغّل من القائمة الجانبية.
@@ -352,7 +354,7 @@ def write_archive(payload, path, revision, draft):
             files[name] = h.hexdigest()
         out.writestr(zip_info("player-package.json"), package_tools.encoded(
             {"schema": 1, "product": "FagriShot", "version": package_tools.VERSION, "revision": revision,
-             "draft": draft, "files": files}))
+             "draft": draft, "update": 1, "files": files}))        # How the installed version may exchange itself for this one (updates.py)
     if path.stat().st_size >= 2 * 1024 ** 3:
         raise ValueError("The player ZIP exceeds the GitHub release asset limit.")
     return files
@@ -389,7 +391,7 @@ def main():
             add_arabic_campaign(payload, args.arabic_campaign)
         for p in ("__init__", "__main__", "arabic", "arabic_campaign", "arabic_font", "build", "graphics", "inputs",
                   "localization", "localization_flow", "localization_art", "localization_logo",
-                  "player_build", "saves", "shaders", "storage"):
+                  "player_build", "saves", "shaders", "storage", "updates"):
             if "fagrishot/" + p + ".py" not in payload.members:
                 raise ValueError(f"Missing package application module {p}. Stage the source in Git.")
         if not any(name.startswith("fagrishot/arabic_data/") and name.endswith(".json") for name in payload.members):
