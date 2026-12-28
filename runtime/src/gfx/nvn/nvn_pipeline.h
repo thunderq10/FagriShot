@@ -144,6 +144,9 @@ struct GraphicsKey {
     uint64_t hash() const;
 };
 
+// Whether a draw can have made this key (build_key in nvn_replay.cpp): counts and binding numbers inside the arrays they index, and only
+// values Vulkan has a meaning for. The builders below rely on that, so a key that comes from a file is asked first (nvn_prewarm.cpp).
+bool key_in_range(const GraphicsKey& key);
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 // Read-only check that `pipe` is already cached for `key` (current or gpl_ab alternate), without triggering upgrades or counters (for NXRT_NVN_RT_CHECK).

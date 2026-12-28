@@ -1129,7 +1129,8 @@ void ShaderCache::pack_open() {
     LARGE_INTEGER size = {};
     const bool head_ok = GetFileSizeEx(f, &size) && read_at(f, 0, &h, sizeof h) && !std::memcmp(h.magic, kPackMagic, sizeof h.magic) &&
                          h.version == kPackVersion && h.count <= 1000000 && h.index_offset >= sizeof h &&
-                         h.index_offset + uint64_t{h.count} * sizeof(PackDiskEntry) == static_cast<uint64_t>(size.QuadPart);
+                         h.index_offset <= static_cast<uint64_t>(size.QuadPart) &&
+                         uint64_t{h.count} * sizeof(PackDiskEntry) == static_cast<uint64_t>(size.QuadPart) - h.index_offset;
     std::vector<PackDiskEntry> idx(head_ok ? h.count : 0);
     if (!head_ok || (h.count && !read_at(f, h.index_offset, idx.data(), static_cast<uint32_t>(idx.size() * sizeof(PackDiskEntry))))) {
         NXLOG_W("nvn", "shader pack: preload.pack is not a pack this runtime reads: the .spv files are read (and a new pack written)");
@@ -1142,7 +1143,8 @@ void ShaderCache::pack_open() {
         std::string hash(e.hash, sizeof e.hash);
         auto ln = lines_.find(hash);
         if (ln == lines_.end() || fnv1a64(std::string_view(results_.data() + ln->second.first, ln->second.second)) != e.line_hash ||
-            e.offset < sizeof h || e.csize == 0 || e.offset + e.csize > h.index_offset || e.usize == 0 || e.usize % 4 || e.usize > (64u << 20)) {
+            e.offset < sizeof h || e.csize == 0 || !range_inside(e.offset, e.csize, h.index_offset) || e.usize == 0 || e.usize % 4 ||
+            e.usize > (64u << 20)) {
             stale++;
             continue;
         }
@@ -1163,7 +1165,7 @@ bool ShaderCache::pack_read(const std::string& hash, std::string& out, bool* fro
     const PackEntry& e = it->second;
     thread_local std::string comp;
     const char* src = nullptr;
-    if (pack_mem_ && e.offset + e.csize <= pack_mem_end_.load(std::memory_order_acquire)) {
+    if (pack_mem_ && range_inside(e.offset, e.csize, pack_mem_end_.load(std::memory_order_acquire))) {
         src = pack_mem_.get() + e.offset;                            // resident ([nvn] shader_pack_resident): no disk access
         if (from_mem) *from_mem = true;
     } else {
@@ -1311,7 +1313,7 @@ void ShaderCache::pack_build(size_t missing) {
         }
         if (auto it = pack_.find(hash); it != pack_.end()) {          // still current in the old pack: its frame as it is
             comp.resize(it->second.csize);
-            if (pack_mem_ && it->second.offset + it->second.csize <= pack_mem_end_.load(std::memory_order_acquire)) {
+            if (pack_mem_ && range_inside(it->second.offset, it->second.csize, pack_mem_end_.load(std::memory_order_acquire))) {
                 std::memcpy(comp.data(), pack_mem_.get() + it->second.offset, it->second.csize);
             } else if (!read_at(pack_file_, it->second.offset, comp.data(), it->second.csize)) {
                 skipped++;

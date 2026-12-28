@@ -294,6 +294,10 @@ const char* source_name(NvnSource s);
 
 // ---- the runtime cache ----------------------------------------------------------------------------------------------
 
+// Whether the `size` bytes at `offset` lie before `end`. For numbers read from a file: in a damaged one `offset + size` can wrap around to a
+// small number, so the sum is never formed.
+constexpr bool range_inside(uint64_t offset, uint64_t size, uint64_t end) { return size <= end && offset <= end - size; }
+
 // A directory holding <hash>.spv files and results.tsv. Lookups are keyed by the hash of the code block.
 class ShaderCache {
 public:

@@ -3,16 +3,20 @@
 // whose draw takes the pipeline that a worker built ahead; a disabled prewarm writes nothing; a key file of another layout is
 // ignored; the pipeline cache is written while the process is still running. The scene is the triangle of
 // test_nvn_scene_triangle (two real translated shaders, skipped when work/shader_cache is not on this machine).
+// The last cases need neither a GPU nor shaders: which keys are in range, and what reading a key file does to it.
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <system_error>
 #include <thread>
 #include <vector>
 
 #include "nvn_app.h"
+#include "nvn_format.h"
 #include "nvn_pipeline.h"
 #include "nxrt/config.h"
 NXTEST_GROUP(gfx_nvn_prewarm)
@@ -330,4 +334,164 @@ NXTEST(cache_saved_while_running) {
     CHECK(appeared);
     CHECK(size > 0);
     app.shutdown();
+}
+
+namespace {
+
+// The key of an ordinary draw: one colour target, depth, and two attributes from two vertex buffers.
+gpu::GraphicsKey mesh_key() {
+    gpu::GraphicsKey k;
+    k.color_count = 1;
+    k.color_format[0] = VK_FORMAT_R8G8B8A8_UNORM;
+    k.write_mask[0] = 0xf;
+    k.depth_format = VK_FORMAT_D32_SFLOAT;
+    k.attr_count = 2;
+    k.attr[0] = {0, 0, 0, VK_FORMAT_R32G32B32_SFLOAT};
+    k.attr[1] = {1, 1, 12, VK_FORMAT_R16G16_SFLOAT};
+    k.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    return k;
+}
+
+// The most a draw can ask for: everything at its last value.
+gpu::GraphicsKey full_key() {
+    gpu::GraphicsKey k;
+    k.color_count = 8;
+    for (int i = 0; i < 8; ++i) {
+        k.color_format[i] = VK_FORMAT_R8G8B8A8_UNORM;
+        k.write_mask[i] = 0xf;
+        k.blend_src_rgb[i] = k.blend_dst_rgb[i] = k.blend_src_a[i] = k.blend_dst_a[i] = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        k.blend_op_rgb[i] = k.blend_op_a[i] = VK_BLEND_OP_MAX;
+        k.blend_enable[i] = 1;
+    }
+    k.attr_count = 16;
+    for (int i = 0; i < 16; ++i) {
+        k.attr[i] = {static_cast<uint8_t>(16 + i), static_cast<uint8_t>(i), 0, VK_FORMAT_R32G32B32A32_SFLOAT};
+        k.binding_instance[i] = 1;
+    }
+    k.dummy_binding = 16;
+    k.logic_op_enable = k.depth_clamp = k.alpha_to_coverage = k.depth_neg_one = k.xfb = k.dual_src = k.no_out = 1;
+    k.depth_format = k.stencil_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    k.samples = 64;
+    k.logic_op = VK_LOGIC_OP_SET;
+    k.polygon_mode = VK_POLYGON_MODE_POINT;
+    k.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+    return k;
+}
+
+std::string contents(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+// A key file as the runtime writes it: a header of 16 bytes, then for every key the hashes of its shaders and its bytes from the colour formats up
+// to the tessellation stages, with zeros in the gap before those. The vertex shader hashes are 1, 2, ...: no shader has them, so the workers find
+// nothing to build.
+std::string key_file(const std::vector<std::pair<uint64_t, gpu::GraphicsKey>>& keys) {
+    constexpr size_t kFrom = offsetof(gpu::GraphicsKey, color_format), kTo = offsetof(gpu::GraphicsKey, tess);
+    constexpr size_t kLast = offsetof(gpu::GraphicsKey, pad) + sizeof(gpu::GraphicsKey::pad);
+    const uint32_t head[2] = {static_cast<uint32_t>(kTo - kFrom), 0};
+    std::string s("NXPKEYS1");
+    s.append(reinterpret_cast<const char*>(head), sizeof head);
+    for (const auto& [vertex, key] : keys) {
+        const uint64_t shaders[3] = {vertex, 0, 0};
+        s.append(reinterpret_cast<const char*>(shaders), sizeof shaders);
+        s.append(reinterpret_cast<const char*>(&key) + kFrom, kLast - kFrom).append(kTo - kLast, '\0');
+    }
+    return s;
+}
+
+// How many keys a start takes from the file.
+uint64_t keys_loaded() {
+    nxrt::config_set("nvn", "prewarm_boot", "0");      // they wait for their shaders, which never come
+    gpu::prewarm_init();
+    const uint64_t n = gpu::prewarm_stats().loaded;
+    gpu::prewarm_shutdown();
+    nxrt::config_set("nvn", "prewarm_boot", "1");
+    return n;
+}
+
+}  // namespace
+
+NXTEST(keys_of_draws_are_in_range) {
+    CHECK(gpu::key_in_range(gpu::GraphicsKey{}));
+    CHECK(gpu::key_in_range(mesh_key()));
+    CHECK(gpu::key_in_range(full_key()));
+    // every format the runtime knows, as a target and as an attribute
+    for (int i = 0; i < nxrt::nvn::format_count(); ++i) {
+        const nxrt::nvn::FormatInfo* f = nxrt::nvn::format_at(i);
+        for (VkFormat vk : {f->vk, f->vk_fallback}) {
+            gpu::GraphicsKey k = mesh_key();
+            k.color_format[0] = k.depth_format = k.stencil_format = k.attr[1].format = vk;
+            CHECK_MSG(gpu::key_in_range(k), f->name);
+        }
+    }
+    // tessellation: patches of up to 32 points, with both stages
+    const nxrt::nvn::be::ShaderInfo stage{};
+    gpu::GraphicsKey k = mesh_key();
+    k.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    k.patch_control_points = 32;
+    k.tess[0] = k.tess[1] = &stage;
+    CHECK(gpu::key_in_range(k));
+}
+
+NXTEST(each_limit_of_a_key_counts) {
+    using Key = gpu::GraphicsKey;
+    const std::vector<std::pair<const char*, void (*)(Key&)>> steps = {
+        {"targets", [](Key& k) { k.color_count = 9; }},
+        {"attributes", [](Key& k) { k.attr_count = 17; }},
+        {"vertex buffer", [](Key& k) { k.attr[15].binding = 16; }},
+        {"location", [](Key& k) { k.attr[15].location = 32; }},
+        {"dummy buffer", [](Key& k) { k.dummy_binding = 17; }},
+        {"attribute format", [](Key& k) { k.attr[0].format = VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1; }},
+        {"target format", [](Key& k) { k.color_format[7] = VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1; }},
+        {"depth format", [](Key& k) { k.depth_format = VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1; }},
+        {"stencil format", [](Key& k) { k.stencil_format = VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1; }},
+        {"samples", [](Key& k) { k.samples = 128; }},
+        {"samples, a power of two", [](Key& k) { k.samples = 3; }},
+        {"blend factor", [](Key& k) { k.blend_dst_a[7] = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA + 1; }},
+        {"blend operation", [](Key& k) { k.blend_op_rgb[7] = VK_BLEND_OP_MAX + 1; }},
+        {"write mask", [](Key& k) { k.write_mask[7] = 0x10; }},
+        {"logic operation", [](Key& k) { k.logic_op = VK_LOGIC_OP_SET + 1; }},
+        {"polygon mode", [](Key& k) { k.polygon_mode = VK_POLYGON_MODE_POINT + 1; }},
+        {"topology", [](Key& k) { k.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST + 1; }},
+        {"yes or no, of a vertex buffer", [](Key& k) { k.binding_instance[15] = 2; }},
+        {"yes or no, of a target", [](Key& k) { k.blend_enable[7] = 2; }},
+        {"yes or no, logic operation", [](Key& k) { k.logic_op_enable = 2; }},
+        {"yes or no, depth clamp", [](Key& k) { k.depth_clamp = 2; }},
+        {"yes or no, alpha to coverage", [](Key& k) { k.alpha_to_coverage = 2; }},
+        {"yes or no, depth range", [](Key& k) { k.depth_neg_one = 2; }},
+        {"yes or no, stream-out", [](Key& k) { k.xfb = 2; }},
+        {"yes or no, dual source", [](Key& k) { k.dual_src = 2; }},
+        {"yes or no, no outputs", [](Key& k) { k.no_out = 2; }},
+        {"patches without their stages", [](Key& k) { k.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST; }},
+        {"patch points without patches", [](Key& k) { k.patch_control_points = 1; }},
+    };
+    for (const auto& [what, step] : steps) {
+        Key k = full_key();
+        step(k);
+        CHECK_MSG(!gpu::key_in_range(k), what);
+    }
+}
+
+// Reading a key file leaves it alone. Two games that ran at the same time can both have noted a key: then it is loaded once, and the file is written
+// again without the second one.
+NXTEST(key_file_keeps_every_key_once) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin";
+    PrewarmConfig cfg(keys, td.path / "pipeline_cache.bin");
+    CHECK_EQ(keys_loaded(), 0ull);
+    CHECK(!fs::exists(keys));
+
+    const std::string good = key_file({{1, mesh_key()}, {2, mesh_key()}, {3, full_key()}});
+    std::ofstream(keys, std::ios::binary) << good;
+    fs::last_write_time(keys, fs::last_write_time(keys) - 1h);
+    const auto written = fs::last_write_time(keys);
+    CHECK_EQ(keys_loaded(), 3ull);
+    CHECK(contents(keys) == good && fs::last_write_time(keys) == written);
+
+    std::ofstream(keys, std::ios::binary) << key_file({{1, mesh_key()}, {2, mesh_key()}, {1, mesh_key()}, {3, full_key()}, {2, mesh_key()}});
+    CHECK_EQ(keys_loaded(), 3ull);
+    CHECK(contents(keys) == good);
+    CHECK_EQ(std::distance(fs::directory_iterator(td.path), fs::directory_iterator()), 1);    // no other file is left behind
+    CHECK_EQ(keys_loaded(), 3ull);
 }

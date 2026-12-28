@@ -289,6 +289,16 @@ NXTEST(corpus_all_blocks_through_shader_cache) {
     CHECK_EQ(mismatches, size_t(0));
 }
 
+NXTEST(range_inside_at_its_edges) {
+    CHECK(range_inside(0, 8, 8));
+    CHECK(range_inside(4, 4, 8));
+    CHECK(range_inside(8, 0, 8));
+    CHECK(!range_inside(0, 9, 8));
+    CHECK(!range_inside(5, 4, 8));
+    CHECK(!range_inside(9, 0, 8));
+    CHECK(!range_inside(UINT64_MAX, 1, 8));   // the largest number there is stays the largest
+}
+
 // The preload pack (nvn_shaders.cpp "the preload pack") round trip: a cache whose order file lists 40 real shaders writes
 // <dir>.preload.pack.new after its boot preload; the next cache renames it to preload.pack and serves those shaders from it with the
 // .spv files gone. Real .spv files because load_stub reflects them; skipped without a shader cache.

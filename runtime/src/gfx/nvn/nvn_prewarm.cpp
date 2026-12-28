@@ -50,6 +50,7 @@ constexpr size_t kRestBytes = offsetof(GraphicsKey, tess) - kStageBytes;   // th
 static_assert(offsetof(GraphicsKey, stage) == 0, "the shader pointers come first in GraphicsKey");
 static_assert(offsetof(GraphicsKey, color_format) == kStageBytes, "the plain key bytes follow the shader pointers");
 constexpr size_t kMaxRecords = 400000;
+constexpr size_t kHeaderBytes = 16;                              // the magic, kRestBytes and a zero; whole records follow
 
 struct Rec {
     uint64_t h[3];                          // code hashes of vertex, fragment, geometry (0 = stage absent)
@@ -115,6 +116,11 @@ bool rec_of(const GraphicsKey& key, Rec* r) {
     // The record stops at the tessellation stages, so the fields after them (the alpha test's function and layout, the HDR scene gain of
     // [hdr] ui_nits) are not in it: such a key would take the plain key's pipeline (the unpatched fragment shader, the other layout).
     if (key.alpha_func || key.alpha_layout || key.scene_gain) return false;
+    if (!key_in_range(key)) {                                    // load_file would not take it back
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) NXLOG_W(kTag, "a draw asks for a pipeline that key_in_range refuses: it is not built ahead");
+        return false;
+    }
     std::memset(r, 0, sizeof *r);
     for (int i = 0; i < 3; ++i) r->h[i] = key.stage[i] ? parse_hash(key.stage[i]->hash) : 0;
     if (!r->h[0]) return false;
@@ -122,15 +128,24 @@ bool rec_of(const GraphicsKey& key, Rec* r) {
     return true;
 }
 
+// Whether rec_of can have made this record. When a write to the key file is cut short (a crash, a power cut, a full disk), it leaves zeros or a piece
+// of a record, and every record after the piece is read from the wrong place: numbers the pipeline builders would index their arrays with.
+bool rec_ok(const Rec& r) {
+    GraphicsKey k;
+    std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
+    return r.h[0] && key_in_range(k);
+}
+
 // The key of a record with stand-in shaders from the shader cache, and its layout (the shared one of the same descriptors, so the same
 // VkPipelineLayout the game's program gets). Any thread; takes no lock of this file.
 bool stub_key(const Rec& r, GraphicsKey& k, const ProgLayout*& pl) {
     if (!shader_cache().is_open()) return false;
     std::memset(&k, 0, sizeof k);
+    constexpr ShaderStage kSlots[3] = {ShaderStage::Vertex, ShaderStage::Fragment, ShaderStage::Geometry};
     for (int i = 0; i < 3; ++i) {
         if (!r.h[i]) continue;
         k.stage[i] = shader_cache().load_stub(hex16(r.h[i]));
-        if (!k.stage[i]) return false;
+        if (!k.stage[i] || k.stage[i]->stage != kSlots[i]) return false;
     }
     std::memcpy(reinterpret_cast<uint8_t*>(&k) + kStageBytes, r.rest, kRestBytes);
     const ShaderInfo* st6[6] = {k.stage[0], k.stage[1], k.stage[2], nullptr, nullptr, nullptr};
@@ -151,6 +166,28 @@ void erase_job_locked(const std::shared_ptr<Job>& j) {
     if (vec.empty()) g_jobs.erase(it);
 }
 
+void write_header(std::ostream& f) {
+    const uint32_t size = static_cast<uint32_t>(kRestBytes), pad = 0;
+    f.write(kMagic, 8);
+    f.write(reinterpret_cast<const char*>(&size), 4);
+    f.write(reinterpret_cast<const char*>(&pad), 4);
+}
+
+// The key file with the records in memory and nothing else: a new one is appended, so it has to land where the next start looks for it. False: the
+// old file is still there.
+bool rewrite_file() {
+    const std::string fresh = g_path + ".new";
+    std::ofstream f(fresh, std::ios::binary | std::ios::trunc);
+    write_header(f);
+    f.write(reinterpret_cast<const char*>(g_recs.data()), static_cast<std::streamsize>(g_recs.size() * sizeof(Rec)));
+    f.close();
+    std::error_code ec;
+    if (f) std::filesystem::rename(fresh, g_path, ec);
+    if (f && !ec) return true;
+    std::filesystem::remove(fresh, ec);
+    return false;
+}
+
 void load_file() {
     std::ifstream f(g_path, std::ios::binary);
     if (!f) return;
@@ -167,29 +204,36 @@ void load_file() {
         return;
     }
     Rec r;
+    size_t left_out = 0;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
-        if (!g_digests.insert(digest_of(r.h, r.rest)).second) continue;
+        if (!rec_ok(r) || !g_digests.insert(digest_of(r.h, r.rest)).second) {
+            ++left_out;
+            continue;
+        }
         for (uint64_t h : r.h)
             if (h) g_by_any.emplace(h, g_recs.size());
         g_recs.push_back(r);
     }
     g_stats.loaded = g_recs.size();
+    f.close();
+    std::error_code ec;
+    const uintmax_t bytes = std::filesystem::file_size(g_path, ec);
+    if (!ec && (bytes - kHeaderBytes) % sizeof(Rec)) ++left_out;      // the file ends inside a record
+    if (ec || !left_out) return;
+    const bool done = rewrite_file();
+    NXLOG_W(kTag, "%s: %zu damaged or repeated records left out, %zu good ones kept; the file %s", g_path.c_str(), left_out, g_recs.size(),
+            done ? "is written again without them" : "could not be written again");
 }
 
 void append_record(const Rec& r) {
     bool fresh = false;
     {
         std::ifstream t(g_path, std::ios::binary | std::ios::ate);
-        fresh = !t || t.tellg() < 16;
+        fresh = !t || t.tellg() < static_cast<std::streamoff>(kHeaderBytes);
     }
     std::ofstream f(g_path, std::ios::binary | std::ios::app);
     if (!f) return;
-    if (fresh) {
-        const uint32_t size = static_cast<uint32_t>(kRestBytes), pad = 0;
-        f.write(kMagic, 8);
-        f.write(reinterpret_cast<const char*>(&size), 4);
-        f.write(reinterpret_cast<const char*>(&pad), 4);
-    }
+    if (fresh) write_header(f);
     f.write(reinterpret_cast<const char*>(&r), sizeof r);
 }
 

@@ -306,6 +306,35 @@ uint64_t GraphicsKey::hash() const {
     return h;
 }
 
+// The formats of nvn_format.cpp: those of Vulkan 1.0 (0 = none) and two later ones.
+static bool format_in_range(uint32_t f) {
+    return f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK || f == VK_FORMAT_A4B4G4R4_UNORM_PACK16 || f == VK_FORMAT_A1B5G5R5_UNORM_PACK16;
+}
+
+bool key_in_range(const GraphicsKey& key) {
+    if (key.color_count > 8 || key.attr_count > 16 || key.dummy_binding > 16) return false;
+    for (uint32_t i = 0; i < key.attr_count; ++i) {
+        const KeyAttr& a = key.attr[i];
+        if (a.location >= 32 || a.binding >= 16 || !format_in_range(a.format)) return false;
+    }
+    for (uint8_t yes : key.binding_instance)
+        if (yes > 1) return false;
+    for (uint8_t yes : {key.logic_op_enable, key.depth_clamp, key.alpha_to_coverage, key.depth_neg_one, key.xfb, key.dual_src, key.no_out})
+        if (yes > 1) return false;
+    for (int i = 0; i < 8; ++i) {
+        if (!format_in_range(key.color_format[i]) || key.write_mask[i] > 0xf || key.blend_enable[i] > 1) return false;
+        for (uint8_t f : {key.blend_src_rgb[i], key.blend_dst_rgb[i], key.blend_src_a[i], key.blend_dst_a[i]})
+            if (f > VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA) return false;
+        if (key.blend_op_rgb[i] > VK_BLEND_OP_MAX || key.blend_op_a[i] > VK_BLEND_OP_MAX) return false;
+    }
+    if (!format_in_range(key.depth_format) || !format_in_range(key.stencil_format)) return false;
+    if (key.samples > 64 || (key.samples & (key.samples - 1))) return false;      // 0 counts as 1
+    if (key.polygon_mode > VK_POLYGON_MODE_POINT || key.logic_op > VK_LOGIC_OP_SET) return false;
+    // patches exactly when both tessellation stages are there
+    const bool patches = key.topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    return key.topology <= VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && patches == (key.tess[0] && key.tess[1]) && key.patch_control_points <= (patches ? 32 : 0);
+}
+
 // A module for SPIR-V words. The translator declares OpCapability Float64 in every module although no module uses a 64-bit float;
 // devices without shaderFloat64 (Intel iGPUs) reject that, so the capability is dropped when no OpTypeFloat 64 exists.
 static VkShaderModule create_module(const std::vector<uint32_t>& words, const char* what) {
