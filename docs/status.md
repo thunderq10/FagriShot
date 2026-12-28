@@ -37,6 +37,31 @@ In the local 0.3.0 preview, the opening 3D scene averaged 60 FPS in three consec
 
 Apart from the comparison of 0.5.0 with 0.4.0 below, no game benchmark or frame-rate claim is available. Record the revision, input hash, save/scene, machine and driver, resolution, settings and cache state when the first timed game scene runs.
 
+## Session record, December 28, 2026: six findings of a security scan
+
+An automated scan of commit `5d9e2ff` reported six weaknesses in code that reads files. Each one was checked by reading the code. No harmful files were made or run, so the effects below follow from the code. All six mistakes were real and are fixed in the source code. They are not in version 0.6.0: the fixes change the engine and the build tools, so they come with the next version, and with it every player builds the game once more.
+
+Playing does not lead to any of them, and nothing that FagriShot downloads or installs brings such a file along. Only the second one could follow from an accident: a power cut or a full drive while the game writes that file.
+
+| Reported | What was wrong | What it takes | Now |
+| --- | --- | --- | --- |
+| Shader pack | A position and a length were added up before they were compared with the size of the file. A very large position made the sum small again, and the engine then read outside its memory. | A changed `spirv.preload.pack`. The engine writes this file itself. | The sum is never formed. Every part has to lie inside the file. |
+| Pipeline key file | Counts and buffer numbers from `pipeline_keys.bin` were used as they were, for reading and for writing next to an array of 16. The game could fail at every start. | A changed file, or one whose last write was cut short. | Every key has to be one that a draw can ask for. A damaged file is written again with its good keys. |
+| Folders in circles in a `.nup` package | The shader extraction followed them without end. | A changed package. FagriShot takes extracted folders only and compares them with known fingerprints first. | A walk ends when it needs more entries than the package has. |
+| Folders listed again and again in a `.nup` package | The engine listed their contents each time, more with every level. | The same. | The same rule in the engine, and in `nup.rs`, which is not part of the FagriShot launcher. |
+| Very deep save folders | The backup before Play called itself for every level, up to Python's limit. Play then stopped with an unreadable error. The saves stayed as they were. | About 500 folders inside each other, or paths longer than Windows allows by default. The game makes three folders with short names. | The depth does not matter any more, and neither do long paths. Where other folders are nested too deeply, the launcher says so. |
+| Cut-off tables in a game module | The recompiler stopped with an internal error. | A damaged module. The launcher compares all modules with known fingerprints before it builds. | The error names the damaged part. |
+
+| Check | Result |
+| --- | --- |
+| Project tests | 276 Python tests, 1 skipped, none failed. 16 tests of the native launcher code and the window test in the real launcher, off screen. |
+| Native tests | With a trial build of the engine: 165 groups, 1,166 and 707 cases passed, none failed, 30 and 111 skipped. |
+| Real files | None of 1,363 recorded pipelines, 36,027 packed shaders and six game modules is refused. The recompiler makes the same code from three modules as before, byte for byte. Thirteen folders of real saves came back the same from backups of 0.6.0 and of the new code, with their times. |
+| Play | The game started four times off screen with the trial engine and without an error in the log. It took over the 452 pipelines that an earlier version had recorded, built all of them and added new ones behind them. |
+| Review | Two AI reviewers read the reports, the old code and the changes, each on its own, and agreed with all six verdicts. No human reviewer took part. |
+
+That a damaged file is refused was checked in the code and in tests of the limits, not with such files.
+
 ## Session record, December 26, 2026: version 0.6.0
 
 The engine is the one of 0.5.0, byte for byte (`fefw_rt.dll`, SHA-256 `5ee2f5e38796565e51e629504422fa838c265b1d049d90599d0833b9e49f4035`), so a game built with 0.5.0 stays ready to play.
