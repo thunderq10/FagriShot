@@ -644,7 +644,7 @@ void collect_saves(std::vector<std::string>* keys) {
         // Not into a save or its work folder: one that another program holds would end the list.
         std::error_code e2;
         const std::string name = it->path().string();
-        if (name.find(".work.") != std::string::npos || stdfs::exists(stdfs::path(name + ".meta"), e2)) it.disable_recursion_pending();
+        if (it->path().filename().string().find(".work.") != std::string::npos || stdfs::exists(stdfs::path(name + ".meta"), e2)) it.disable_recursion_pending();
         if (it->path().extension() != ".meta") continue;
         const auto u8rel = it->path().lexically_relative(base).generic_u8string();
         std::string rel(u8rel.begin(), u8rel.end());

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace nxrt::games::fefw::arabic {
@@ -106,5 +109,39 @@ inline bool project_reveal(const uint8_t* input, size_t bound, std::string& outp
     output.push_back(0x11);
     return true;
 }
+
+// A half-typed page: what the game wrote into the pane's buffer and what is shown instead.
+struct RevealPage {
+    char* buffer = nullptr;
+    std::string original, shown;
+    uint64_t turn = 0;
+};
+
+// The half-typed pages by text pane. One that the game leaves in the middle (a scene that is skipped) is never finished and stays here, so when there
+// are many, the one shown longest ago makes room.
+class RevealPages {
+public:
+    static constexpr size_t kMost = 16;
+    // Takes the page of a pane out; false when it has none.
+    bool take(uint64_t pane, RevealPage* page) {
+        const auto it = pages_.find(pane);
+        if (it == pages_.end()) return false;
+        *page = std::move(it->second);
+        pages_.erase(it);
+        return true;
+    }
+    RevealPage& put(uint64_t pane) {
+        if (pages_.size() >= kMost && !pages_.count(pane))
+            pages_.erase(std::min_element(pages_.begin(), pages_.end(), [](const auto& a, const auto& b) { return a.second.turn < b.second.turn; }));
+        RevealPage& page = pages_[pane];
+        page.turn = ++turn_;
+        return page;
+    }
+    size_t size() const { return pages_.size(); }
+
+private:
+    std::unordered_map<uint64_t, RevealPage> pages_;
+    uint64_t turn_ = 0;
+};
 
 } // namespace nxrt::games::fefw::arabic

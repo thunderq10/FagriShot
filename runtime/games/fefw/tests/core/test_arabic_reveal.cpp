@@ -8,6 +8,8 @@ namespace {
 using nxrt::games::fefw::arabic::append_bmp;
 using nxrt::games::fefw::arabic::hidden_glyph;
 using nxrt::games::fefw::arabic::project_reveal;
+using nxrt::games::fefw::arabic::RevealPage;
+using nxrt::games::fefw::arabic::RevealPages;
 
 std::string glyph(uint32_t cp) {
     std::string result;
@@ -52,4 +54,19 @@ NXTEST(preserves_palette_parameters_and_original_buffer) {
     CHECK(project(input, dst));
     CHECK(dst == '\x12' + glyph(hidden_glyph(0xfeb1)) + color + b + '\x11');
     CHECK(input == original);
+}
+
+NXTEST(pages_of_skipped_scenes_make_room_for_the_one_being_read) {
+    RevealPages pages;
+    RevealPage page;
+    CHECK(!pages.take(1000, &page));
+    for (uint64_t pane = 1; pane <= 100; ++pane) {
+        pages.put(pane).shown = std::to_string(pane);      // left in the middle
+        pages.put(1000).shown = "being read";
+    }
+    CHECK_EQ(pages.size(), size_t{RevealPages::kMost});
+    CHECK(pages.take(1000, &page) && page.shown == "being read");
+    CHECK(pages.take(100, &page) && page.shown == "100");
+    CHECK(!pages.take(100, &page) && !pages.take(1, &page));
+    CHECK_EQ(pages.size(), size_t{RevealPages::kMost - 2});
 }

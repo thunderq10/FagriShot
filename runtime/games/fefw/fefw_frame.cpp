@@ -342,20 +342,13 @@ int hook_text_step(::Ctx* c, uint64_t site, void*) {
     if (!original) return 0;
     const auto b = talk_pane(c);
     if (!b.data || !b.capacity || *b.length >= b.capacity) return 0;
-    struct Page {
-        char* buffer = nullptr;
-        std::string original, shown;
-    };
-    static thread_local std::unordered_map<uint64_t, Page> pages;
-    auto slot = pages.find(b.pane);
-    if (slot != pages.end()) {
-        const auto& prev = slot->second;
+    static thread_local arabic::RevealPages pages;
+    if (arabic::RevealPage prev; pages.take(b.pane, &prev)) {
         // The game can recycle a pane or change its text between steps.
         // Only restore when the buffer identity, bytes and byte count still match.
         if (prev.buffer == b.data && prev.shown.size() == *b.length && prev.original.size() < b.capacity &&
             !std::memcmp(b.data, prev.shown.c_str(), prev.shown.size() + 1))
             set_pane_text(b, prev.original);
-        pages.erase(slot);
     }
     struct Guard {
         bool& flag;
@@ -364,7 +357,7 @@ int hook_text_step(::Ctx* c, uint64_t site, void*) {
     inside = true;
     original(c); // the guest's cursor, timing and completion/skip result
     const auto n = *b.length;
-    if (n >= b.capacity || b.data[n] != 0 || pages.size() >= 16) return 1;
+    if (n >= b.capacity || b.data[n] != 0) return 1;
     static const bool trace = config_get_bool("fefw", "arabic_trace", false);
     if (trace) {
         static std::atomic<unsigned> samples{0};
@@ -378,7 +371,7 @@ int hook_text_step(::Ctx* c, uint64_t site, void*) {
     }
     std::string projected;
     if (!arabic::project_reveal(reinterpret_cast<uint8_t*>(b.data), n + 1, projected) || projected.size() >= b.capacity) return 1;
-    auto& page = pages[b.pane];
+    auto& page = pages.put(b.pane);
     page.buffer = b.data;
     page.original.assign(b.data, n);
     page.shown = std::move(projected);

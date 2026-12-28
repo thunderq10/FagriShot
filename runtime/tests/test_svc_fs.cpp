@@ -575,6 +575,23 @@ NXTEST(save_info_reader_lists_saves) {
     CHECK_EQ(r.get<int64_t>(0), 0);           // exhausted
 }
 
+// The work folder of a commit is not listed as a save. A folder above the saves can have such a name, for example the one of the Windows account.
+NXTEST(save_info_reader_looks_at_the_names_below_the_save_folder) {
+    Fixture f;
+    const stdfs::path dir = f.save / "player.work.pc" / "saves";
+    stdfs::create_directories(dir);
+    nxrt::config_set("fs", "save_dir", dir.string().c_str());
+    nxrt::services::reset_all();
+    Session s = open_fsp();
+    CHECK(create_save(s, attr(1, 0xAA, 0xBB), 4 << 20, 1 << 20).ok());
+    Reply r = s.call(61, Args().u8(1));
+    REQUIRE(r.ok());
+    std::vector<uint8_t> infos(0x60 * 4, 0);
+    r = s.sub(r).call(0, Args().buf_b(infos.data(), infos.size()));
+    CHECK(r.ok());
+    CHECK_EQ(r.get<int64_t>(0), 1);
+}
+
 NXTEST(save_delete_by_attribute) {
     Fixture f;
     Session s = open_fsp();
