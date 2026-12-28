@@ -14,6 +14,8 @@ tools/lifter/recomp.py (_elf_layout), GPL-3.0-or-later.
 """
 import struct
 
+from . import nso
+
 NX_ELF_OFF = 0x1000          # file offset of the image in the ELF files nso_to_elf writes
 
 
@@ -145,7 +147,7 @@ class Image:
         if not self.eh_hdr:
             return 0, []
         h = self.eh_hdr
-        ver, ptr_enc, cnt_enc, tbl_enc = self.mem[h:h + 4]
+        ver, ptr_enc, cnt_enc, tbl_enc, count = nso.read_at('<4B4xI', self.mem, h, '.eh_frame_hdr')
         if ver != 1 or cnt_enc != 0x03 or tbl_enc != 0x3b:
             raise ValueError('unexpected .eh_frame_hdr encodings %x %x %x %x' % (ver, ptr_enc, cnt_enc, tbl_enc))
         # eh_frame_ptr: pcrel sdata4 (0x1b) in practice
@@ -155,7 +157,8 @@ class Image:
             frame = self.u32(h + 4)
         else:
             frame = 0
-        count = self.u32(h + 8)
+        if h + 12 + count * 8 > len(self.mem):
+            raise ValueError('the .eh_frame_hdr table is outside the image')
         out = []
         for i in range(count):
             loc, fde_rel = struct.unpack_from('<ii', self.mem, h + 12 + i * 8)
@@ -165,27 +168,14 @@ class Image:
     # ---- loaders ------------------------------------------------------------------------------------------
     @classmethod
     def from_nso(cls, data, base, name='main'):
-        from . import nso
         info = nso.nso_info(data)
         (tv, text), (rv, ro), (dv, dat) = [(s['vaddr'], s['data']) for s in info['segments']]
         mem = nso.nso_memory_image(info)
         img = cls(name, base, bytes(mem), (tv, len(text)), bss=(dv + len(dat), info['bss']))
         img.segments = [(tv, len(text), 5), (rv, len(ro), 4), (dv, len(dat), 6)]
-        img.mod0 = struct.unpack_from('<I', mem, 4)[0]
-        if bytes(mem[img.mod0:img.mod0 + 4]) != b'MOD0':
-            raise ValueError('no MOD0 header')
-        dyn_off, bss_s, bss_e, eh_off = struct.unpack_from('<iiii', mem, img.mod0 + 4)
+        img.mod0, bss_s, bss_e, eh_off, dyn, _, img.dt, img.nsym = nso.nso_dynamic(mem)
         img.bss = (bss_s, bss_e - bss_s)
-        dyn = img.mod0 + dyn_off
-        n = 0
-        while True:
-            t, v = struct.unpack_from('<qQ', mem, dyn + n * 16)
-            n += 1
-            if t == 0:
-                break
-            img.dt.setdefault(t, v)
         img.sym_off, img.str_off = img.dt[6], img.dt[5]
-        img.nsym = struct.unpack_from('<I', mem, img.dt[4] + 4)[0] if 4 in img.dt else (img.str_off - img.sym_off) // 24
         img.eh_hdr = img.mod0 + eh_off
         img.meta = {'build_id': info['build_id'], 'segments_sha_ok': all(s['sha_ok'] for s in info['segments']),
                     'dynamic': dyn, 'dynstr_size': img.dt.get(10, 0)}

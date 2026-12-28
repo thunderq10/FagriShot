@@ -98,26 +98,48 @@ def nso_memory_image(info):
         raise ValueError('NSO memory image could not be allocated within the size limit') from exc
 
 
+def read_at(fmt, mem, off, what):
+    """struct.unpack_from for an offset that the module itself names, with an error that says which part is damaged."""
+    if off < 0 or off + struct.calcsize(fmt) > len(mem):
+        raise ValueError(f'NSO {what} is outside the image')
+    return struct.unpack_from(fmt, mem, off)
+
+
+def nso_dynamic(mem, at=4):
+    """What the MOD0 record of an image leads to. `at`: where the offset of the record stands (word 1 of .text).
+    -> (its offset, bss start, bss end, .eh_frame_hdr offset, dynamic section offset, its entries, {tag: value}, symbols)"""
+    mod, = read_at('<I', mem, at, 'MOD0 offset')
+    if mem[mod:mod + 4] != b'MOD0':
+        raise ValueError('no MOD0 header')
+    dyn_off, bss_s, bss_e, eh_off = read_at('<iiii', mem, mod + 4, 'MOD0 header')
+    dyn = mod + dyn_off
+    tags, n = {}, 0
+    while True:
+        t, v = read_at('<qQ', mem, dyn + n * 16, 'dynamic section')
+        n += 1
+        if t == 0:
+            break
+        tags.setdefault(t, v)
+    if 5 not in tags or 6 not in tags:
+        raise ValueError('NSO dynamic section names no symbols')
+    nsym = read_at('<I', mem, tags[4] + 4, 'symbol hash table')[0] if 4 in tags else (tags[5] - tags[6]) // 24
+    for what, off, size in (('symbol table', tags[6], nsym * 24), ('string table', tags[5], tags.get(10, 0)),
+                            ('relocation table', tags.get(7, 0), tags.get(8, 0)), ('PLT relocation table', tags.get(23, 0), tags.get(2, 0)),
+                            ('packed relocation table', tags.get(36, 0), tags.get(35, 0))):
+        if off + size > len(mem):
+            raise ValueError(f'NSO {what} is outside the image')
+    return mod, bss_s, bss_e, eh_off, dyn, n, tags, nsym
+
+
 def nso_to_elf(d):
     """NSO -> ELF64 (sections + program headers, image at file offset 0x1000)."""
     info = nso_info(d)
     (tv, text), (rv, ro), (dv, data) = [(s['vaddr'], s['data']) for s in info['segments']]
     bss = info['bss']
     mem = nso_memory_image(info)
-    mod = struct.unpack_from('<I', text, 4)[0]
-    assert mem[mod:mod + 4] == b'MOD0'
-    dyn_off, bss_s, bss_e = struct.unpack_from('<iii', mem, mod + 4)
-    dyn = mod + dyn_off
-    tags, n = {}, 0
-    while True:
-        t, v = struct.unpack_from('<qQ', mem, dyn + n * 16)
-        n += 1
-        if t == 0:
-            break
-        tags.setdefault(t, v)
+    mod, bss_s, bss_e, _, dyn, n, tags, nsym = nso_dynamic(mem, tv + 4)
     dynsz = n * 16
     symtab, strtab, strsz = tags[6], tags[5], tags[10]
-    nsym = struct.unpack_from('<I', mem, tags[4] + 4)[0] if 4 in tags else (strtab - symtab) // 24
     names = [b'\0']
     secs = [bytes(64)]
 
