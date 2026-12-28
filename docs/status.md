@@ -8,7 +8,7 @@ The verification host ran Windows 11 x64 with a GeForce RTX 4090 Laptop GPU. Fag
 | **M1 — Actual game recompilation** | The six modules and descriptor matched the pinned update 131072 hashes. The local build linked a Windows x64 executable after translating 149,641 functions and 9,798,033 instructions, with zero instructions reported untranslated. |
 | **M2 — Game boot and responsive menu** | The windowed game accepted Return at the Autosave prompt, played the opening movie and rendered the Casual/Classic menu and character creation. The project owner also reported a successful local playtest. |
 | M3 — Gameplay | December 2026: the prologue and Cai's path as far as the capital were played through in Arabic, with tactical battles, enemy turns, chapter progression and the base. The later chapters and the other three paths have not been played. |
-| M4 — Saves and stability | Campaign saves written by the game were loaded again in later sessions, and saves of 0.4.0 in 0.5.0. A save that another program had blocked was finished by the next save, by the next start, and by the first start after the update from 0.4.0. Sustained play of a whole path still needs verification. File-level backup tests use synthetic data. |
+| M4 — Saves and stability | Campaign saves written by the game were loaded again in later sessions, and saves of 0.4.0 in 0.5.0 and 0.6.1. A save that another program had blocked was finished by the next save, by the next start, and by the first start after the update from 0.4.0. Sustained play of a whole path still needs verification. File-level backup tests use synthetic data. |
 | M5 — Player features tested in game | The local 0.3.0 preview rendered Arabic in the Autosave notice and Fortuna’s opening dialogue. NVIDIA DLSS Super Resolution evaluated real scene frames on the test GPU. |
 | M6 — Game release candidate | Further campaign, compatibility and recovery evidence is needed. The downloadable Windows player builds the game locally from the tested input pairing. |
 
@@ -23,7 +23,7 @@ In the local 0.3.0 preview, the opening 3D scene averaged 60 FPS in three consec
 | Runtime, filesystem, threading, audio, input and Vulkan | Implemented and verified for documented host tests | Windows loaded the runtime ABI. Synthetic GPU draws, readback, service, audio and controller fixtures ran. [Runtime results](runtime-verification.md) |
 | Shader translation and disk caches | Verified on the supplied game files and synthetic fixtures | All 11,977 required NVN shaders translated. All 12,009 emitted modules passed Vulkan 1.3 validation. [Shader results](shader-verification.md) |
 | GUI setup, file selection, CLI | Implemented and verified in part | The actual Windows WebView2 launcher displayed setup, blocked Play, saved selections under an isolated profile, displayed diagnostics and showed credits. Picker uses the native folder dialog. |
-| Updates from within the launcher | Verified with real packages | The launcher downloads, checks, tries out and installs a new version, and undoes an exchange that stops halfway. The record of December 26 lists the trials. [How an update works](package.md#saves-and-updates) |
+| Updates from within the launcher | Verified with real packages | The launcher downloads, checks, tries out and installs a new version, and undoes an exchange that stops halfway. The records of December 26 and 28 list the trials, the later one with an update that brings a new engine. [How an update works](package.md#saves-and-updates) |
 | Game executable and rendering | Windowed Vulkan presentation and keyboard confirmation verified | The guest mounted 252,686 files. With the validated shader outputs, the RTX 4090 Laptop GPU displayed the Autosave prompt and opening cinematic. Private trial receipts identify the enrolled content by its full fingerprints. |
 | Backups and restoration | Implemented and verified with fixtures | Atomic replacement, restore recovery, previous-destination backup, retention and corruption checks. In-game save/load, reboot and save-format validation await M4. |
 | Launcher graphics settings | Verified in the native Windows launcher | Output resolution, internal render scale, gameplay FPS target, upscaler and screen-space reflections persist across launches. A 60 or 120 FPS target depends on the scene, graphics settings and hardware. |
@@ -37,11 +37,11 @@ In the local 0.3.0 preview, the opening 3D scene averaged 60 FPS in three consec
 
 Apart from the comparison of 0.5.0 with 0.4.0 below, no game benchmark or frame-rate claim is available. Record the revision, input hash, save/scene, machine and driver, resolution, settings and cache state when the first timed game scene runs.
 
-## Session record, December 28, 2026: six findings of a security scan
+## Session record, December 28, 2026: version 0.6.1
 
-An automated scan of commit `5d9e2ff` reported six weaknesses in code that reads files. Each one was checked by reading the code. No harmful files were made or run, so the effects below follow from the code. All six mistakes were real and are fixed in the source code. They are not in version 0.6.0: the fixes change the engine and the build tools, so they come with the next version, and with it every player builds the game once more.
+This version brings a new engine, built from commit `5f0d389` with the same pinned sources as before (`fefw_rt.dll`, SHA-256 `76f72860be856d8df7fc992e7a86fffd54c70e868b6867ea2e9c17282100d41e`). The recompiler and the shader extraction changed as well. Every player therefore builds the game once more.
 
-Playing does not lead to any of them, and nothing that FagriShot downloads or installs brings such a file along. Only the second one could follow from an accident: a power cut or a full drive while the game writes that file.
+An automated scan of commit `5d9e2ff` had reported six weaknesses in code that reads files. Each one was checked by reading the code. No harmful files were made or run, so the effects below follow from the code. All six mistakes were real, and this version fixes them. Playing does not lead to any of them, and nothing that FagriShot downloads or installs brings such a file along. Only the second one could follow from an accident: a power cut or a full drive while the game writes that file.
 
 | Reported | What was wrong | What it takes | Now |
 | --- | --- | --- | --- |
@@ -52,15 +52,20 @@ Playing does not lead to any of them, and nothing that FagriShot downloads or in
 | Very deep save folders | The backup before Play called itself for every level, up to Python's limit. Play then stopped with an unreadable error. The saves stayed as they were. | About 500 folders inside each other, or paths longer than Windows allows by default. The game makes three folders with short names. | The depth does not matter any more, and neither do long paths. Where other folders are nested too deeply, the launcher says so. |
 | Cut-off tables in a game module | The recompiler stopped with an internal error. | A damaged module. The launcher compares all modules with known fingerprints before it builds. | The error names the damaged part. |
 
-| Check | Result |
+Three small engine corrections came along. A save is decided also when another program has locked the old file at that very moment, and is finished when the file is free. Arabic dialogue keeps being typed from the right after many skipped scenes. The list of saves no longer stops at a folder above the saves whose name contains `.work.`.
+
+| Run | Result |
 | --- | --- |
 | Project tests | 276 Python tests, 1 skipped, none failed. 16 tests of the native launcher code and the window test in the real launcher, off screen. |
-| Native tests | With a trial build of the engine: 165 groups, 1,166 and 707 cases passed, none failed, 30 and 111 skipped. |
+| Native tests | All 172 groups passed with the programs of the final engine build: 1,169 and 707 cases, none failed. 30 and 111 cases were skipped, most because they need the shaders of another game. |
+| Save code | All 26 long tests passed. They compare what the game was told with what is on disk while other programs hold, lock and delete files and the process is killed: 447 kills while saving and more than 850 random histories. No save was mixed, and none was lost without a reported error. |
 | Real files | None of 1,363 recorded pipelines, 36,027 packed shaders and six game modules is refused. The recompiler makes the same code from three modules as before, byte for byte. Thirteen folders of real saves came back the same from backups of 0.6.0 and of the new code, with their times. |
-| Play | The game started four times off screen with the trial engine and without an error in the log. It took over the 452 pipelines that an earlier version had recorded, built all of them and added new ones behind them. |
-| Review | Two AI reviewers read the reports, the old code and the changes, each on its own, and agreed with all six verdicts. No human reviewer took part. |
+| Update from 0.6.0 | A copy of a real 0.6.0 installation with a built game, settings, backups and saves updated itself in its own window, off screen, in 22 seconds. The new window said that the game has to be built again. **Build game code** then took under 8 minutes, because all 232 compiled parts of the earlier build were used again. Saves, settings and backups stayed the same, byte for byte. **Play** started the game with the Arabic title screen, without an error in the log. A first build in a new profile took 19 minutes with half of the processor, and that game started as well. |
+| Unpleasant updates | Twelve cases with the real packages of 0.6.0 and 0.6.1 and a stand-in for GitHub on the same PC: a cancelled download, the launcher killed while downloading and while unpacking, a file in use, a running game, a second open window, the launcher copy beside the built game, a helper that is ended, a new launcher that disappears, something extracted over a stopped update, a folder of 150 characters without long paths, and 40 crashes at random moments of the exchange. Each ended with one complete version and all of the player's files. |
+| Play | Off screen, with the final engine and the game that the update had built: a new game up to the first conversation in Arabic, an older battle save loaded, saved, closed and loaded again, and two later saves (the cave, Kai's battle). A save that another program had blocked was finished by the next save and by the next start, also when 0.4.0 or 0.6.0 had left it waiting. Then 21 minutes of automatic play on three saves: one went through Kai's battle to its end and into the talk after it, one fought several rounds, one stayed in menus. Apart from the saves that were blocked on purpose there was no error in the logs. 60 FPS with a target of 60, and no stall over a quarter of a second. |
+| Review | Three AI reviewers read the code, each on its own: two the findings of the scan and their fixes, one the other engine corrections. No human reviewer took part. |
 
-That a damaged file is refused was checked in the code and in tests of the limits, not with such files.
+That a damaged file is refused was checked in the code and in tests of the limits, not with such files. A real power cut, another PC, exFAT and network drives were not tried.
 
 ## Session record, December 26, 2026: version 0.6.0
 
