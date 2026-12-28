@@ -422,6 +422,12 @@ def nup_romfs_entries(nup_path):
     pkg_count, = struct.unpack_from('<I', toc, 4)
     dir_count, file_count, pool_off, pool_size = struct.unpack_from('<4Q', toc, 8)
     pool = memoryview(toc)[pool_off:pool_off + pool_size]
+
+    def name(offset, length):
+        if length > 255:
+            raise RuntimeError(f'{nup_path}: a name in the .nup is too long')
+        return bytes(pool[offset:offset + length]).decode('utf-8', 'replace')
+
     pos = 0x30
     pkgs = []
     for _ in range(pkg_count):
@@ -429,7 +435,7 @@ def nup_romfs_entries(nup_path):
         kind = toc[pos + 0x18]
         pkgs.append((kind, version, romfs_dir))
         pos += 0x40
-    # Highest update package, else base game (matches runtime/src/core/nup.cpp).
+    # Highest update package, else base game. The limits below are the ones of the runtime's own reader (runtime/src/loader/nup.cpp).
     updates = [p for p in pkgs if p[0] == 1 and p[2] != 0xFFFFFFFF]
     bases = [p for p in pkgs if p[0] == 0 and p[2] != 0xFFFFFFFF]
     chosen = max(updates, key=lambda p: p[1]) if updates else (bases[0] if bases else None)
@@ -438,27 +444,32 @@ def nup_romfs_entries(nup_path):
     dirs = []
     for _ in range(dir_count):
         no, nl, fc, cc = struct.unpack_from('<4I', toc, pos)
-        dirs.append((bytes(pool[no:no + nl]).decode('utf-8', 'replace'), fc, cc))
+        dirs.append((name(no, nl), fc, cc))
         pos += 0x18
     files = []
     for _ in range(file_count):
         no, nl = struct.unpack_from('<2I', toc, pos)
         sz, eo, es = struct.unpack_from('<3Q', toc, pos + 8)
         codec = toc[pos + 0x40]
-        files.append((bytes(pool[no:no + nl]).decode('utf-8', 'replace'), sz, eo, es, codec))
+        files.append((name(no, nl), sz, eo, es, codec))
         pos += 0x50
     children = struct.unpack_from(f'<{(pool_off - pos) // 4}I', toc, pos)
 
     out = []
-    stack = [(chosen[2], '')]
+    # Every folder has its own range of `children`. A walk that needs more entries than there are goes in circles or lists a folder again.
+    left = len(children)
+    stack = [(chosen[2], '', 0)]
     while stack:
-        d_id, prefix = stack.pop()
+        d_id, prefix, depth = stack.pop()
         _, fc, cc = dirs[d_id]
+        left -= cc
+        if left < 0 or depth > 64 or len(prefix) > 0x300:
+            raise RuntimeError(f'{nup_path}: the .nup folder tree is invalid')
         for slot in range(fc, fc + cc):
             cid = children[slot]
             if cid < dir_count:
                 dname = dirs[cid][0]
-                stack.append((cid, f'{prefix}/{dname}' if prefix else dname))
+                stack.append((cid, f'{prefix}/{dname}' if prefix else dname, depth + 1))
             else:
                 fname, _, eo, es, codec = files[cid - dir_count]
                 rel = f'{prefix}/{fname}' if prefix else fname

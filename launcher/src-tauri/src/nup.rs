@@ -83,6 +83,9 @@ fn parse(f: &mut File) -> Result<Nup, String> {
     let file_count = u64_at(&toc, 0x10)? as usize;
     let pool_off = u64_at(&toc, 0x18)? as usize;
     let pool_size = u64_at(&toc, 0x20)? as usize;
+    if pkg_count > toc.len() / 0x40 || dir_count > toc.len() / 0x18 || file_count > toc.len() / 0x50 {
+        return Err("The .nup table of contents is invalid.".into());
+    }
     let pool = toc.get(pool_off..pool_off.saturating_add(pool_size)).ok_or("The .nup string table is out of bounds.")?;
 
     let name_at = |off: u32, len: u32| -> Result<String, String> {
@@ -128,7 +131,24 @@ fn parse(f: &mut File) -> Result<Nup, String> {
         return Err("The .nup table of contents is invalid.".into());
     }
     let children = (0..(pool_off - pos) / 4).map(|i| u32_at(&toc, pos + i * 4)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Nup { uuid, file_size, packages, dirs, files, children })
+    let nup = Nup { uuid, file_size, packages, dirs, files, children };
+    check_folders(&nup)?;
+    Ok(nup)
+}
+
+/// The functions below walk the folder trees without looking back. Every folder has its own range of the children array, so trees that need
+/// more entries than there are go in circles or list a folder again, each time with all that is in it.
+fn check_folders(nup: &Nup) -> Result<(), String> {
+    let is_folder = |id: &u32| (*id as usize) < nup.dirs.len();
+    let mut left = nup.children.len();
+    let mut waiting: Vec<u32> = nup.packages.iter().flat_map(|p| [p.exefs_dir, p.romfs_dir]).filter(is_folder).collect();
+    while let Some(d) = waiting.pop() {
+        let (first, count) = (nup.dirs[d as usize].first_child as usize, nup.dirs[d as usize].child_count as usize);
+        let children = nup.children.get(first..first + count).ok_or("The .nup folder listing is out of bounds.")?;
+        left = left.checked_sub(count).ok_or("The .nup folder tree is too deep or lists a folder more than once.")?;
+        waiting.extend(children.iter().copied().filter(is_folder));
+    }
+    Ok(())
 }
 
 /// Names in a package are labels, never paths.
@@ -235,7 +255,7 @@ impl Extractor<'_> {
 }
 
 fn chosen_romfs_package(nup: &Nup) -> Option<usize> {
-    // Matches runtime/src/core/nup.cpp: highest update with a RomFS, else base game with a RomFS.
+    // Matches runtime/src/loader/nup.cpp: highest update with a RomFS, else base game with a RomFS.
     nup.packages
         .iter()
         .enumerate()

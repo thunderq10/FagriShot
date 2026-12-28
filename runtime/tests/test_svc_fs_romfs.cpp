@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <system_error>
 #include <set>
@@ -777,6 +778,127 @@ NXTEST(romfs_from_nup_package) {
         Oracle o(img);
         REQUIRE(o.load());
         o.check_layout(2, 2);
+    }
+}
+
+namespace {
+struct NupDir {
+    std::map<std::string, NupDir> dirs;
+    std::map<std::string, const Item*> files;
+};
+struct NupPackage {
+    uint8_t kind;                // 0 base game, 1 update
+    uint32_t version;
+    std::vector<Item> exefs, romfs;
+};
+
+// A .nup of whole trees, laid out as the format's own packer does it: one record for every folder, with a range of the children array of its own.
+std::vector<uint8_t> nup_of(const std::vector<NupPackage>& packages) {
+    std::vector<uint8_t> dir_recs, file_recs, blob, pkg_recs;
+    std::vector<uint32_t> kids;                                    // files count from kFile until the number of folders is known
+    constexpr uint32_t kFile = 0x80000000u;
+    std::string pool;
+    uint32_t dirs = 0, files = 0;
+    auto put = [](std::vector<uint8_t>& v, size_t o, uint64_t x, size_t n) { for (size_t i = 0; i < n; i++) v[o + i] = static_cast<uint8_t>(x >> (8 * i)); };
+    auto put_name = [&](std::vector<uint8_t>& v, size_t o, const std::string& s) {
+        put(v, o, pool.size(), 4);
+        put(v, o + 4, s.size(), 4);
+        pool += s;
+    };
+    std::function<uint32_t(const std::string&, const NupDir&)> add = [&](const std::string& name, const NupDir& d) {
+        const uint32_t id = dirs++;
+        size_t slot = kids.size();
+        kids.resize(slot + d.dirs.size() + d.files.size());
+        dir_recs.resize(0x18 * size_t{dirs});
+        put_name(dir_recs, 0x18 * size_t{id}, name);
+        put(dir_recs, 0x18 * size_t{id} + 8, slot, 4);
+        put(dir_recs, 0x18 * size_t{id} + 12, kids.size() - slot, 4);
+        for (const auto& [n, item] : d.files) {
+            const size_t r = file_recs.size();
+            file_recs.resize(r + 0x50);
+            put_name(file_recs, r, n);
+            put(file_recs, r + 8, item->data.size(), 8);
+            put(file_recs, r + 0x10, blob.size(), 8);
+            put(file_recs, r + 0x18, item->data.size(), 8);
+            blob.insert(blob.end(), item->data.begin(), item->data.end());
+            kids[slot++] = kFile + files++;
+        }
+        for (const auto& [n, sub] : d.dirs) {
+            const uint32_t child = add(n, sub);
+            kids[slot++] = child;
+        }
+        return id;
+    };
+    auto add_tree = [&](const char* name, const std::vector<Item>& items) {
+        if (items.empty()) return kNone;
+        NupDir root;
+        for (const Item& it : items) {
+            std::vector<std::string> parts = split(it.path);
+            NupDir* d = &root;
+            for (size_t i = 0; i + 1 < parts.size(); i++) d = &d->dirs[parts[i]];
+            d->files[parts.back()] = &it;
+        }
+        return add(name, root);
+    };
+    for (const NupPackage& p : packages) {
+        const uint32_t exefs = add_tree("exefs", p.exefs), romfs = add_tree("romfs", p.romfs);
+        const size_t r = pkg_recs.size();
+        pkg_recs.resize(r + 0x40);
+        put(pkg_recs, r + 0x0C, exefs, 4);
+        put(pkg_recs, r + 0x10, romfs, 4);
+        put(pkg_recs, r + 0x14, p.version, 4);
+        pkg_recs[r + 0x18] = p.kind;
+    }
+    const size_t pool_at = 0x30 + pkg_recs.size() + dir_recs.size() + file_recs.size() + 4 * kids.size(), data_at = 0x80 + pool_at + pool.size();
+    for (size_t r = 0; r < file_recs.size(); r += 0x50) {
+        uint64_t at = 0;
+        std::memcpy(&at, &file_recs[r + 0x10], 8);
+        put(file_recs, r + 0x10, data_at + at, 8);
+    }
+    std::vector<uint8_t> v(0x80 + 0x30, 0);
+    std::memcpy(v.data(), "NUP\x01", 4);
+    put(v, 0x08, 0x80, 8); put(v, 0x10, pool_at + pool.size(), 8); put(v, 0x40, data_at + blob.size(), 8);
+    std::memcpy(v.data() + 0x80, "TOC\x01", 4);
+    put(v, 0x84, packages.size(), 4); put(v, 0x88, dirs, 8); put(v, 0x90, files, 8); put(v, 0x98, pool_at, 8); put(v, 0xA0, pool.size(), 8);
+    for (const auto* part : {&pkg_recs, &dir_recs, &file_recs}) v.insert(v.end(), part->begin(), part->end());
+    for (uint32_t k : kids) {
+        v.resize(v.size() + 4);
+        put(v, v.size() - 4, k >= kFile ? dirs + (k - kFile) : k, 4);
+    }
+    v.insert(v.end(), pool.begin(), pool.end());
+    v.insert(v.end(), blob.begin(), blob.end());
+    return v;
+}
+
+std::vector<uint8_t> whole_image(const std::filesystem::path& p) {
+    RomfsImage img;
+    if (!build_from(p, img)) return {};
+    std::vector<uint8_t> bytes(static_cast<size_t>(img.size()));
+    CHECK(img.read(0, bytes.data(), bytes.size()));
+    return bytes;
+}
+}  // namespace
+
+// The image of a package is the image of the same files in a folder: many and few files, a name of 255 bytes, 64 folders inside each other, and an
+// older update and the base game beside the one that is served. In a package of one RomFS alone the tree uses every entry of the children array.
+NXTEST(romfs_from_nup_equals_the_folder) {
+    std::vector<Item> items = nested_tree();
+    std::erase_if(items, [](const Item& it) { return it.is_dir; });       // a package lists files: a folder without any is not in its image
+    std::string deep = "/";
+    for (int i = 0; i < 64; i++) deep += "d/";
+    items.push_back({deep + "leaf.bin", false, pattern(99, 11)});
+    TempTree host, t;
+    write_host(host.root, items);
+    const std::vector<uint8_t> want = whole_image(host.root);
+    REQUIRE(!want.empty());
+    const std::vector<Item> other = {{"/main", false, pattern(5, 1)}, {"/x/y", false, pattern(6, 2)}};
+    const auto path = t.root / "game.nup";
+    for (const std::vector<NupPackage>& packages :
+         {std::vector<NupPackage>{{1, 131072, {}, items}}, std::vector<NupPackage>{{0, 0, other, other}, {1, 131072, other, items}, {1, 65536, other, other}},
+          std::vector<NupPackage>{{0, 0, {}, items}, {1, 131072, other, {}}}}) {
+        const std::vector<uint8_t> bytes = nup_of(packages);
+        { std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())); }
+        CHECK(whole_image(path) == want);
     }
 }
 

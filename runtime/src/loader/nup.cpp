@@ -15,6 +15,7 @@ constexpr uint32_t kNoDir = 0xFFFFFFFFu;
 constexpr uint8_t kKindBase = 0, kKindUpdate = 1;
 constexpr uint64_t kMaxToc = 1ull << 30;
 constexpr int kMaxDepth = 64;
+constexpr uint64_t kMaxName = 255, kMaxPath = 0x300;      // bytes, as in a RomFS
 
 std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(std::u8string(utf8.begin(), utf8.end())); }
 
@@ -41,23 +42,26 @@ struct Toc {
 
 bool name_of(const Toc& t, uint64_t rec, std::string& out) {
     const uint64_t off = u32(t.b, rec), len = u32(t.b, rec + 4);
-    if (off > t.pool_n || len > t.pool_n - off || len == 0) return false;
+    if (off > t.pool_n || len > t.pool_n - off || len == 0 || len > kMaxName) return false;
     out.assign(reinterpret_cast<const char*>(t.b.data() + t.pool_at + off), len);
     return out != "." && out != ".." && out.find_first_of("/\\:") == std::string::npos && out.find('\0') == std::string::npos;
 }
 
-// Lists the files under dir (paths relative to it).
-bool walk(const Toc& t, uint32_t dir, const std::string& prefix, int depth, std::vector<File>& out, std::string* err) {
-    if (depth > kMaxDepth || dir >= t.dirs) return fail(err, "the .nup folder tree is invalid");
+// Lists the files under dir (paths relative to it). `left`: how many entries of the children array the walk may still use. Every folder has its own
+// range of that array, so a walk that needs more entries than there are goes in circles or lists a folder again, each time with all that is in it.
+bool walk(const Toc& t, uint32_t dir, const std::string& prefix, int depth, uint64_t& left, std::vector<File>& out, std::string* err) {
+    if (depth > kMaxDepth || dir >= t.dirs || prefix.size() > kMaxPath) return fail(err, "the .nup folder tree is invalid");
     const uint64_t rec = t.dir_at + 0x18ull * dir;
     const uint64_t first = u32(t.b, rec + 8), count = u32(t.b, rec + 12);
     if (first > t.child_n || count > t.child_n - first) return fail(err, "the .nup folder listing is out of bounds");
+    if (count > left) return fail(err, "the .nup lists a folder more than once");
+    left -= count;
     for (uint64_t s = first; s < first + count; s++) {
         const uint32_t id = u32(t.b, t.child_at + 4 * s);
         std::string name;
         if (id < t.dirs) {
             if (!name_of(t, t.dir_at + 0x18ull * id, name)) return fail(err, "the .nup holds an invalid folder name");
-            if (!walk(t, id, prefix + name + "/", depth + 1, out, err)) return false;
+            if (!walk(t, id, prefix + name + "/", depth + 1, left, out, err)) return false;
             continue;
         }
         if (id - t.dirs >= t.files) return fail(err, "the .nup refers to a file that does not exist");
@@ -131,8 +135,9 @@ bool open(const std::string& path, Content& out, std::string* err) {
         if (u32(t.b, r + 0x10) != kNoDir && rank > best_rom) best_rom = rank, rom_dir = u32(t.b, r + 0x10), out.version = u32(t.b, r + 0x14);
     }
     if (exe_dir == kNoDir && rom_dir == kNoDir) return fail(err, path + " holds no base game or update");
-    if (exe_dir != kNoDir && !walk(t, exe_dir, "", 0, out.exefs, err)) return false;
-    if (rom_dir != kNoDir && !walk(t, rom_dir, "", 0, out.romfs, err)) return false;
+    uint64_t exe_left = t.child_n, rom_left = t.child_n;
+    if (exe_dir != kNoDir && !walk(t, exe_dir, "", 0, exe_left, out.exefs, err)) return false;
+    if (rom_dir != kNoDir && !walk(t, rom_dir, "", 0, rom_left, out.romfs, err)) return false;
     return true;
 }
 
