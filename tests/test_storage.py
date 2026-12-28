@@ -1,3 +1,4 @@
+import inspect
 import json
 import io
 import os
@@ -11,7 +12,8 @@ import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
 
-from fagrishot.saves import list_backups, recover, restore, snapshot
+from fagrishot.mod_files import delete, long_form
+from fagrishot.saves import inventory, list_backups, recover, restore, snapshot
 from fagrishot.storage import build_lock, check_separation, locations, move, write_json
 
 
@@ -45,6 +47,58 @@ class StorageTests(unittest.TestCase):
         third = snapshot(self.dirs, reuse_latest=True)
         self.assertNotEqual(third, second)
         self.assertEqual((self.dirs["backups"] / third / "data/slot").read_bytes(), b"new save")
+
+    def test_folders_inside_folders_come_back_whole(self):
+        self.addCleanup(delete, self.root)          # The long names are more than the ordinary form of a path can hold.
+        tree = {"auto/header": b"a", "auto/data/part 1": b"b" * 70_000, "auto/data/empty": b"", "حفظ/الفصل ١": b"c",
+                "/".join(["a folder with a rather long name " + "x" * 60] * 3) + "/deep": b"d"}
+        saves = long_form(self.saves)
+        for name, data in tree.items():
+            (saves / name).parent.mkdir(parents=True, exist_ok=True)
+            (saves / name).write_bytes(data)
+            os.utime(saves / name, (1_600_000_000, 1_600_000_000))
+        (saves / "auto/nothing in here").mkdir()
+        before = inventory(self.saves)
+        self.assertEqual({k for k in before if not k.endswith("/")}, {"slot", *tree})
+        self.assertIsNone(before["auto/nothing in here/"])
+        key = snapshot(self.dirs)
+        self.assertEqual(snapshot(self.dirs, reuse_latest=True), key)
+        delete(self.saves / "auto")
+        self.slot.write_bytes(b"newer")
+        restore(self.dirs, key)
+        self.assertEqual(inventory(self.saves), before)
+        for name, data in tree.items():
+            self.assertEqual(((saves / name).read_bytes(), (saves / name).stat().st_mtime), (data, 1_600_000_000), name)
+
+    def test_the_depth_of_the_folders_takes_nothing_from_pythons_stack(self):
+        self.addCleanup(delete, self.root)
+        restore(self.dirs, snapshot(self.dirs))      # Everything that is imported at the first use is there now.
+        deep = long_form(self.saves).joinpath(*["d"] * 60)
+        deep.mkdir(parents=True)
+        (deep / "file").write_bytes(b"at the bottom")
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack(0)) + 45)
+        try:
+            key = snapshot(self.dirs)
+            (deep / "file").write_bytes(b"newer")
+            restore(self.dirs, key)
+        finally:
+            sys.setrecursionlimit(limit)
+        self.assertEqual((deep / "file").read_bytes(), b"at the bottom")
+
+    def test_a_file_that_is_gone_before_it_is_copied_is_a_change(self):
+        with patch("fagrishot.saves.shutil.copy2", side_effect=FileNotFoundError), self.assertRaisesRegex(ValueError, "changed during the copy"):
+            snapshot(self.dirs)
+        self.assertEqual(list(self.dirs["backups"].iterdir()), [])
+
+    def test_a_record_that_python_cannot_read_is_a_damaged_backup(self):
+        first = snapshot(self.dirs)
+        with patch("fagrishot.saves.json.loads", side_effect=RecursionError):
+            second = snapshot(self.dirs, reuse_latest=True)
+            with self.assertRaisesRegex(ValueError, "integrity"):
+                restore(self.dirs, first)
+        self.assertEqual(list_backups(self.dirs), [first, second])
+        restore(self.dirs, second)
 
     def test_corruption_rejected_before_existing_saves_touched(self):
         key = snapshot(self.dirs)

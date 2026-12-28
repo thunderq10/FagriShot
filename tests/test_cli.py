@@ -1,8 +1,9 @@
 import configparser
 import io
 import json
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -26,6 +27,12 @@ class CliTests(unittest.TestCase):
         with patch.object(cli, "locations", return_value=self.dirs), redirect_stdout(io.StringIO()) as output:
             cli.execute(cli.parser().parse_args([str(arg) for arg in args]))
         return output.getvalue()
+
+    def test_folders_nested_too_deeply_end_with_a_message(self):
+        with (patch.object(cli, "execute", side_effect=RecursionError), patch.object(sys, "argv", ["fagrishot", "status"]),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as said):
+            self.assertEqual(cli.main(), 2)
+        self.assertRegex(said.getvalue(), r"^FagriShot: The folders are nested too deeply to be read\.\n$")
 
     def test_damaged_settings_recovery_preserves_player_data(self):
         self.dirs["saves"].mkdir()

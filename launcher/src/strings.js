@@ -403,6 +403,7 @@ export const arBackend = [
   // saves
   [/^A save or backup contains a link\..*$/, 'تحتوي ملفات الحفظ أو النسخ الاحتياطية على رابط إلى مكان آخر. استخدم مجلدًا عاديًا.'],
   [/^(?:Unrecognized file type in the save tree|The selected save tree is not a directory)\.$/, 'في مكان ملفات الحفظ شيء غير متوقع، ولم يتغيّر شيء.'],
+  [/^The folders are nested too deeply to be read\.$/, 'المجلدات متداخلة أكثر مما يمكن قراءته.'],
   [/^Save content changed during the copy\..*$/, 'تغيّرت ملفات الحفظ أثناء النسخ. أغلق اللعبة ثم حاول مجددًا.'],
   [/^Backup (?:integrity check failed|changed during restoration)\..*$/, 'النسخة الاحتياطية تالفة أو تغيّرت. بقيت ملفات الحفظ الحالية كما هي.'],
   [/^Select a backup ID from the backup list\.$/, 'اختر نسخة احتياطية من القائمة.'],

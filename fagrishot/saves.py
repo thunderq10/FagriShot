@@ -9,8 +9,9 @@ import shutil
 import stat
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
+from .mod_files import long_form
 from .storage import move, write_json
 
 ID = re.compile(r"[0-9]{8}T[0-9]{12}Z-[0-9a-f]{8}")
@@ -31,29 +32,56 @@ def _remove(folder):
         os.chmod(path, stat.S_IWRITE)
         function(path)
 
-    shutil.rmtree(folder, onexc=writable)
+    shutil.rmtree(long_form(folder), onexc=writable)
+
+
+def _record(path):
+    """What a JSON file of ours says. None for one that is all brackets: Python gives up on those in its own way."""
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except RecursionError:
+        return None
 
 
 def inventory(root):
+    """The SHA-256 of every file and None for every folder, each folder before what it holds. Neither this nor the copy below calls
+    itself for a folder inside a folder: how deep a save tree goes is up to the drive, not to Python."""
+    root = long_form(root)
     ordinary(root)
     if not root.is_dir():
         raise ValueError("The selected save tree is not a directory.")
-    files = {}
-    for item in sorted(root.iterdir()):
-        ordinary(item)
-        if item.is_dir():
-            files.update({f"{item.name}/{k}": v for k, v in inventory(item).items()})
-            files[item.name + "/"] = None
-        else:
-            with item.open("rb") as src:
-                files[item.name] = hashlib.file_digest(src, "sha256").hexdigest()
+    files, waiting = {}, [("", root)]
+    while waiting:
+        inside, folder = waiting.pop()
+        for item in sorted(folder.iterdir()):
+            ordinary(item)
+            name = inside + item.name
+            if item.is_dir():
+                files[name + "/"] = None
+                waiting.append((name + "/", item))
+            else:
+                with item.open("rb") as src:
+                    files[name] = hashlib.file_digest(src, "sha256").hexdigest()
     return files
 
 
 def checked_copy(src, dest):
     expected = inventory(src)
-    shutil.copytree(src, dest, symlinks=True)
-    if inventory(dest) != expected or inventory(src) != expected:
+    source, target = long_form(src), long_form(dest)
+    target.mkdir()
+    try:
+        for name, digest in expected.items():
+            if digest is None:
+                (target / name).mkdir()
+            else:
+                shutil.copy2(source / name, target / name, follow_symlinks=False)
+        for name in reversed(["", *(name for name, digest in expected.items() if digest is None)]):
+            with suppress(OSError):     # Windows does not take the time of every folder. Nothing depends on it.
+                shutil.copystat(source / name, target / name)
+        same = inventory(dest) == expected == inventory(src)
+    except FileNotFoundError:
+        same = False                    # It was there a moment ago.
+    if not same:
         raise ValueError("Save content changed during the copy. Close the game and retry.")
     return expected
 
@@ -137,7 +165,7 @@ def verify(backup, key):
     ordinary(backup)
     record = backup / "snapshot.json"
     ordinary(record)
-    descriptor = json.loads(record.read_text("utf-8"))
+    descriptor = _record(record)
     actual = inventory(backup / "data")
     if descriptor != {"schema": 1, "product": "FagriShot", "id": key, "files": actual}:
         raise ValueError("Backup integrity check failed. Existing saves are unchanged.")
@@ -181,7 +209,7 @@ def recover(dirs):
     if not journal.exists():
         return
     ordinary(journal)
-    record = json.loads(journal.read_text("utf-8"))
+    record = _record(journal)
     key = record.get("previous") if isinstance(record, dict) else None
     if not isinstance(key, str) or not ID.fullmatch(key):
         raise ValueError("The restore journal is invalid. Existing save trees have been preserved.")

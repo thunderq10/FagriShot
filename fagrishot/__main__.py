@@ -461,6 +461,9 @@ def main():
     except KeyboardInterrupt:
         print("Cancelled. Rerun the interrupted stage.", file=sys.stderr)
         return 130
+    except RecursionError:
+        print("FagriShot: The folders are nested too deeply to be read.", file=sys.stderr)
+        return 2
     except (OSError, ValueError, KeyError, configparser.Error, subprocess.CalledProcessError) as exc:
         print(f"FagriShot: {exc}", file=sys.stderr)
         return 2
