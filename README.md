@@ -9,7 +9,7 @@ FagriShot runs the game from the files of your own copy and puts all of its text
 
 The launcher is available in Arabic and English, with a mods page and settings for 4K, 60 and 120 FPS.
 
-**[Download FagriShot 0.6.0 for Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [What's new](https://github.com/thunderq10/FagriShot/releases/latest)
+**[Download FagriShot 0.6.1 for Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [What's new](https://github.com/thunderq10/FagriShot/releases/latest)
 
 ![The FagriShot launcher in English, ready to play](https://raw.githubusercontent.com/thunderq10/FagriShot/master/docs/images/launcher-en.png)
 
@@ -28,7 +28,9 @@ You can play with a controller or the keyboard. The keys are listed under **Game
 
 FagriShot updates itself. When a new version is out, an **Update** button appears in the launcher. One click downloads and installs it, and FagriShot opens again. Your saves, settings, mods and game files stay as they are.
 
-Versions before 0.6.0 can't do this yet. Extract the new version into its own folder once and open its launcher. If you come from a version before 0.5.0, also click **Build game code** once more.
+Some versions bring a new game engine, like 0.6.1. The launcher then asks you to click **Build game code** once more before you can play.
+
+Versions before 0.6.0 can't do this yet. Extract the new version into its own folder once and open its launcher.
 
 ### What you need
 

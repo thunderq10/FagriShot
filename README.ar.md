@@ -9,7 +9,7 @@
 
 المشغّل نفسه بالعربية والإنجليزية، وفيه صفحة للتعديلات، وإعدادات لدقة 4K ولسرعة 60 أو 120 إطارًا في الثانية.
 
-**[تنزيل FagriShot 0.6.0 لنظام Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [الجديد في هذا الإصدار](https://github.com/thunderq10/FagriShot/releases/latest)
+**[تنزيل FagriShot 0.6.1 لنظام Windows](https://github.com/thunderq10/FagriShot/releases/latest/download/FagriShot-Windows-x64.zip)** · [الجديد في هذا الإصدار](https://github.com/thunderq10/FagriShot/releases/latest)
 
 ![مشغّل FagriShot بالعربية، واللعبة جاهزة للعب](https://raw.githubusercontent.com/thunderq10/FagriShot/master/docs/images/launcher-ar.png)
 
@@ -28,7 +28,9 @@
 
 يحدّث FagriShot نفسه. عند صدور إصدار جديد يظهر في المشغّل زر **التحديث** (Update). بضغطة واحدة يُنزَّل الإصدار ويُثبَّت، ثم يفتح FagriShot من جديد. تبقى ملفات الحفظ والإعدادات والتعديلات وملفات اللعبة كما هي.
 
-لا تستطيع الإصدارات الأقدم من 0.6.0 ذلك بعد. فكّ ضغط الإصدار الجديد في مجلد مستقل مرة واحدة وافتح مشغّله. وإذا كان إصدارك أقدم من 0.5.0، فاضغط **بناء اللعبة** مرة أخرى أيضًا.
+تأتي بعض الإصدارات بمحرّك جديد للعبة، ومنها 0.6.1. عندها يطلب منك المشغّل الضغط على **بناء اللعبة** مرة أخرى قبل اللعب.
+
+لا تستطيع الإصدارات الأقدم من 0.6.0 ذلك بعد. فكّ ضغط الإصدار الجديد في مجلد مستقل مرة واحدة وافتح مشغّله.
 
 ### ما تحتاج إليه
 

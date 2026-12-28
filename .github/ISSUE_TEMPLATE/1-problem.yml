@@ -19,7 +19,7 @@ body:
     attributes:
       label: FagriShot version · رقم الإصدار
       description: At the bottom of the launcher's side bar · أسفل القائمة الجانبية في المشغّل
-      placeholder: "0.6.0"
+      placeholder: "0.6.1"
     validations:
       required: true
   - type: input
